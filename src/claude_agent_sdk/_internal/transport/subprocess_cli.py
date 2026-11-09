@@ -52,6 +52,9 @@ DERIVED_CLIENT_APP_MINIMUM_CLAUDE_CODE_VERSION = "999.0.0"
 # What the bundled CLI reported at build time, written beside it by
 # scripts/download_cli.py, which holds the same name: change them together.
 _BUNDLED_CLI_VERSION_FILE = "claude.version"
+# How long close() waits for the CLI to exit on its own once its stdin is
+# closed, before it sends SIGTERM.
+_EXIT_GRACE_SECONDS = 5
 # Asks the CLI for `session_state_changed` frames marked `sdk_host_only`, which
 # Query reads to tell when the run is over and keeps out of the caller's
 # stream (see Query._read_messages). CLIs that predate it send no frames.
@@ -1085,10 +1088,27 @@ class SubprocessCLITransport(Transport):
             try:
                 if self._process.returncode is None:
                     try:
-                        with anyio.fail_after(5):
+                        with anyio.fail_after(_EXIT_GRACE_SECONDS):
                             await self._process.wait()
                     except TimeoutError:
-                        # Graceful shutdown timed out — force terminate
+                        # Graceful shutdown timed out — force terminate. Say so,
+                        # since nothing else reports that work was stopped. Not
+                        # if it has already exited: wait() can also time out on
+                        # a pipe that a child process still holds open.
+                        if self._process.returncode is None:
+                            logger.warning(
+                                "Claude Code (pid %s) was still running %s seconds "
+                                "after its input was closed, so the SDK stopped "
+                                "it. Any unfinished work was lost, such as a reply "
+                                "in progress, a sub-agent or a background shell "
+                                "command. To let background sub-agents finish, "
+                                "read query() to the end, or set "
+                                "ClaudeAgentOptions(wait_for_background_agents="
+                                "True) and read ClaudeSDKClient.receive_response() "
+                                "to the end before disconnecting.",
+                                self._process.pid,
+                                _EXIT_GRACE_SECONDS,
+                            )
                         with suppress(ProcessLookupError):
                             self._process.terminate()
                         try:

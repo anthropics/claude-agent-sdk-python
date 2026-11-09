@@ -777,6 +777,12 @@ class ClaudeSDKClient:
         Any SDK MCP tool call still running is cancelled first; a tool that
         does not react to cancellation (one blocked in a worker thread, say)
         is given up on after a grace period of a few seconds per server.
+
+        With the built-in transport, Claude Code is then given 5 seconds to
+        exit once its input is closed. If it is still running after that (still
+        writing a reply, or waiting on background work), it is stopped, that
+        work is lost, and a warning is logged. To let background sub-agents
+        finish first, see ``ClaudeAgentOptions.wait_for_background_agents``.
         """
         if self._query:
             await self._query.close()

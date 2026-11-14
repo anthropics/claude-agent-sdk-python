@@ -1,7 +1,8 @@
-"""Tests for scripts/update_version.py version validation and substitution."""
+"""Tests for scripts/update_version.py and how the release workflows use it."""
 
 import importlib.util
 import json
+import re
 import string
 import subprocess
 import sys
@@ -86,9 +87,6 @@ class TestAcceptsRealVersions:
             version = tag[1:]  # strip the leading "v"
             assert validate_version(version) == version, f"rejected released {tag}"
 
-    def test_surrounding_whitespace_is_stripped(self) -> None:
-        assert validate_version("  0.2.119\n") == "0.2.119"
-
 
 class TestRejectsOtherValues:
     """Only digits, dots and the PEP 440 suffix letters get through."""
@@ -113,6 +111,18 @@ class TestRejectsOtherValues:
             "-0.2.119",
             "0.2.119\n0.0.0",
             "0.2.119/0.2.120",
+            " 0.2.119",
+            "0.2.119 ",
+            "0.2.119\n",
+            "0.2.0182",
+            "0.02.1",
+            "00.2.1",
+            "0.3.0rc01",
+            "0.3.0.post01",
+            "0.3.0.dev01",
+            "\u0660.\u0662.\u0661",
+            "1\u0660.2.1",
+            "\uff10.\uff12.\uff11",
         ],
     )
     def test_not_a_version(self, version: str) -> None:
@@ -169,6 +179,18 @@ class TestUpdateVersion:
             namespace,
         )
         assert namespace["__version__"] == "0.3.0rc1"
+
+    def test_missing_second_assignment_leaves_the_first_file_alone(
+        self, repo: Path
+    ) -> None:
+        version_py = repo / "src" / "claude_agent_sdk" / "_version.py"
+        version_py.write_text("# no assignment here\n")
+        before = (repo / "pyproject.toml").read_text()
+
+        with pytest.raises(ValueError, match="Could not find"):
+            update_version("0.2.120")
+
+        assert (repo / "pyproject.toml").read_text() == before
 
 
 class TestRejectionLeavesFilesUntouched:
@@ -239,6 +261,36 @@ class TestCommandLine:
         assert result.returncode == 0, result.stderr
         assert 'version = "0.2.120"' in (repo / "pyproject.toml").read_text()
 
+    def test_check_accepts_and_changes_nothing(self, repo: Path) -> None:
+        before = (repo / "pyproject.toml").read_text()
+
+        result = subprocess.run(
+            [sys.executable, str(_SCRIPT), "--check", "0.2.120"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert (repo / "pyproject.toml").read_text() == before
+
+    def test_check_rejects_a_bad_version(self, repo: Path) -> None:
+        result = subprocess.run(
+            [sys.executable, str(_SCRIPT), "--check", "0.2.119;"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+
+        assert result.returncode != 0
+        assert "Invalid version" in result.stderr
+
+    def test_check_with_no_version_is_a_usage_error(self, repo: Path) -> None:
+        result = self._run("--check", repo)
+
+        assert result.returncode != 0
+        assert "Usage:" in result.stderr
+
     def test_usage_error_without_traceback(self, repo: Path) -> None:
         result = subprocess.run(
             [sys.executable, str(_SCRIPT)],
@@ -250,3 +302,43 @@ class TestCommandLine:
         assert result.returncode != 0
         assert "Traceback" not in result.stderr
         assert "Usage:" in result.stderr
+
+
+@pytest.mark.skipif(
+    not (_REPO_ROOT / ".github").is_dir(), reason="the sdist does not ship .github"
+)
+class TestReleaseWorkflows:
+    """How the release workflows handle the version."""
+
+    @staticmethod
+    def _read(workflow: str) -> str:
+        path = _REPO_ROOT / ".github" / "workflows" / workflow
+        return path.read_text(encoding="utf-8")
+
+    # generate-changelog.yml is left out: it puts the version in a prompt, not a
+    # command, and runs after the publish job.
+    @pytest.mark.parametrize(
+        "workflow", ["build-and-publish.yml", "publish.yml", "pypi-quota-check.yml"]
+    )
+    def test_inputs_appear_only_as_whole_values(self, workflow: str) -> None:
+        """Each input is a value of its own under env: or with:, never in a command."""
+        lines = re.findall(
+            r"^.*\$\{\{.*\binputs\..*$", self._read(workflow), flags=re.MULTILINE
+        )
+
+        for line in lines:
+            assert re.fullmatch(
+                r"\s*(?!run:)\w+: \$\{\{ (?:github\.event\.)?inputs\.\w+ \}\}", line
+            ), line
+
+    def test_wheel_build_and_publish_wait_for_the_version_check(self) -> None:
+        text = self._read("build-and-publish.yml")
+
+        assert re.search(r"^  build-wheels:\n    needs: check-version$", text, re.M)
+        assert re.search(r"^  publish:\n    needs: build-wheels$", text, re.M)
+
+    def test_auto_release_checks_the_version_before_using_it(self) -> None:
+        text = self._read("auto-release.yml")
+
+        check = text.index('update_version.py --check "$CURRENT"')
+        assert check < text.index("read -ra PARTS")

@@ -55,9 +55,9 @@ Use this when you need to release with a specific version number (e.g., for mino
 **Flow:**
 
 1. Go to [**Actions → Publish to PyPI**](https://github.com/anthropics/claude-agent-sdk-python/actions/workflows/publish.yml) and click **Run workflow**.
-2. Enter the desired version (e.g., `0.2.0`).
+2. Enter the desired version (e.g., `0.2.0`, with no leading `v`).
 3. The workflow runs the full test suite (Python 3.10–3.13) and lint checks.
-4. On success, it calls `build-and-publish.yml`, which builds, publishes, pushes, tags, and creates a GitHub Release.
+4. On success, it calls `build-and-publish.yml`, which checks the version, then builds, publishes, pushes, tags, and creates a GitHub Release.
 
 ## Scripts
 

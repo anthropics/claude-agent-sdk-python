@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Update the SDK version in pyproject.toml and src/claude_agent_sdk/_version.py.
 
-Neither file changes unless the version matches VERSION_PATTERN.
+Neither file changes unless the version matches VERSION_PATTERN. With --check, the
+version is checked and no file changes.
 """
 
 import json
@@ -9,50 +10,52 @@ import re
 import sys
 from pathlib import Path
 
+# A number with no leading zeros: a wheel's file name drops them, so 0.2.0182 would
+# build as 0.2.182.
+_NUMBER = r"(?:0|[1-9][0-9]*)"
+
 # MAJOR.MINOR.PATCH, plus the optional PEP 440 suffixes PyPI accepts. Every version
 # released so far is plain MAJOR.MINOR.PATCH; the suffixes are here so that a future
 # 0.3.0rc1 is not refused on release day. Use fullmatch(), not match(): the pattern
 # has no anchors.
 VERSION_PATTERN = re.compile(
-    r"[0-9]+\.[0-9]+\.[0-9]+"  # 0.2.119
-    r"(?:(?:a|b|rc)[0-9]+)?"  # 0.3.0rc1  (PEP 440 pre-release)
-    r"(?:\.post[0-9]+)?"  # 0.3.0.post1 (PEP 440 post-release)
-    r"(?:\.dev[0-9]+)?"  # 0.3.0.dev1  (PEP 440 dev release)
+    rf"{_NUMBER}\.{_NUMBER}\.{_NUMBER}"  # 0.2.119
+    rf"(?:(?:a|b|rc){_NUMBER})?"  # 0.3.0rc1  (PEP 440 pre-release)
+    rf"(?:\.post{_NUMBER})?"  # 0.3.0.post1 (PEP 440 post-release)
+    rf"(?:\.dev{_NUMBER})?"  # 0.3.0.dev1  (PEP 440 dev release)
 )
 
 
 def validate_version(version: str, *, source: str = "version") -> str:
     """Return ``version`` if it is a version this project could publish, else raise.
 
-    Surrounding whitespace is stripped first. Interior whitespace is rejected.
+    Whitespace around the value is invalid, because the release workflows also use
+    the raw value for the tag and the commit message.
 
     Args:
         version: The candidate version string.
         source: Where the value came from, used in the error message.
 
     Returns:
-        The stripped, validated version.
+        The validated version, unchanged.
 
     Raises:
         ValueError: If ``version`` does not match VERSION_PATTERN in full.
     """
-    candidate = version.strip()
-
-    if VERSION_PATTERN.fullmatch(candidate):
-        return candidate
+    if VERSION_PATTERN.fullmatch(version):
+        return version
 
     # Tags carry a leading "v" but the version does not, so this is the likeliest
     # typo. It is not corrected here, so a release never uses a value other than the
     # one entered.
-    if candidate[:1] in ("v", "V") and VERSION_PATTERN.fullmatch(candidate[1:]):
+    if version[:1] in ("v", "V") and VERSION_PATTERN.fullmatch(version[1:]):
         raise ValueError(
             f"Invalid {source}: {version!r}. "
-            f"Did you mean {candidate[1:]!r}? (no leading 'v')"
+            f"Did you mean {version[1:]!r}? (no leading 'v')"
         )
 
     raise ValueError(
-        f"Invalid {source}: {version!r}. "
-        f"Expected a version matching {VERSION_PATTERN.pattern}"
+        f"Invalid {source}: {version!r}. Expected a version like 0.2.183 or 0.3.0rc1."
     )
 
 
@@ -103,10 +106,20 @@ def update_version(new_version: str) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("Usage: python scripts/update_version.py <version>")
+    args = sys.argv[1:]
+    check_only = args[:1] == ["--check"]
+    if check_only:
+        args = args[1:]
+    if len(args) != 1:
+        sys.exit(
+            "Usage: python scripts/update_version.py [--check] <version>  "
+            "(--check changes no files)"
+        )
 
     try:
-        update_version(sys.argv[1])
+        if check_only:
+            validate_version(args[0])
+        else:
+            update_version(args[0])
     except ValueError as exc:
         sys.exit(str(exc))

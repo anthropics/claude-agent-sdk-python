@@ -40,7 +40,7 @@ This is the most common release path. Every CLI version bump automatically produ
 3. On successful completion, `auto-release.yml` fires via `workflow_run`.
 4. It verifies the trigger commit message and that `_cli_version.py` changed.
 5. It reads the current SDK version from `_version.py` and increments the patch number (e.g., `0.1.24` → `0.1.25`).
-6. It calls `build-and-publish.yml`, which builds, publishes, pushes, tags, and creates a GitHub Release.
+6. It calls `build-and-publish.yml`, which checks the version, then builds, publishes, pushes, tags, and creates a GitHub Release.
 
 **Typical commit log after an auto-release:**
 ```
@@ -58,6 +58,8 @@ Use this when you need to release with a specific version number (e.g., for mino
 2. Enter the desired version (e.g., `0.2.0`, with no leading `v`).
 3. The workflow runs the full test suite (Python 3.10–3.13) and lint checks.
 4. On success, it calls `build-and-publish.yml`, which checks the version, then builds, publishes, pushes, tags, and creates a GitHub Release.
+
+A release stops before its upload if its commit isn't `main`'s tip, for example after a merge during the run. The next CLI bump releases as usual, or run this workflow again from `main`.
 
 ## Scripts
 

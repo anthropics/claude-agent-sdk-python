@@ -337,6 +337,21 @@ class TestReleaseWorkflows:
         assert re.search(r"^  build-wheels:\n    needs: check-version$", text, re.M)
         assert re.search(r"^  publish:\n    needs: build-wheels$", text, re.M)
 
+    def test_main_check_runs_before_the_upload(self) -> None:
+        text = self._read("build-and-publish.yml")
+
+        check = text.index("git ls-remote origin refs/heads/main")
+        assert check < text.index("twine upload --skip-existing")
+
+    def test_wheel_build_gets_read_only_access(self) -> None:
+        text = self._read("build-and-publish.yml")
+
+        assert re.search(
+            r"^  build-wheels:\n.*\n.*\n    permissions:\n      contents: read\n",
+            text,
+            re.M,
+        )
+
     def test_auto_release_checks_the_version_before_using_it(self) -> None:
         text = self._read("auto-release.yml")
 

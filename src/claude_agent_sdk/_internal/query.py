@@ -262,6 +262,12 @@ class _NotifyingSendStream:
         self._stream.close()
         self._notify()
 
+    def __getattr__(self, name: str) -> Any:
+        # object.__getattribute__, because copy.copy() looks names up before _stream
+        # is set, and self._stream would recurse. clone() and aclose() reached this
+        # way do not notify.
+        return getattr(object.__getattribute__(self, "_stream"), name)
+
 
 class Query:
     """Handles bidirectional control protocol on top of Transport.

@@ -1555,7 +1555,14 @@ class SystemInitData(TypedDict):
     apiKeySource: str
     """Where the API credential came from: ``"ANTHROPIC_API_KEY"``,
     ``"apiKeyHelper"``, ``"/login managed key"``, or ``"none"`` (no API key
-    in use, e.g. a claude.ai login or a third-party cloud provider)."""
+    in use, e.g. a claude.ai login or a third-party cloud provider).
+
+    This is a configuration observation for the session, not proof that the
+    credential is valid, and ``"none"`` does not distinguish a subscription
+    OAuth credential from a bearer token, a profile, or a cloud provider. To
+    gate a subscription-only route, read ``account`` from
+    ``get_server_info()`` before sending a prompt; see the subscription-only
+    credentials section in README.md."""
     betas: NotRequired[list[str]]
     claude_code_version: str
     cwd: str

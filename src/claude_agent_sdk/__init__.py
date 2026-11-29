@@ -461,7 +461,14 @@ def _build_input_schema(tool_def: SdkMcpTool[Any]) -> dict[str, Any]:
             "properties",
             "required",
         }
-        if (
+        # A shorthand parameter mapping can use names that are also JSON
+        # Schema keywords (for example, {"required": str}). Detect these
+        # type-valued mappings before treating keyword presence as a schema.
+        is_shorthand_mapping = all(
+            isinstance(value, type) or get_origin(value) is not None
+            for value in tool_def.input_schema.values()
+        )
+        if not is_shorthand_mapping and (
             (isinstance(schema_type, str) and schema_type in json_schema_types)
             or json_schema_keywords.intersection(tool_def.input_schema)
         ):

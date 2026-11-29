@@ -2164,6 +2164,31 @@ class TestTypedDictMcpIntegration:
         assert schema["properties"]["message"] == {"type": "string"}
         assert schema["required"] == ["message"]
 
+    @pytest.mark.parametrize("parameter_name", ["required", "items", "properties"])
+    @pytest.mark.anyio
+    async def test_shorthand_parameter_names_that_are_schema_keywords(
+        self, parameter_name: str
+    ) -> None:
+        @tool("echo", "Echo a value", {parameter_name: str})
+        async def echo(args: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "content": [{"type": "text", "text": args[parameter_name]}]
+            }
+
+        config = create_sdk_mcp_server(
+            name="schema-keyword-shorthand-test", tools=[echo]
+        )
+        async with connected(config) as client:
+            [listed] = await client.list_tools("srv")
+            result = await client.call_tool("srv", "echo", {parameter_name: "OK"})
+
+        assert listed["inputSchema"] == {
+            "type": "object",
+            "properties": {parameter_name: {"type": "string"}},
+            "required": [parameter_name],
+        }
+        assert texts(result) == ["OK"]
+
     @pytest.mark.anyio
     async def test_json_schema_dict_passthrough(self) -> None:
         json_schema = {
@@ -2201,7 +2226,12 @@ class TestTypedDictMcpIntegration:
 
     @pytest.mark.anyio
     async def test_composition_json_schema_dict_passthrough(self) -> None:
-        json_schema = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        json_schema = {
+            "type": "object",
+            "properties": {
+                "value": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            },
+        }
 
         @tool("optional-text", "Accept optional text", json_schema)
         async def optional_text(args: dict[str, Any]) -> dict[str, Any]:

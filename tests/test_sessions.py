@@ -423,16 +423,13 @@ class TestListSessions:
             Path, "iterdir", lambda p: iter(order) if p == directory else iterdir(p)
         )
 
-        # The later tied file loses to the first eligible file at 80. Neither
-        # it nor the older file can affect page two, even if it has a title.
-        reads = Mock()
+        out_of_page_read = Mock(return_value=b"")
         original_open = Path.open
 
         def track_open(path, *args, **kwargs):
             handle = original_open(path, *args, **kwargs)
             if path in (tied, older):
-                handle.read = Mock(wraps=handle.read)
-                reads.attach_mock(handle.read, path.stem)
+                handle.read = out_of_page_read
             return handle
 
         monkeypatch.setattr(Path, "open", track_open)
@@ -440,7 +437,7 @@ class TestListSessions:
             directory=project, include_worktrees=False, offset=1, limit=1
         )
         assert [s.session_id for s in page] == [winner]
-        assert reads.mock_calls == []
+        out_of_page_read.assert_not_called()
 
     def test_page_observes_mtime_when_transcript_is_opened(
         self, claude_config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -458,7 +455,7 @@ class TestListSessions:
         original_open = Path.open
 
         def open_and_touch(path, *args, **kwargs):
-            if path == first:
+            if path == later:
                 os.utime(later, (150, 150))
             return original_open(path, *args, **kwargs)
 

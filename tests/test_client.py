@@ -522,3 +522,29 @@ class TestQuerySetupFailureCleanup:
             mock_transport.close.assert_awaited_once()
 
         anyio.run(_test)
+
+    def test_query_closes_receive_stream_when_transport_close_raises(self):
+        from claude_agent_sdk._internal.query import Query
+
+        mock_transport = AsyncMock()
+        mock_transport.is_ready = Mock(return_value=True)
+        mock_transport.close.side_effect = RuntimeError("transport close failed")
+
+        async def _test():
+            with (
+                patch.object(Query, "start", side_effect=RuntimeError("start failed")),
+                patch.object(
+                    Query,
+                    "close_receive_stream",
+                    autospec=True,
+                    side_effect=Query.close_receive_stream,
+                ) as close_receive_stream,
+                pytest.raises(RuntimeError, match="transport close failed"),
+            ):
+                async for _ in query(prompt="test", transport=mock_transport):
+                    pass
+
+            mock_transport.close.assert_awaited_once()
+            close_receive_stream.assert_called_once()
+
+        anyio.run(_test)

@@ -210,7 +210,9 @@ class InternalClient:
 
         finally:
             if query is not None:
-                await query.close()
-                query.close_receive_stream()
+                try:
+                    await query.close()
+                finally:
+                    query.close_receive_stream()
             else:
                 await chosen_transport.close()

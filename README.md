@@ -30,11 +30,11 @@ async def main():
 anyio.run(main)
 ```
 
-> If `ANTHROPIC_API_KEY` is unset and Claude Code is installed and logged in,
-> the SDK uses the local Claude Code credentials (`~/.claude/.credentials.json`).
-> Environments without them, such as CI or Docker, require the key to be set.
-> Note that Anthropic does not permit claude.ai login for agents built on the
-> SDK; use an API key for those environments.
+> Local development runs can pick up an existing Claude Code login. For CI or
+> containers, configure `ANTHROPIC_API_KEY` or credentials for a supported cloud
+> provider. The [Agent SDK quickstart](https://code.claude.com/docs/en/agent-sdk/quickstart)
+> lists the options and explains when third-party products need approval to offer
+> Claude.ai login.
 
 ## Basic Usage: query()
 

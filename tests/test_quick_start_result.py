@@ -1,29 +1,40 @@
-"""Regression test for #1575: a failed run must not print 'Done: success'."""
+"""Exercise the quickstart's result reporting with an offline message stream."""
 
+import runpy
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+import claude_agent_sdk
 from claude_agent_sdk import ResultMessage
 
 
-def _result(*, subtype: str, is_error: bool) -> ResultMessage:
-    return ResultMessage(
-        subtype=subtype,
-        duration_ms=1,
-        duration_api_ms=1,
-        is_error=is_error,
-        num_turns=1,
-        session_id="test-session",
-    )
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("is_error", "expected_line"),
+    [(True, "Done: error"), (False, "Done: success")],
+)
+async def test_basic_example_reports_result(
+    is_error: bool,
+    expected_line: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async def fake_query(*, prompt: str) -> AsyncIterator[ResultMessage]:
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=is_error,
+            num_turns=1,
+            session_id="test-session",
+        )
 
+    monkeypatch.setattr(claude_agent_sdk, "query", fake_query)
+    example_path = Path(__file__).resolve().parents[1] / "examples" / "quick_start.py"
+    example = runpy.run_path(str(example_path))
+    await example["basic_example"]()
 
-def _done_label(message: ResultMessage) -> str:
-    # Mirrors the line added to examples/quick_start.py.
-    return f"Done: {'error' if message.is_error else message.subtype}"
-
-
-def test_failed_run_with_success_subtype_reports_error():
-    # Observed with an invalid ANTHROPIC_API_KEY: subtype='success',
-    # is_error=True. The old example printed 'Done: success'.
-    assert _done_label(_result(subtype="success", is_error=True)) == "Done: error"
-
-
-def test_successful_run_still_reports_subtype():
-    assert _done_label(_result(subtype="success", is_error=False)) == "Done: success"
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if line.startswith("Done:")] == [expected_line]

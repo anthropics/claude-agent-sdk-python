@@ -240,12 +240,18 @@ def _argument_text(flag: str, value: object) -> str:
 
     A str subclass gives its own characters and a path or bytes its file-system
     text, where str() or an f-string can give Class.NAME or a repr. None raises:
-    an option that reaches this point needs a value.
+    an option that reaches this point needs a value. A container raises too:
+    the CLI would take its repr as the value.
     """
     if value is None:
         raise CLIConnectionError(
             f"The value for {flag} is None. "
             "Set it to a string or path, or remove the option."
+        )
+    if isinstance(value, (dict, list, tuple, set)):
+        raise CLIConnectionError(
+            f"The value for {flag} is a {type(value).__name__}. "
+            "Set it to a string or path."
         )
     if isinstance(value, (bytes, os.PathLike)):
         value = os.fsdecode(value)
@@ -267,7 +273,10 @@ def _flag_and_value(flag: str, value: object) -> list[str]:
 
     A value that begins with "-" goes out as one ``--flag=value`` argument,
     so the CLI cannot read it as an option. Any other value goes out as two.
+    A container goes out as its str(), which extra_args callers may rely on.
     """
+    if isinstance(value, (dict, list, tuple, set)):
+        value = str(value)
     text = _argument_text(flag, value)
     if text.startswith("-"):
         return [_flag_with_value(flag, text)]

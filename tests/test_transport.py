@@ -3061,6 +3061,32 @@ class TestValueTypes:
         with pytest.raises(CLIConnectionError, match=flag):
             transport._build_command()
 
+    @pytest.mark.parametrize(
+        ("overrides", "flag"),
+        [
+            (
+                {"system_prompt": {"type": "preset", "append": ["a", "b"]}},
+                "--append-system-prompt",
+            ),
+            ({"settings": {"permissions": {}}}, "--settings"),
+            ({"model": ("some-model",)}, "--model"),
+            ({"effort": {"high"}}, "--effort"),
+        ],
+        ids=lambda value: value if isinstance(value, str) else "",
+    )
+    def test_container_as_a_value_raises_and_names_the_flag(self, overrides, flag):
+        transport = SubprocessCLITransport(
+            prompt="test", options=make_options(**overrides)
+        )
+        with pytest.raises(CLIConnectionError, match=flag):
+            transport._build_command()
+
+    def test_extra_args_container_is_sent_as_its_str(self):
+        cmd = SubprocessCLITransport(
+            prompt="test", options=make_options(extra_args={"future-flag": ["a"]})
+        )._build_command()
+        assert two_argument_value(cmd, "--future-flag") == "['a']"
+
     def test_options_left_unset_send_no_value(self):
         cmd = SubprocessCLITransport(
             prompt="test",

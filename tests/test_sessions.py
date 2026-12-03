@@ -25,6 +25,7 @@ from claude_agent_sdk._internal.sessions import (
     _extract_first_prompt_from_head,
     _extract_json_string_field,
     _extract_last_json_string_field,
+    _get_worktree_paths,
     _parse_session_info_from_lite,
     _read_session_lite,
     _sanitize_path,
@@ -167,6 +168,14 @@ class TestGitWorktrees:
                 marks=pytest.mark.skipif(os.name == "nt", reason="POSIX path name"),
             ),
             pytest.param(
+                "carriage_return",
+                marks=pytest.mark.skipif(os.name == "nt", reason="POSIX path name"),
+            ),
+            pytest.param(
+                "crlf",
+                marks=pytest.mark.skipif(os.name == "nt", reason="POSIX path name"),
+            ),
+            pytest.param(
                 "record_like",
                 marks=pytest.mark.skipif(os.name == "nt", reason="POSIX path name"),
             ),
@@ -180,6 +189,8 @@ class TestGitWorktrees:
         names = {
             "spaces": "feature branch",
             "newline": "feature\nbranch",
+            "carriage_return": "feature\rbranch",
+            "crlf": "feature\r\nbranch",
             "record_like": f"feature\nworktree {unrelated}",
         }
         worktree = repo.parent / names[path_kind]
@@ -205,6 +216,7 @@ class TestGitWorktrees:
         linked = get_session_info(linked_id, directory=str(repo))
         assert linked is not None
         assert linked.cwd == str(worktree)
+        assert set(_get_worktree_paths(str(repo))) == {str(repo), str(worktree)}
         assert get_session_info(unrelated_id, directory=str(repo)) is None
         assert {
             s.session_id

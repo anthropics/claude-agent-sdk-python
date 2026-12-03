@@ -395,7 +395,6 @@ def _get_worktree_paths(cwd: str) -> list[str]:
             ["git", "worktree", "list", "--porcelain", "-z"],
             cwd=cwd,
             capture_output=True,
-            text=True,
             timeout=5,
             check=False,
         )
@@ -406,10 +405,11 @@ def _get_worktree_paths(cwd: str) -> list[str]:
         return []
 
     paths = []
-    # Worktree paths can contain newlines; only NUL separates porcelain fields.
-    for line in result.stdout.split("\0"):
-        if line.startswith("worktree "):
-            path = unicodedata.normalize("NFC", line[len("worktree ") :])
+    # Parse the NUL-delimited bytes before decoding to preserve CR and LF.
+    prefix = b"worktree "
+    for field in result.stdout.split(b"\0"):
+        if field.startswith(prefix):
+            path = unicodedata.normalize("NFC", os.fsdecode(field[len(prefix) :]))
             paths.append(path)
     return paths
 

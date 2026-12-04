@@ -2094,6 +2094,10 @@ class SessionStore(Protocol):
         Batches arrive at ~100ms cadence during active turns. Entries are
         JSON-safe plain objects — one per line in the local JSONL file.
 
+        An empty ``entries`` list is a no-op: it must not create the key or
+        touch any index, so a key that has only ever received empty appends
+        stays "never written" and :meth:`load` still returns ``None`` for it.
+
         Within a single process, persist entries in append-call order; across
         concurrent processes, order is by storage commit time, not call time.
 

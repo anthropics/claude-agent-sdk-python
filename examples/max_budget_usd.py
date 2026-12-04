@@ -6,6 +6,7 @@ import anyio
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
+    ResultError,
     ResultMessage,
     TextBlock,
     query,
@@ -56,24 +57,26 @@ async def with_tight_budget():
         max_budget_usd=0.0001,  # Very small budget - will be exceeded quickly
     )
 
-    async for message in query(
-        prompt="Read the README.md file and summarize it", options=options
-    ):
-        if isinstance(message, AssistantMessage):
-            for block in message.content:
-                if isinstance(block, TextBlock):
-                    print(f"Claude: {block.text}")
-        elif isinstance(message, ResultMessage):
-            if message.total_cost_usd:
-                print(f"Total cost: ${message.total_cost_usd:.4f}")
-            print(f"Status: {message.subtype}")
-
-            # Check if budget was exceeded
-            if message.subtype == "error_max_budget_usd":
-                print("⚠️  Budget limit exceeded!")
-                print(
-                    "Note: The cost may exceed the budget by up to one API call's worth"
-                )
+    # When the budget stops the run, the CLI reports an error result (yielded
+    # as a ResultMessage with subtype "error_max_budget_usd") and then exits
+    # non-zero, so query() raises ResultError after that message.
+    try:
+        async for message in query(
+            prompt="Read the README.md file and summarize it", options=options
+        ):
+            if isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, TextBlock):
+                        print(f"Claude: {block.text}")
+            elif isinstance(message, ResultMessage):
+                if message.total_cost_usd:
+                    print(f"Total cost: ${message.total_cost_usd:.4f}")
+                print(f"Status: {message.subtype}")
+    except ResultError as e:
+        if e.subtype != "error_max_budget_usd":
+            raise
+        print("⚠️  Budget limit exceeded!")
+        print("Note: The cost may exceed the budget by up to one API call's worth")
     print()
 
 

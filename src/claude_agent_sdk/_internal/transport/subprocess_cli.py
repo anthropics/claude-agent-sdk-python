@@ -727,6 +727,11 @@ class SubprocessCLITransport(Transport):
                 # is attached so the CLI cannot read it as an option.
                 cmd.extend(_flag_and_value("--mcp-config", self._options.mcp_servers))
 
+        if self._options.resume and self._options.hooks:
+            # Deferred tools can replay during CLI startup. Wait for initialize
+            # to install Python hook callbacks before resuming the session.
+            cmd.append("--await-initialize")
+
         if self._options.include_partial_messages:
             cmd.append("--include-partial-messages")
 

@@ -193,7 +193,7 @@ async def _append_jsonl_file_in_batches(
 
 
 def _stage_jsonl_file(file_path: Path, staged_path: Path) -> Path:
-    """Validate a transcript and stage normalized entries before import."""
+    """Validate a transcript and stage its entries before import."""
     staged_path.parent.mkdir(parents=True, exist_ok=True)
     with (
         file_path.open(encoding="utf-8") as stream,
@@ -211,7 +211,8 @@ def _stage_jsonl_file(file_path: Path, staged_path: Path) -> Path:
                 raise SessionImportError(
                     file_path, line_number, "JSON entry must be an object"
                 )
-            staged.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            # Preserve JSON escapes that cannot be encoded as literal UTF-8.
+            staged.write(line + "\n")
     return staged_path
 
 

@@ -72,6 +72,25 @@ class TestMainTranscript:
         assert store.get_entries(key) == entries
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("atomic", [True, False])
+    async def test_imports_escaped_surrogate_without_reserializing(
+        self, claude_dir: Path, cwd: Path, project_key: str, atomic: bool
+    ) -> None:
+        entries = [dict(_entry(0)), {**_entry(1), "text": "cut \ud83d"}]
+        (claude_dir / f"{SESSION_ID}.jsonl").write_text(
+            "\n".join(json.dumps(entry) for entry in entries) + "\n",
+            encoding="utf-8",
+        )
+
+        store = InMemorySessionStore()
+        await import_session_to_store(
+            SESSION_ID, store, directory=str(cwd), atomic=atomic
+        )
+
+        key: SessionKey = {"project_key": project_key, "session_id": SESSION_ID}
+        assert store.get_entries(key) == entries
+
+    @pytest.mark.anyio
     async def test_batching_calls_append_per_chunk(
         self, claude_dir: Path, cwd: Path, project_key: str
     ) -> None:

@@ -429,7 +429,10 @@ def _strip_settings_for_resume(content: bytes) -> bytes:
 
 
 def _write_redacted_credentials(creds_json: str | None, dst: Path) -> None:
-    """Write ``creds_json`` with ``claudeAiOauth.refreshToken`` removed.
+    """Write ``creds_json`` with refresh-capable OAuth grants redacted.
+
+    Removes ``refreshToken`` from ``claudeAiOauth`` and ``hybridOauth``, and
+    drops the ``chatHistoryOauth`` grant entirely (mirrors the TypeScript SDK).
 
     The resumed subprocess runs under a redirected ``CLAUDE_CONFIG_DIR``; if it
     refreshed, the single-use refresh token would be consumed server-side and
@@ -442,10 +445,18 @@ def _write_redacted_credentials(creds_json: str | None, dst: Path) -> None:
     out = creds_json
     try:
         data = json.loads(creds_json)
-        oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
-        if isinstance(oauth, dict) and "refreshToken" in oauth:
-            del oauth["refreshToken"]
-            out = json.dumps(data)
+        if isinstance(data, dict):
+            changed = False
+            for key in ("claudeAiOauth", "hybridOauth"):
+                oauth = data.get(key)
+                if isinstance(oauth, dict) and "refreshToken" in oauth:
+                    del oauth["refreshToken"]
+                    changed = True
+            if "chatHistoryOauth" in data:
+                del data["chatHistoryOauth"]
+                changed = True
+            if changed:
+                out = json.dumps(data)
     except (json.JSONDecodeError, ValueError):
         # Unparseable — write through; subprocess will fail to parse it too.
         pass

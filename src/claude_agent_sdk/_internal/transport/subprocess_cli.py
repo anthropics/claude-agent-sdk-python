@@ -665,7 +665,11 @@ class SubprocessCLITransport(Transport):
                 _flag_with_value("--permission-mode", self._options.permission_mode)
             )
 
-        if self._options.continue_conversation:
+        # With a session_store, the store decides what to continue: a session
+        # it has was already rewritten to --resume before spawn. Otherwise start
+        # fresh, as materialize_resume_session documents, rather than let the
+        # CLI continue a local transcript the store never saw.
+        if self._options.continue_conversation and self._options.session_store is None:
             cmd.append("--continue")
 
         # The CLI declares --resume with an optional value, so as two arguments

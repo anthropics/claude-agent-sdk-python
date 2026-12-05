@@ -660,6 +660,13 @@ class SubprocessCLITransport(Transport):
                 )
             )
 
+        if self._options.permission_prompts is not None:
+            cmd.append(
+                _flag_with_value(
+                    "--permission-prompts", self._options.permission_prompts
+                )
+            )
+
         if self._options.permission_mode:
             cmd.append(
                 _flag_with_value("--permission-mode", self._options.permission_mode)

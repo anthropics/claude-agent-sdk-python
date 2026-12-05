@@ -322,6 +322,7 @@ class SubprocessCLITransport(Transport):
         # First, check for bundled CLI
         bundled_cli = self._find_bundled_cli()
         if bundled_cli:
+            logger.info(f"Using bundled Claude Code CLI: {bundled_cli}")
             return bundled_cli
 
         # Fall back to system-wide search
@@ -385,7 +386,6 @@ class SubprocessCLITransport(Transport):
         bundled_path = Path(__file__).parent.parent.parent / "_bundled" / cli_name
 
         if bundled_path.exists() and bundled_path.is_file():
-            logger.info(f"Using bundled Claude Code CLI: {bundled_path}")
             return str(bundled_path)
 
         return None
@@ -836,6 +836,12 @@ class SubprocessCLITransport(Transport):
         # This allows agents and other large configs to be sent via initialize request
         cmd.extend(["--input-format", "stream-json"])
 
+        # On a resume, the CLI can rerun a tool call that a hook deferred, and do
+        # it before it reads initialize, which registers the hooks. This flag
+        # makes it read initialize first, and it exits if that isn't the first line.
+        if self._should_await_initialize():
+            cmd.append("--await-initialize")
+
         return cmd
 
     async def connect(self) -> None:
@@ -1282,6 +1288,24 @@ class SubprocessCLITransport(Transport):
                 self._cli_path,
                 minimum,
             )
+
+    def _should_await_initialize(self) -> bool:
+        """Whether to pass --await-initialize: on a resume with the bundled CLI.
+
+        The resume can also be set through extra_args. Other CLIs may be too old
+        for the flag and would exit on it. It's also left off when extra_args sets
+        sdk-url, because the CLI refuses the two together.
+        """
+        # A key can hold its value too, as in `sdk-url=<url>`.
+        extra_flags = {key.partition("=")[0] for key in self._options.extra_args}
+        resumes = (
+            self._options.resume
+            or self._options.continue_conversation
+            or extra_flags & {"resume", "continue", "from-pr"}
+        )
+        if not resumes or "sdk-url" in extra_flags:
+            return False
+        return self._cli_path == self._find_bundled_cli()
 
     def is_ready(self) -> bool:
         """Check if transport is ready for communication."""

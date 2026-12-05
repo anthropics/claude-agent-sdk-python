@@ -3,7 +3,6 @@
 import json
 import os
 from collections.abc import AsyncIterable, AsyncIterator
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from . import Transport
@@ -18,6 +17,7 @@ from .types import (
     Message,
     PermissionMode,
     ResultMessage,
+    _agent_definition_to_wire,
     _configure_can_use_tool,
     _hooks_to_internal_format,
 )
@@ -198,7 +198,7 @@ class ClaudeSDKClient:
         agents_dict: dict[str, dict[str, Any]] | None = None
         if self.options.agents:
             agents_dict = {
-                name: {k: v for k, v in asdict(agent_def).items() if v is not None}
+                name: _agent_definition_to_wire(name, agent_def)
                 for name, agent_def in self.options.agents.items()
             }
 

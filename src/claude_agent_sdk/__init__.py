@@ -638,7 +638,9 @@ def create_sdk_mcp_server(
                 }
             )
         except Exception as e:
-            return _tool_error_result(str(e))
+            # str(e) is empty for TimeoutError() and bare asserts; fall back to
+            # the type name so the result is never an empty error.
+            return _tool_error_result(str(e) or type(e).__name__)
 
     server = build_tool_server(name, version, wire_tools, run_tool)
 

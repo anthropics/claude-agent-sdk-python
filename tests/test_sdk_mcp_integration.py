@@ -957,6 +957,23 @@ async def test_handler_exception_is_an_error_result():
 
 
 @pytest.mark.anyio
+async def test_handler_exception_without_a_message_still_names_the_error():
+    # str(e) is empty for TimeoutError() (what asyncio.wait_for raises), a
+    # bare assert and many other exceptions. The model must not be handed an
+    # error result with no text in it.
+    @tool("slow", "Times out", {})
+    async def slow(args: dict[str, Any]) -> dict[str, Any]:
+        raise TimeoutError()
+
+    config = create_sdk_mcp_server(name="srv", tools=[slow])
+    async with connected(config) as client:
+        result = await client.call_tool("srv", "slow", {})
+
+    assert result["isError"] is True
+    assert texts(result) == ["TimeoutError"]
+
+
+@pytest.mark.anyio
 async def test_malformed_handler_payload_is_an_error_result():
     @tool("sloppy", "Forgets the text key", {})
     async def sloppy(args: dict[str, Any]) -> dict[str, Any]:

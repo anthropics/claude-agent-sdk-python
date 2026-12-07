@@ -832,14 +832,15 @@ class TestGetSessionMessages:
         assert len(with_offset) == 2
         assert with_offset[0].uuid == u1
 
-    def test_undecodable_transcript_degrades_to_empty(
+    def test_undecodable_bytes_do_not_drop_valid_lines(
         self, claude_config_dir: Path, tmp_path: Path
     ):
-        """A corrupt (invalid UTF-8) transcript reads like a missing one.
+        """Invalid UTF-8 bytes no longer void the whole transcript.
 
         Regression for #1518: strict UTF-8 decoding raised
-        UnicodeDecodeError (a ValueError, not OSError) out of
-        get_session_messages instead of degrading to [].
+        UnicodeDecodeError out of get_session_messages. Reading with
+        errors="replace" keeps every parseable line — undecodable bytes
+        only damage the single line they are in.
         """
         project_path = str(tmp_path / "proj")
         Path(project_path).mkdir(parents=True)
@@ -848,24 +849,58 @@ class TestGetSessionMessages:
         )
         sid = str(uuid.uuid4())
 
-        # Invalid UTF-8 bytes followed by a valid JSONL line.
+        # Invalid UTF-8 bytes followed by a valid JSONL line: the garbage
+        # line is skipped, the valid line survives.
         (project_dir / f"{sid}.jsonl").write_bytes(
             b"\xff\xfe\n"
             + b'{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n'
         )
+        messages = get_session_messages(sid, directory=project_path)
+        assert [m.uuid for m in messages] == ["u1"]
 
-        assert get_session_messages(sid, directory=project_path) == []
-        # A corrupt subagent transcript degrades the same way. The parent
-        # session file must exist (and be non-empty) for the subagents
-        # directory to resolve, so give it one valid line.
+        # Same for a subagent transcript. The parent session file must
+        # exist (and be non-empty) for the subagents directory to resolve,
+        # so give it one valid line.
         (project_dir / f"{sid}.jsonl").write_bytes(
             b'{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n'
         )
         subagents_dir = project_dir / f"{sid}" / "subagents"
         subagents_dir.mkdir(parents=True)
         agent_id = str(uuid.uuid4())
-        (subagents_dir / f"{agent_id}.jsonl").write_bytes(b"\xff\xfe not utf-8\n")
-        assert get_subagent_messages(sid, agent_id, directory=project_path) == []
+        (subagents_dir / f"{agent_id}.jsonl").write_bytes(
+            b"\xff\xfe not utf-8\n"
+            + b'{"type":"user","uuid":"a1","message":{"role":"user","content":"ok"}}\n'
+        )
+        sub_messages = get_subagent_messages(sid, agent_id, directory=project_path)
+        assert [m.uuid for m in sub_messages] == ["a1"]
+
+    def test_truncated_multibyte_tail_keeps_history(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """A kill mid-write truncates the last line inside a multi-byte char.
+
+        Reported by predmaxim on #1518: appending a partial line like
+        b'{"type":"user","message":"\\xd0' to a valid transcript must not
+        void the earlier history — the damaged tail line is skipped and
+        every complete line before it stays readable.
+        """
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+        u1 = str(uuid.uuid4())
+
+        (project_dir / f"{sid}.jsonl").write_bytes(
+            json.dumps(
+                _make_transcript_entry("user", u1, None, sid, content="你好")
+            ).encode("utf-8")
+            + b"\n"
+            + b'{"type":"user","message":"\xd0'  # killed mid-write, no newline
+        )
+        messages = get_session_messages(sid, directory=project_path)
+        assert [m.uuid for m in messages] == [u1]
 
     def test_filters_meta_messages(self, claude_config_dir: Path, tmp_path: Path):
         """isMeta entries in the chain are filtered from output."""

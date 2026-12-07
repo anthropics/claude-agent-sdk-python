@@ -836,10 +836,14 @@ _TranscriptEntry = dict[str, Any]
 def _try_read_session_file(project_dir: Path, file_name: str) -> str | None:
     """Tries to read a session JSONL file from a project directory."""
     try:
-        return (project_dir / file_name).read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        # ValueError covers UnicodeDecodeError: a corrupt transcript degrades
-        # to None like a missing or unreadable one instead of aborting reads.
+        # errors="replace": a transcript truncated by a kill mid-write keeps
+        # its readable lines — only the damaged tail line turns into U+FFFD
+        # junk that the per-line JSON parsing skips, so earlier history and
+        # later valid lines survive instead of the whole file going to None.
+        return (project_dir / file_name).read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
         return None
 
 
@@ -1619,10 +1623,11 @@ def get_subagent_messages(
         return []
 
     try:
-        content = match.read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        # ValueError covers UnicodeDecodeError: a corrupt subagent transcript
-        # degrades to [] like a missing or unreadable one.
+        # errors="replace" keeps the readable lines of a transcript that was
+        # truncated mid-write; the damaged tail line is skipped by the
+        # per-line JSON parsing below.
+        content = match.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return []
     if not content:
         return []

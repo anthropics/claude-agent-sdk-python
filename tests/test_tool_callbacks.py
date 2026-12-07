@@ -792,6 +792,63 @@ class TestHookCallbacks:
         assert response["subtype"] == "error"
         assert response["request_id"] == "test-failed-hook"
 
+    @pytest.mark.parametrize(
+        ("exc", "expected"),
+        [
+            (TimeoutError(), "TimeoutError"),
+            (RuntimeError(), "RuntimeError"),
+            (RuntimeError("policy service down"), "policy service down"),
+        ],
+        ids=["timeout_no_message", "runtime_no_message", "message_kept"],
+    )
+    @pytest.mark.parametrize("subtype", ["hook_callback", "can_use_tool"])
+    @pytest.mark.anyio
+    async def test_failed_control_request_error_is_never_empty(
+        self, subtype, exc, expected
+    ):
+        """An exception with no message must still yield a non-empty error.
+
+        str(TimeoutError()) is "", which would reach the CLI as a
+        blank error. Fall back to the exception type name.
+        """
+
+        async def failing_hook(input_data, tool_use_id, context):
+            raise exc
+
+        async def failing_permission(tool_name, input_data, context):
+            raise exc
+
+        transport = MockTransport()
+        query = Query(
+            transport=transport,
+            is_streaming_mode=True,
+            can_use_tool=failing_permission,
+            hooks=None,
+        )
+        query.hook_callbacks["failing"] = failing_hook
+
+        request_data: dict[str, Any] = (
+            {"subtype": "hook_callback", "callback_id": "failing", "input": {}}
+            if subtype == "hook_callback"
+            else {
+                "subtype": "can_use_tool",
+                "tool_name": "Read",
+                "input": {},
+                "permission_suggestions": [],
+            }
+        )
+        await query._handle_control_request(
+            {
+                "type": "control_request",
+                "request_id": "test-empty-error",
+                "request": request_data,
+            }
+        )
+
+        response = json.loads(transport.written_messages[-1])["response"]
+        assert response["subtype"] == "error"
+        assert response["error"] == expected
+
 
 class TestClaudeAgentOptionsIntegration:
     """Test that callbacks work through ClaudeAgentOptions."""

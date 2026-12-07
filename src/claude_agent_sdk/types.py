@@ -2751,7 +2751,7 @@ class ClaudeAgentOptions:
     assistant UUID is refused by design.
     """
 
-    agents: dict[str, AgentDefinition] | None = None
+    agents: dict[str, AgentDefinition | dict[str, Any]] | None = None
     """Programmatically define custom subagents invokable via the Agent tool.
 
     Keys are agent names, values are agent definitions.

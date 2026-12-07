@@ -462,3 +462,47 @@ class TestClaudeSDKClientResourceCleanup:
                 receive_stream.receive_nowait()
 
         anyio.run(_test)
+
+
+class TestAgentsValidation:
+    """A non-AgentDefinition ``agents`` value fails before the CLI is spawned."""
+
+    @staticmethod
+    def _options():
+        return ClaudeAgentOptions(
+            agents={
+                "reviewer": {
+                    "description": "Reviews code",
+                    "prompt": "You review code.",
+                }
+            },
+        )
+
+    def test_query_rejects_dict_agent_before_connect(self):
+        mock_transport = AsyncMock()
+
+        async def _test():
+            async for _ in query(
+                prompt="hi", options=self._options(), transport=mock_transport
+            ):
+                pass
+
+        with pytest.raises(TypeError) as exc_info:
+            anyio.run(_test)
+        assert str(exc_info.value) == (
+            "ClaudeAgentOptions.agents['reviewer'] must be an AgentDefinition, got dict"
+        )
+        mock_transport.connect.assert_not_called()
+
+    def test_client_connect_rejects_dict_agent_before_connect(self):
+        from claude_agent_sdk import ClaudeSDKClient
+
+        mock_transport = AsyncMock()
+
+        async def _test():
+            client = ClaudeSDKClient(options=self._options(), transport=mock_transport)
+            await client.connect()
+
+        with pytest.raises(TypeError, match=r"agents\['reviewer'\].*got dict"):
+            anyio.run(_test)
+        mock_transport.connect.assert_not_called()

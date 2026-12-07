@@ -10,6 +10,7 @@ from ..types import (
     ClaudeAgentOptions,
     Message,
     _hooks_to_internal_format,
+    _validate_agents,
 )
 from .message_parser import parse_message
 from .permissions import configure_can_use_tool
@@ -79,6 +80,7 @@ class InternalClient:
     ) -> AsyncGenerator[Message, None]:
         # Validate and configure permission settings (matching TypeScript SDK logic)
         configured_options = configure_can_use_tool(options)
+        _validate_agents(configured_options)
 
         if materialized is not None:
             configured_options = apply_materialized_options(

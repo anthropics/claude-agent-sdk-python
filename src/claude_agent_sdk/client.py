@@ -20,6 +20,7 @@ from .types import (
     ResultMessage,
     _configure_can_use_tool,
     _hooks_to_internal_format,
+    _validate_agents,
 )
 
 
@@ -152,6 +153,7 @@ class ClaudeSDKClient:
 
         # Validate and configure permission settings (matching TypeScript SDK logic)
         options = _configure_can_use_tool(self.options)
+        _validate_agents(options)
 
         if self._materialized is not None:
             options = apply_materialized_options(options, self._materialized)

@@ -2406,6 +2406,27 @@ def _configure_can_use_tool(options: "ClaudeAgentOptions") -> "ClaudeAgentOption
     return replace(options, permission_prompt_tool_name="stdio")
 
 
+def _validate_agents(options: "ClaudeAgentOptions") -> None:
+    """Check that every ``ClaudeAgentOptions.agents`` value is an ``AgentDefinition``.
+
+    Shared by ``query()`` and ``ClaudeSDKClient.connect()`` and called before
+    the CLI is spawned, so a wrong value (for example a plain dict in the
+    TypeScript SDK's shape) fails with a message naming the agent instead of
+    an opaque ``asdict()`` error after the subprocess has started.
+
+    Raises:
+        TypeError: If any value in ``agents`` is not an ``AgentDefinition``.
+    """
+    if not options.agents:
+        return
+    for name, agent_def in options.agents.items():
+        if not isinstance(agent_def, AgentDefinition):
+            raise TypeError(
+                f"ClaudeAgentOptions.agents[{name!r}] must be an AgentDefinition, "
+                f"got {type(agent_def).__name__}"
+            )
+
+
 def _hooks_to_internal_format(
     hooks: "dict[HookEvent, list[HookMatcher]]",
 ) -> dict[str, list[dict[str, Any]]]:

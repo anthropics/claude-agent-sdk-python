@@ -110,6 +110,18 @@ class TestTryAppend:
         _try_append(f, "line3\n")
         assert f.read_text() == "line1\nline2\nline3\n"
 
+    def test_unterminated_last_line_gets_newline(self, tmp_path: Path):
+        """A file without a final newline is terminated before the append.
+
+        Otherwise the new entry is glued onto the last line and neither
+        parses as JSON.
+        """
+        f = tmp_path / "test.jsonl"
+        f.write_bytes(b'{"a":1}')
+        result = _try_append(f, '{"b":2}\n')
+        assert result is True
+        assert f.read_bytes() == b'{"a":1}\n{"b":2}\n'
+
 
 # ---------------------------------------------------------------------------
 # rename_session() tests
@@ -319,6 +331,43 @@ class TestTagSession:
         assert entry["type"] == "tag"
         assert entry["tag"] == "experiment"
         assert entry["sessionId"] == sid
+
+    @pytest.mark.parametrize("mutate", ["tag", "rename"])
+    def test_transcript_without_trailing_newline(
+        self, claude_config_dir: Path, tmp_path: Path, mutate: str
+    ):
+        """The appended entry lands on its own line, and the last one survives.
+
+        A transcript can lack a final newline, e.g. when the CLI was killed
+        mid-write or another tool wrote the file.
+        """
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid, file_path = _make_session_file(project_dir)
+        file_path.write_text(file_path.read_text().rstrip("\n"), encoding="utf-8")
+
+        if mutate == "tag":
+            tag_session(sid, "important", directory=project_path)
+        else:
+            rename_session(sid, "Renamed", directory=project_path)
+
+        lines = file_path.read_text().split("\n")
+        assert lines[-1] == ""
+        entries = [json.loads(line) for line in lines[:-1]]
+        assert [e["type"] for e in entries] == [
+            "user",
+            "assistant",
+            "tag" if mutate == "tag" else "custom-title",
+        ]
+
+        info = list_sessions(directory=project_path)[0]
+        if mutate == "tag":
+            assert info.tag == "important"
+        else:
+            assert info.custom_title == "Renamed"
 
     def test_tag_trimmed(self, claude_config_dir: Path, tmp_path: Path):
         """Leading/trailing whitespace is stripped from tag."""

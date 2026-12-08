@@ -3,7 +3,7 @@
 import sys
 import warnings
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 
@@ -124,6 +124,35 @@ class AgentDefinition:
     background: bool | None = None
     effort: EffortLevel | int | None = None
     permissionMode: PermissionMode | None = None  # noqa: N815
+
+
+def _serialize_agent_definitions(
+    agents: dict[str, AgentDefinition | dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Convert configured agent definitions to the CLI initialize format."""
+    if not agents:
+        return None
+
+    serialized: dict[str, dict[str, Any]] = {}
+    for name, agent in agents.items():
+        if isinstance(agent, dict):
+            try:
+                agent = AgentDefinition(**agent)
+            except TypeError as exc:
+                raise TypeError(
+                    f"ClaudeAgentOptions.agents[{name!r}] is invalid: {exc}"
+                ) from exc
+        elif not isinstance(agent, AgentDefinition):
+            raise TypeError(
+                f"ClaudeAgentOptions.agents[{name!r}] must be an AgentDefinition "
+                f"or dict, got {type(agent).__name__}"
+            )
+
+        serialized[name] = {
+            key: value for key, value in asdict(agent).items() if value is not None
+        }
+
+    return serialized
 
 
 # Permission Update types (matching TypeScript SDK)
@@ -2751,10 +2780,11 @@ class ClaudeAgentOptions:
     assistant UUID is refused by design.
     """
 
-    agents: dict[str, AgentDefinition] | None = None
+    agents: dict[str, AgentDefinition | dict[str, Any]] | None = None
     """Programmatically define custom subagents invokable via the Agent tool.
 
-    Keys are agent names, values are agent definitions.
+    Keys are agent names, and values are :class:`AgentDefinition` instances or
+    dictionaries with the same fields as ``AgentDefinition``.
     """
 
     setting_sources: list[SettingSource] | None = None

@@ -3,7 +3,6 @@
 import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from dataclasses import asdict
 from typing import Any
 
 from ..types import (
@@ -11,6 +10,7 @@ from ..types import (
     Message,
     _configure_can_use_tool,
     _hooks_to_internal_format,
+    _serialize_agent_definitions,
 )
 from .message_parser import parse_message
 from .query import Query, run_end_ceiling_ms, stamp_user_message
@@ -85,6 +85,8 @@ class InternalClient:
                 configured_options, materialized
             )
 
+        agents_dict = _serialize_agent_definitions(configured_options.agents)
+
         # Use provided transport or create subprocess transport
         if transport is not None:
             chosen_transport = transport
@@ -119,14 +121,6 @@ class InternalClient:
             snapshot = sp.get("snapshot")
             if isinstance(snapshot, bool):
                 system_prompt_snapshot = snapshot
-
-        # Convert agents to dict format for initialize request
-        agents_dict = None
-        if configured_options.agents:
-            agents_dict = {
-                name: {k: v for k, v in asdict(agent_def).items() if v is not None}
-                for name, agent_def in configured_options.agents.items()
-            }
 
         # Match ClaudeSDKClient.connect() — without this, query() ignores the env var
         initialize_timeout_ms = int(

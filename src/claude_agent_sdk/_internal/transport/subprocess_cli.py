@@ -614,7 +614,15 @@ class SubprocessCLITransport(Transport):
             settings_obj["sandbox"] = _merge_sandbox_settings(
                 settings_obj.get("sandbox"), cast(dict[str, Any], sandbox)
             )
-        except (OSError, ValueError, TypeError) as e:
+        except OSError as e:
+            if "{" in str(settings):
+                # Probably malformed inline JSON, which can hold secrets. The
+                # original error quotes it as the file name, so leave that out.
+                raise CLIConnectionError(
+                    f"Failed to load settings: {e.strerror}"
+                ) from None
+            raise CLIConnectionError(f"Failed to load settings: {e}") from e
+        except (ValueError, TypeError) as e:
             raise CLIConnectionError(f"Failed to load settings: {e}") from e
         return json.dumps(settings_obj)
 

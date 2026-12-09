@@ -2,6 +2,7 @@
 
 import json
 import os
+import traceback
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import nullcontext
@@ -1829,6 +1830,8 @@ class TestSubprocessCLITransport:
             ("settings.json", "[1, 2]"),
             # Malformed inline JSON
             ('{"env": {"KEY": "secret-value",}}', None),
+            ('{"env": {"KEY": "secret-value"}};', None),
+            ('[{"env": {"KEY": "secret-value"}}]', None),
         ],
     )
     def test_build_command_sandbox_unloadable_settings_raise(
@@ -1847,7 +1850,7 @@ class TestSubprocessCLITransport:
         with pytest.raises(CLIConnectionError, match="settings") as exc_info:
             transport._build_command()
         # Inline settings can hold secrets
-        assert "secret-value" not in str(exc_info.value)
+        assert "secret-value" not in "".join(traceback.format_exception(exc_info.value))
 
     def test_build_command_sandbox_reads_settings_file_with_bom(self, tmp_path):
         """A settings file with a BOM loads, as it does for the CLI."""

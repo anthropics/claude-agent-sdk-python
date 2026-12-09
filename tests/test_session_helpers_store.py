@@ -324,6 +324,33 @@ class TestGetSessionInfoFromStore:
         assert info.custom_title == "My Title"
         assert info.summary == "My Title"
 
+    @pytest.mark.parametrize(
+        "trailing",
+        [
+            {"type": "custom-title", "customTitle": "My Title"},
+            {"type": "tag", "tag": "important"},
+            {"type": "ai-title", "aiTitle": "Generated title"},
+        ],
+    )
+    async def test_last_modified_skips_trailing_metadata(
+        self, trailing: dict[str, Any]
+    ) -> None:
+        """Metadata entries carry no ``timestamp`` and usually come last.
+
+        ``last_modified`` must come from the last entry that has one, not
+        fall back to the wall clock (which also changes on every call).
+        """
+        store = InMemorySessionStore()
+        sid = str(uuid_mod.uuid4())
+        await _seed_chain(store, sid)
+        key: SessionKey = {"project_key": PROJECT_KEY, "session_id": sid}
+        await store.append(key, [{**trailing, "sessionId": sid}])  # type: ignore[list-item]
+
+        info = await get_session_info_from_store(store, sid, directory=DIR)
+        assert info is not None
+        # The last assistant entry: 2024-01-01T00:00:01.000Z.
+        assert info.last_modified == 1704067201000
+
     async def test_cwd_falls_back_to_directory_when_entries_lack_cwd(self) -> None:
         """Disk-path parity: when transcript entries omit ``cwd`` (the
         ``_seed_chain`` helper writes none), ``SDKSessionInfo.cwd`` must fall

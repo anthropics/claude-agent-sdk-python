@@ -1572,6 +1572,22 @@ class TestSpawnFailureCleanup:
             {},
             "",
         ),
+        # options.env beats anything inherited.
+        (
+            {"CLAUDE_CONFIG_DIR": "/opt"},
+            {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/proc"},
+            "/opt",
+        ),
+        (
+            {"CLAUDE_CONFIG_DIR": ""},
+            {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/proc"},
+            "",
+        ),
+        (
+            {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/opt"},
+            {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/proc"},
+            "/opt",
+        ),
         # Left out of env so the subprocess inherits the caller's value.
         ({}, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/proc"}, None),
         ({}, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": ""}, None),

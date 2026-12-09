@@ -90,12 +90,14 @@ def apply_materialized_options(
     still finds its login in the OS credential store.
     """
     env = {**options.env, "CLAUDE_CONFIG_DIR": str(materialized.config_dir)}
-    if (
-        _SECURE_STORAGE_DIR_ENV not in options.env
-        and _SECURE_STORAGE_DIR_ENV not in os.environ
-    ):
-        # "" selects the default entry, used when CLAUDE_CONFIG_DIR is unset.
-        env[_SECURE_STORAGE_DIR_ENV] = _caller_config_dir(options.env) or ""
+    if _SECURE_STORAGE_DIR_ENV not in options.env:
+        # Either variable in options.env beats an inherited one, so an inherited
+        # value can't select a different account's login.
+        if "CLAUDE_CONFIG_DIR" in options.env:
+            env[_SECURE_STORAGE_DIR_ENV] = options.env["CLAUDE_CONFIG_DIR"]
+        elif _SECURE_STORAGE_DIR_ENV not in os.environ:
+            # "" selects the default entry, used when CLAUDE_CONFIG_DIR is unset.
+            env[_SECURE_STORAGE_DIR_ENV] = os.environ.get("CLAUDE_CONFIG_DIR", "")
     return replace(
         options,
         env=env,
@@ -333,11 +335,6 @@ def _write_jsonl(path: Path, entries: list[Any]) -> None:
         path.chmod(0o600)
 
 
-def _caller_config_dir(opt_env: dict[str, str]) -> str | None:
-    """Return the caller's own ``CLAUDE_CONFIG_DIR``, if any."""
-    return opt_env.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
-
-
 def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     """Seed ``tmp_base`` with the caller's auth and user config: ``.credentials.json``
     (refreshToken redacted), ``.claude.json``, and user ``settings.json`` /
@@ -349,7 +346,9 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     - ``.claude.json`` lives at ``$CLAUDE_CONFIG_DIR/.claude.json`` when set,
       else ``~/.claude.json`` (NOT ``~/.claude/.claude.json``)
     """
-    caller_config_dir = _caller_config_dir(opt_env)
+    caller_config_dir = opt_env.get("CLAUDE_CONFIG_DIR") or os.environ.get(
+        "CLAUDE_CONFIG_DIR"
+    )
     source_config_dir = (
         Path(caller_config_dir) if caller_config_dir else Path.home() / ".claude"
     )

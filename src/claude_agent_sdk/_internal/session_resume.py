@@ -444,10 +444,10 @@ def _strip_settings_for_resume(content: bytes) -> bytes:
 def _write_redacted_credentials(creds_json: str | None, dst: Path) -> None:
     """Write ``creds_json`` with ``claudeAiOauth.refreshToken`` removed.
 
-    The resumed subprocess runs under a redirected ``CLAUDE_CONFIG_DIR``; if it
-    refreshed, the single-use refresh token would be consumed server-side and
-    the new tokens written to a location the parent never reads back — leaving
-    the parent's stored creds revoked. With no ``refreshToken``, the
+    This copy is for CLIs that predate ``CLAUDE_SECURESTORAGE_CONFIG_DIR``. If
+    one refreshed, the single-use refresh token would be consumed server-side
+    and the new tokens written to a location the parent never reads back —
+    leaving the parent's stored creds revoked. With no ``refreshToken``, the
     subprocess's refresh check short-circuits.
     """
     if creds_json is None:

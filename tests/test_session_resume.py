@@ -1591,6 +1591,11 @@ class TestSpawnFailureCleanup:
         # Left out of env so the subprocess inherits the caller's value.
         ({}, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/proc"}, None),
         ({}, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": ""}, None),
+        (
+            {},
+            {"CLAUDE_CONFIG_DIR": "/opt", "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/proc"},
+            None,
+        ),
     ],
 )
 def test_secure_storage_dir_points_at_caller_config_dir(

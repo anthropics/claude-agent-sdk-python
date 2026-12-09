@@ -162,9 +162,10 @@ def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any
     option_filesystem = option.get("filesystem")
     credentials = option.get("credentials")
     files = credentials.get("files") if isinstance(credentials, dict) else None
+    # Entries with mode "mask" count too: Claude Code denies reads instead when
+    # it can't mask the path, such as a directory, a glob or a binary file.
     configures_filesystem = "filesystem" in option or (
-        isinstance(files, list)
-        and any(isinstance(f, dict) and f.get("mode") == "deny" for f in files)
+        isinstance(files, list) and len(files) > 0
     )
     sets_disabled = (
         isinstance(option_filesystem, dict) and "disabled" in option_filesystem

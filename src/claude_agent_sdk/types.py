@@ -1169,8 +1169,9 @@ class SandboxFilesystemConfig(TypedDict, total=False):
         allowManagedReadPathsOnly: When true in managed settings, only
             managed-settings allowRead paths are used.
         disabled: macOS and Linux only: turn off filesystem isolation while
-            keeping network isolation, which also drops denyRead and
-            credentials.files deny entries. Default: False
+            keeping network isolation, which also drops denyRead,
+            credentials.files deny entries, and mask entries that Claude Code
+            denies because it can't mask them. Default: False
     """
 
     allowWrite: list[str]
@@ -2903,8 +2904,8 @@ class ClaudeAgentOptions:
     ``network.tlsTerminate`` are replaced whole. Some values from
     ``settings`` are dropped when this option would otherwise lose its
     effect: ``filesystem.disabled: true``, when this option sets
-    ``filesystem`` or a ``credentials.files`` entry with mode "deny" but
-    not ``filesystem.disabled``; and ``network.httpProxyPort`` or
+    ``filesystem`` or any ``credentials.files`` entry but not
+    ``filesystem.disabled``; and ``network.httpProxyPort`` or
     ``network.socksProxyPort``, when this option sets
     ``network.allowedDomains`` (even an empty list), a non-empty
     ``network.deniedDomains`` or ``network.strictAllowlist: true``, but

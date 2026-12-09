@@ -314,14 +314,7 @@ class TestSandboxFilesystemDisabled:
             {"filesystem": {"denyRead": ["~/.ssh"]}},
             {"filesystem": {}},
             {"credentials": {"files": [{"path": "~/.netrc", "mode": "deny"}]}},
-            {
-                "credentials": {
-                    "files": [
-                        {"path": "~/.a", "mode": "mask"},
-                        {"path": "~/.b", "mode": "deny"},
-                    ]
-                }
-            },
+            {"credentials": {"files": [{"path": "~/.aws", "mode": "mask"}]}},
         ],
     )
     def test_settings_disabled_is_dropped_when_option_configures_filesystem(
@@ -338,7 +331,7 @@ class TestSandboxFilesystemDisabled:
         [
             {"enabled": True},
             {"network": {"allowedDomains": ["example.com"]}},
-            {"credentials": {"files": [{"path": "~/.netrc", "mode": "mask"}]}},
+            {"credentials": {"files": []}},
             {"credentials": {"envVars": [{"name": "TOKEN", "mode": "deny"}]}},
         ],
     )

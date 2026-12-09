@@ -54,6 +54,10 @@ logger = logging.getLogger(__name__)
 # CLAUDE_CONFIG_DIR is unset (production OAUTH_FILE_SUFFIX is empty).
 _KEYCHAIN_SERVICE_NAME = "Claude Code-credentials"
 
+# Config dir whose OS credential store entry the CLI uses, when it differs from
+# CLAUDE_CONFIG_DIR.
+_SECURE_STORAGE_DIR_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+
 
 @dataclass
 class MaterializedResume:
@@ -81,14 +85,20 @@ def apply_materialized_options(
 
     Sets ``CLAUDE_CONFIG_DIR`` in ``env``, ``resume`` to the materialized
     session id, and clears ``continue_conversation`` (already resolved to a
-    concrete session id during materialization).
+    concrete session id during materialization). Also sets
+    ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` (unless the caller did) so the CLI
+    still finds its login in the OS credential store.
     """
+    env = {**options.env, "CLAUDE_CONFIG_DIR": str(materialized.config_dir)}
+    if (
+        _SECURE_STORAGE_DIR_ENV not in options.env
+        and _SECURE_STORAGE_DIR_ENV not in os.environ
+    ):
+        # "" selects the default entry, used when CLAUDE_CONFIG_DIR is unset.
+        env[_SECURE_STORAGE_DIR_ENV] = _caller_config_dir(options.env) or ""
     return replace(
         options,
-        env={
-            **options.env,
-            "CLAUDE_CONFIG_DIR": str(materialized.config_dir),
-        },
+        env=env,
         resume=materialized.resume_session_id,
         continue_conversation=False,
     )
@@ -323,6 +333,11 @@ def _write_jsonl(path: Path, entries: list[Any]) -> None:
         path.chmod(0o600)
 
 
+def _caller_config_dir(opt_env: dict[str, str]) -> str | None:
+    """Return the caller's own ``CLAUDE_CONFIG_DIR``, if any."""
+    return opt_env.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
+
+
 def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     """Seed ``tmp_base`` with the caller's auth and user config: ``.credentials.json``
     (refreshToken redacted), ``.claude.json``, and user ``settings.json`` /
@@ -334,9 +349,7 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     - ``.claude.json`` lives at ``$CLAUDE_CONFIG_DIR/.claude.json`` when set,
       else ``~/.claude.json`` (NOT ``~/.claude/.claude.json``)
     """
-    caller_config_dir = opt_env.get("CLAUDE_CONFIG_DIR") or os.environ.get(
-        "CLAUDE_CONFIG_DIR"
-    )
+    caller_config_dir = _caller_config_dir(opt_env)
     source_config_dir = (
         Path(caller_config_dir) if caller_config_dir else Path.home() / ".claude"
     )
@@ -346,7 +359,8 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
 
     # macOS default setup keeps OAuth tokens in the Keychain, not a file.
     # Redirecting CLAUDE_CONFIG_DIR changes the Keychain service-name suffix,
-    # so the subprocess's lookup misses and falls back to plainTextStorage at
+    # so on CLIs that predate CLAUDE_SECURESTORAGE_CONFIG_DIR the
+    # subprocess's lookup misses and falls back to plainTextStorage at
     # ${tmp_base}/.credentials.json. Populate that file from the parent's
     # Keychain so the resumed subprocess can auth. Skipped when env-based
     # auth or a custom config dir is already in play.

@@ -24,6 +24,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk._internal.session_resume import (
     MaterializedResume,
+    apply_materialized_options,
     materialize_resume_session,
 )
 from claude_agent_sdk._internal.session_store import project_key_for_directory
@@ -53,6 +54,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home.mkdir()
     monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     # Clearing the auth env vars above is exactly what makes _copy_auth_files()
@@ -1551,6 +1553,46 @@ class TestSpawnFailureCleanup:
         )
         for d in track_resume_dirs:
             assert not d.exists(), f"leaked temp dir {d}"
+
+
+# ---------------------------------------------------------------------------
+# apply_materialized_options
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("opt_env", "process_env", "expected"),
+    [
+        ({}, {}, ""),
+        ({}, {"CLAUDE_CONFIG_DIR": "/proc"}, "/proc"),
+        ({"CLAUDE_CONFIG_DIR": "/opt"}, {"CLAUDE_CONFIG_DIR": "/proc"}, "/opt"),
+        # A value the caller set wins, even when empty.
+        (
+            {"CLAUDE_CONFIG_DIR": "/opt", "CLAUDE_SECURESTORAGE_CONFIG_DIR": ""},
+            {},
+            "",
+        ),
+        # Left out of env so the subprocess inherits the caller's value.
+        ({}, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/proc"}, None),
+        ({}, {"CLAUDE_SECURESTORAGE_CONFIG_DIR": ""}, None),
+    ],
+)
+def test_secure_storage_dir_points_at_caller_config_dir(
+    opt_env: dict[str, str],
+    process_env: dict[str, str],
+    expected: str | None,
+    isolated_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key, value in process_env.items():
+        monkeypatch.setenv(key, value)
+    materialized = MaterializedResume(tmp_path, SESSION_ID, AsyncMock())
+
+    env = apply_materialized_options(ClaudeAgentOptions(env=opt_env), materialized).env
+
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
+    assert env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") == expected
 
 
 # ---------------------------------------------------------------------------

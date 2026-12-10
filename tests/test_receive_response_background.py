@@ -935,6 +935,59 @@ def test_prompt_sent_ends_a_call_made_only_to_read_background_results() -> None:
     anyio.run(_test)
 
 
+def test_draining_after_an_interrupt_between_turns_ends_at_idle() -> None:
+    """A call is cut short while it waits for a background agent. interrupt()
+    then stops the agent, and the CLI goes idle with no result to read. A
+    prompt sent at once is still answered."""
+
+    async def _test(drain_first: bool) -> None:
+        transport = ScriptedCLI(
+            [state("running"), *LAUNCH_TURN[:-1], echo(LAUNCH_TURN[-1], 0)],
+            [state("running"), *PROMPT_2_TURN[:-1], echo(PROMPT_2_TURN[-1], 1)],
+        )
+        async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+            await client.query("start a background agent")
+            with anyio.move_on_after(0.1):
+                await collect(client)
+            await client.interrupt()
+            await transport._send.send({**task_notification(), "status": "stopped"})
+            await transport._send.send(state("idle"))
+            if drain_first:
+                assert await collect(client) == ["task_notification"]
+            await client.query("prompt 2")
+            assert (await first_result(client))[-1] == "result:ANSWER_2"
+
+    run_on_both_backends(lambda: _test(True))
+    run_on_both_backends(lambda: _test(False))
+
+
+def test_an_unread_idle_does_not_end_a_read_begun_before_the_next_prompt() -> None:
+    """An idle ahead of any result can be left over from a call that stopped at
+    its result. It ends nothing, unless interrupt() was called after that."""
+
+    async def _test() -> None:
+        transport = ScriptedCLI(
+            [state("running"), init(), echo(result("ONE"), 0), state("idle")],
+            [state("running"), *PROMPT_2_TURN[:-1], echo(PROMPT_2_TURN[-1], 1)],
+        )
+        async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+            await client.query("one")
+            await client.interrupt()
+            assert await first_result(client) == ["init", "result:ONE"]
+            seen: list[str] = []
+
+            async def consume() -> None:
+                seen.extend(await first_result(client))
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(consume)
+                await anyio.sleep(0.05)
+                await client.query("prompt 2")
+            assert seen[-1:] == ["result:ANSWER_2"]
+
+    run_on_both_backends(_test)
+
+
 def test_idle_in_an_open_turn_gets_a_short_grace() -> None:
     async def _test() -> None:
         transport = ScriptedCLI(

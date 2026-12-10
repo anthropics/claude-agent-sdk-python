@@ -391,6 +391,8 @@ class Query:
         self._results_list_prompts = False
         # Whether the last result taken off the stream answered a prompt.
         self.last_result_answered_prompt = False
+        # Whether interrupt() has been called since that result was taken off.
+        self.interrupted = False
         self._read_task: TaskHandle | None = None
         self._child_tasks: set[TaskHandle] = set()
         self._inflight_requests: dict[str, TaskHandle] = {}
@@ -1085,6 +1087,7 @@ class Query:
 
     async def interrupt(self) -> None:
         """Send interrupt control request."""
+        self.interrupted = True
         await self._send_control_request({"subtype": "interrupt"})
 
     async def set_permission_mode(self, mode: PermissionMode) -> None:
@@ -1512,6 +1515,7 @@ class Query:
                 # can predate a prompt written before the last answer.)
                 self._pending_prompts.clear()
         elif message.get("type") == "result":
+            self.interrupted = False
             self._account_result(message)
         elif message.get("type") == "command_lifecycle":
             self._note_finished_prompt(message)

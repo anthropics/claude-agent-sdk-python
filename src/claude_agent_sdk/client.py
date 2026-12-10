@@ -621,9 +621,9 @@ class ClaudeSDKClient:
         Note:
             To collect all messages: `messages = [msg async for msg in client.receive_response()]`
             Without ``wait_for_background_agents`` the final message is always
-            a ResultMessage. With it, the list can hold several, and can end
-            on another message if the wait ends some other way (a new prompt,
-            the time limit, or the end of the stream).
+            a ResultMessage. With it, the list can hold several and can end on
+            another message. It can hold no ResultMessage at all if you call
+            ``interrupt()`` between turns and then read what is left.
         """
         if self._query is not None and self._query.read_until_idle:
             async for message in self._receive_until_idle(self._query):
@@ -646,6 +646,8 @@ class ClaudeSDKClient:
           (a finished shell's ``task_notification`` can arrive then);
         - 5 seconds after an ``idle``, if this call's own prompt has not started
           a turn by then. Its answer is then the next call's to read;
+        - after ``interrupt()``, at an ``idle`` with no prompt outstanding, even
+          if this call has read no result;
         - when a later prompt is sent, after this call has read its own
           answer (or once a result has been read, if the call began with no
           prompt outstanding);
@@ -736,6 +738,14 @@ class ClaudeSDKClient:
                         deadline = None
                     elif not turn_open:
                         deadline = between_turns()
+                elif (
+                    query.interrupted
+                    and query.consumed_session_state == "idle"
+                    and query.unanswered_prompts == 0
+                ):
+                    # interrupt() between turns stops the background agents,
+                    # and the CLI then goes idle without another result.
+                    return
                 continue
 
             message = parse_message(data)

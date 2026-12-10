@@ -1018,6 +1018,26 @@ def test_disconnect_while_waiting_ends_the_response() -> None:
     run_on_both_backends(_test)
 
 
+def test_disconnect_in_the_loop_body_ends_the_response() -> None:
+    async def _test(stop_at: str) -> None:
+        transport = ScriptedCLI([state("running"), *LAUNCH_TURN, *BACKGROUND_TURN])
+        client = ClaudeSDKClient(options=opted_in(), transport=transport)
+        await client.connect()
+        await client.query("start a background agent")
+        seen: list[str] = []
+        with anyio.fail_after(2):
+            async for m in client.receive_response():
+                seen.append(describe(m))
+                if seen[-1] == stop_at:
+                    await client.disconnect()
+        assert seen[-1] == stop_at
+
+    # At the first result, as apps written for the default behavior may do, and
+    # in the turn that handles the background agent.
+    run_on_both_backends(lambda: _test("result:LAUNCHED"))
+    run_on_both_backends(lambda: _test("assistant:The background agent found X"))
+
+
 def test_ceiling_counts_only_the_wait_between_turns() -> None:
     async def _test() -> None:
         # Ceiling 100 ms. The owed turn starts after 50 ms and then runs for

@@ -1495,7 +1495,6 @@ class Query:
         resumes, which would lose the frame that arrived as the deadline hit.
         """
         await checkpoint()
-        waited = False
         while True:
             if stop is not None and stop():
                 return None
@@ -1505,16 +1504,13 @@ class Query:
             except anyio.WouldBlock:
                 pass
             except anyio.ClosedResourceError:
-                if waited:
-                    # disconnect() closed both ends while this waited; a
-                    # parked receive() sees that as the end of the stream.
-                    return None
-                raise
+                # disconnect() was called, while this waited or by the code
+                # reading the response: either way the stream is over.
+                return None
             with anyio.CancelScope(deadline=deadline) as scope:
                 await arrived.wait()
             if scope.cancelled_caught:
                 return None
-            waited = True
 
     async def close(self) -> None:
         """Close the query and transport.

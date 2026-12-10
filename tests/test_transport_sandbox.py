@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,8 @@ from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITra
 from claude_agent_sdk.types import ClaudeAgentOptions
 
 DEFAULT_CLI_PATH = "/usr/bin/claude"
+
+POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="//p is a network path")
 
 
 def settings_arg(**kwargs: Any) -> dict[str, Any]:
@@ -359,6 +362,42 @@ class TestSandboxFilesystemDisabled:
             {"filesystem": {"disabled": 1}}, {"filesystem": {"denyRead": ["~/.ssh"]}}
         )
         assert result["filesystem"] == {"disabled": 1, "denyRead": ["~/.ssh"]}
+
+
+class TestSandboxAllowRead:
+    @pytest.mark.parametrize(
+        ("deny", "allow", "kept"),
+        [
+            ("~/p/x", "~/p/x", False),
+            ("~/p/x/", str(Path.home() / "p/x/a"), False),
+            ("~/p/x/**", "~/p/x/a/**", False),
+            ("/p/x", "/p/y/../x/a", False),
+            ("/p/x", " /P/X/a", False),
+            ("/p/x", "../../p/x/a", False),
+            ("/p/x", "./a", False),
+            pytest.param("/p/x", "//p/x/a", False, marks=POSIX_ONLY),
+            ("/p/x", "/p/*", False),
+            ("/p/x", "/p/*/a", False),
+            ("/p/x", "/p/x/*.md", False),
+            ("/", "/p", False),
+            ("~/p/x", "~/p", True),
+            ("~/p/x", "~/p/**", True),
+            ("~/p/x", "~/p/x-old", True),
+            ("~/p/x", "~/q/*.md", True),
+        ],
+    )
+    def test_settings_entry(self, deny: str, allow: str, kept: bool):
+        result = merged_sandbox(
+            {"filesystem": {"allowRead": [allow]}}, {"filesystem": {"denyRead": [deny]}}
+        )
+        assert result["filesystem"]["allowRead"] == ([allow] if kept else [])
+
+    def test_allow_read_set_by_option_is_kept(self):
+        result = merged_sandbox(
+            {"filesystem": {"allowRead": ["~/p/b"]}},
+            {"filesystem": {"denyRead": ["~/p"], "allowRead": ["~/p/a"]}},
+        )
+        assert result["filesystem"]["allowRead"] == ["~/p/a"]
 
 
 class TestSandboxProxyPorts:

@@ -672,6 +672,60 @@ def _write_transcript(project_dir: Path, session_id: str, entries: list[dict]) -
     return file_path
 
 
+def _parallel_tool_turn(
+    sid: str, parent_uuid: str, tools: int, result_order: list[int]
+) -> tuple[list[dict], list[dict]]:
+    """Builds one assistant turn that makes ``tools`` parallel tool calls.
+
+    Matches what the CLI writes: one assistant entry per content block, all
+    sharing the response's ``message.id`` and chained one after another, and
+    one tool_result entry per call whose ``parentUuid`` is that call's own
+    assistant entry. ``result_order`` is the order the results are written in.
+
+    Returns ``(calls, results)``, both in file order.
+    """
+    calls: list[dict] = []
+    for i in range(tools):
+        call = _make_transcript_entry(
+            "assistant",
+            f"call-{i}",
+            calls[-1]["uuid"] if calls else parent_uuid,
+            sid,
+            content=[
+                {"type": "tool_use", "id": f"toolu_{i}", "name": "Read", "input": {}}
+            ],
+            timestamp=f"2026-01-01T00:00:01.{i:03d}Z",
+        )
+        call["message"]["id"] = "msg_parallel"
+        calls.append(call)
+    results = [
+        _make_transcript_entry(
+            "user",
+            f"result-{i}",
+            f"call-{i}",
+            sid,
+            content=[
+                {"type": "tool_result", "tool_use_id": f"toolu_{i}", "content": "ok"}
+            ],
+            sourceToolAssistantUUID=f"call-{i}",
+            timestamp=f"2026-01-01T00:00:02.{position:03d}Z",
+        )
+        for position, i in enumerate(result_order)
+    ]
+    return calls, results
+
+
+def _block_ids(messages: list[SessionMessage], block_type: str, field: str) -> list:
+    """Collects ``field`` from every ``block_type`` content block, in order."""
+    return [
+        block[field]
+        for m in messages
+        if isinstance(m.message["content"], list)
+        for block in m.message["content"]
+        if block["type"] == block_type
+    ]
+
+
 # ---------------------------------------------------------------------------
 # get_session_messages() tests
 # ---------------------------------------------------------------------------
@@ -1081,6 +1135,102 @@ class TestGetSessionMessages:
         messages = get_session_messages(sid, directory=project_path)
         assert len(messages) == 2
 
+    @pytest.mark.parametrize(
+        "result_order",
+        [[0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1]],
+    )
+    def test_parallel_tool_calls_keep_every_call_and_result(
+        self, claude_config_dir: Path, tmp_path: Path, result_order: list[int]
+    ):
+        """A turn with parallel tool calls returns all calls and all results.
+
+        Each result hangs off its own call's assistant entry, so the
+        transcript forks and the parentUuid walk follows only the branch the
+        next turn continued from. Whichever result was written last, the
+        calls and results off that branch must still be returned.
+        """
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+
+        calls, results = _parallel_tool_turn(sid, "prompt", 3, result_order)
+        entries = [
+            _make_transcript_entry("user", "prompt", None, sid, content="read them"),
+            *calls,
+            *results,
+            # The next response continues from the last result written.
+            _make_transcript_entry(
+                "assistant", "answer", results[-1]["uuid"], sid, content="done"
+            ),
+        ]
+        _write_transcript(project_dir, sid, entries)
+
+        messages = get_session_messages(sid, directory=project_path)
+
+        call_ids = _block_ids(messages, "tool_use", "id")
+        result_ids = _block_ids(messages, "tool_result", "tool_use_id")
+        assert call_ids == ["toolu_0", "toolu_1", "toolu_2"]
+        assert sorted(result_ids) == ["toolu_0", "toolu_1", "toolu_2"]
+        assert len({m.uuid for m in messages}) == len(messages) == 8
+        # The turn stays in one piece: prompt, calls, results, answer.
+        assert messages[0].uuid == "prompt"
+        assert [m.type for m in messages[1:7]] == ["assistant"] * 3 + ["user"] * 3
+        assert messages[-1].uuid == "answer"
+
+    def test_parallel_tool_calls_as_last_turn(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """Results are recovered when the parallel turn ends the transcript."""
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+
+        calls, results = _parallel_tool_turn(sid, "prompt", 2, [1, 0])
+        entries = [
+            _make_transcript_entry("user", "prompt", None, sid, content="read them"),
+            *calls,
+            *results,
+        ]
+        _write_transcript(project_dir, sid, entries)
+
+        messages = get_session_messages(sid, directory=project_path)
+        assert [m.uuid for m in messages] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "result-1",
+            "result-0",
+        ]
+
+    def test_parallel_tool_calls_limit_offset(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """Paging counts the recovered calls and results."""
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+
+        calls, results = _parallel_tool_turn(sid, "prompt", 3, [0, 1, 2])
+        entries = [
+            _make_transcript_entry("user", "prompt", None, sid, content="read them"),
+            *calls,
+            *results,
+            _make_transcript_entry("assistant", "answer", "result-2", sid, content="k"),
+        ]
+        _write_transcript(project_dir, sid, entries)
+
+        page = get_session_messages(sid, directory=project_path, limit=3, offset=4)
+        assert [m.uuid for m in page] == ["result-0", "result-1", "result-2"]
+
 
 class TestBuildConversationChain:
     """Unit tests for the _build_conversation_chain helper."""
@@ -1110,6 +1260,254 @@ class TestBuildConversationChain:
         ]
         result = _build_conversation_chain(entries)
         assert result == []
+
+    def test_recovers_sibling_calls_dropped_by_the_walk(self):
+        """Walking back from the first call's result skips the later calls."""
+        calls, results = _parallel_tool_turn("s", "prompt", 3, [1, 2, 0])
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            *results,
+            {"type": "assistant", "uuid": "answer", "parentUuid": "result-0"},
+        ]
+        result = _build_conversation_chain(entries)
+        # The off-branch calls and their results go right after the last
+        # call on the branch, ahead of that branch's own result.
+        assert [e["uuid"] for e in result] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "call-2",
+            "result-1",
+            "result-2",
+            "result-0",
+            "answer",
+        ]
+
+    def test_recovered_results_are_in_completion_order(self):
+        """Recovered results are ordered by timestamp, not by call order."""
+        # The second call finished first.
+        calls, results = _parallel_tool_turn("s", "prompt", 3, [1, 0, 2])
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            *results,
+            {"type": "assistant", "uuid": "answer", "parentUuid": "result-2"},
+        ]
+        result = _build_conversation_chain(entries)
+        assert [e["uuid"] for e in result] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "call-2",
+            "result-1",
+            "result-0",
+            "result-2",
+            "answer",
+        ]
+
+    def test_recovered_calls_are_in_timestamp_order(self):
+        """Recovered sibling calls are ordered by timestamp, not file order."""
+        calls, results = _parallel_tool_turn("s", "prompt", 3, [1, 2, 0])
+        # call-2 reached the file before call-1.
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            calls[0],
+            calls[2],
+            calls[1],
+            *results,
+            {"type": "assistant", "uuid": "answer", "parentUuid": "result-0"},
+        ]
+        result = _build_conversation_chain(entries)
+        assert [e["uuid"] for e in result][1:4] == ["call-0", "call-1", "call-2"]
+
+    def test_sequential_tool_calls_are_unchanged(self):
+        """A response whose calls ran one at a time has nothing to recover."""
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            {
+                "type": "assistant",
+                "uuid": "call-0",
+                "parentUuid": "prompt",
+                "message": {
+                    "id": "msg_1",
+                    "content": [{"type": "tool_use", "id": "toolu_0"}],
+                },
+            },
+            {
+                "type": "user",
+                "uuid": "result-0",
+                "parentUuid": "call-0",
+                "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_0"}]
+                },
+            },
+            {
+                "type": "assistant",
+                "uuid": "call-1",
+                "parentUuid": "result-0",
+                "message": {
+                    "id": "msg_1",
+                    "content": [{"type": "tool_use", "id": "toolu_1"}],
+                },
+            },
+            {
+                "type": "user",
+                "uuid": "result-1",
+                "parentUuid": "call-1",
+                "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1"}]
+                },
+            },
+        ]
+        result = _build_conversation_chain(entries)
+        assert result == entries
+
+    def test_abandoned_branch_is_not_recovered(self):
+        """A retried turn's old response stays off the chain.
+
+        Only entries that share a response id with the chain are recovered;
+        an earlier attempt at the same turn is a different response.
+        """
+        calls, results = _parallel_tool_turn("s", "prompt", 2, [0, 1])
+        old = {
+            "type": "assistant",
+            "uuid": "old-call",
+            "parentUuid": "prompt",
+            "message": {
+                "id": "msg_abandoned",
+                "content": [{"type": "tool_use", "id": "toolu_old"}],
+            },
+        }
+        old_result = {
+            "type": "user",
+            "uuid": "old-result",
+            "parentUuid": "old-call",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_old"}]
+            },
+        }
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            old,
+            old_result,
+            *calls,
+            *results,
+        ]
+        result = _build_conversation_chain(entries)
+        assert [e["uuid"] for e in result] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "result-0",
+            "result-1",
+        ]
+
+    def test_recovers_result_whose_parent_is_outside_the_turn(self):
+        """A result is matched to its call by tool_use_id when its
+        parentUuid does not point at one of the response's entries."""
+        calls, results = _parallel_tool_turn("s", "prompt", 2, [0, 1])
+        results[0]["parentUuid"] = "missing"
+        del results[0]["sourceToolAssistantUUID"]
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            *results,
+            {"type": "assistant", "uuid": "answer", "parentUuid": "result-1"},
+        ]
+        result = _build_conversation_chain(entries)
+        assert [e["uuid"] for e in result] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "result-0",
+            "result-1",
+            "answer",
+        ]
+
+    def test_does_not_duplicate_an_answered_call(self):
+        """A stray second result for a call the chain already answers is
+        left out."""
+        calls, results = _parallel_tool_turn("s", "prompt", 2, [0, 1])
+        duplicate = {
+            **results[1],
+            "uuid": "result-1-copy",
+            "parentUuid": "elsewhere",
+        }
+        del duplicate["sourceToolAssistantUUID"]
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            *results,
+            duplicate,
+            {"type": "assistant", "uuid": "answer", "parentUuid": "result-1"},
+        ]
+        result = _build_conversation_chain(entries)
+        assert [e["uuid"] for e in result] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "result-0",
+            "result-1",
+            "answer",
+        ]
+
+    def test_does_not_pull_in_another_agents_result(self):
+        """A sidechain result that reuses a main-chain tool_use_id is not
+        matched to the main chain's call."""
+        calls, results = _parallel_tool_turn("s", "prompt", 2, [0, 1])
+        results[0]["parentUuid"] = "sidechain-call"
+        results[0]["isSidechain"] = True
+        results[0]["agentId"] = "agent-1"
+        del results[0]["sourceToolAssistantUUID"]
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            *results,
+            {"type": "assistant", "uuid": "answer", "parentUuid": "result-1"},
+        ]
+        result = _build_conversation_chain(entries)
+        assert [e["uuid"] for e in result] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "result-1",
+            "answer",
+        ]
+
+    def test_recovery_tolerates_malformed_entries(self):
+        """Odd shapes in unrelated fields do not break chain building."""
+        calls, results = _parallel_tool_turn("s", "prompt", 2, [0, 1])
+        results[0]["timestamp"] = 12345
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            *results,
+            {"type": "assistant", "uuid": "no-message", "parentUuid": "result-1"},
+            {
+                "type": "assistant",
+                "uuid": "odd",
+                "parentUuid": "no-message",
+                "message": {"id": 7, "content": ["text", None, {"type": "tool_use"}]},
+            },
+            {
+                "type": "user",
+                "uuid": "odd-result",
+                "parentUuid": "odd",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": 3}]},
+            },
+        ]
+        result = _build_conversation_chain(entries)
+        assert [e["uuid"] for e in result] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "result-0",
+            "result-1",
+            "no-message",
+            "odd",
+            "odd-result",
+        ]
 
 
 class TestSessionMessageType:
@@ -1993,3 +2391,312 @@ class TestGetSubagentMessages:
         (subagents_dir / "agent-empty.jsonl").write_text("")
 
         assert get_subagent_messages(sid, "empty", directory=project_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Long-path fallback — hash-suffix compat vs other projects sharing the prefix
+# ---------------------------------------------------------------------------
+
+# A path whose sanitized form exceeds MAX_SANITIZED_LENGTH; subpaths of it
+# share the truncated 200-char prefix with each other.
+# Resolved as the SDK resolves directory= (adds the drive on Windows).
+_LONG_BASE = os.path.realpath("/" + "x" * 210)
+
+
+def _make_cli_project_dir(
+    config_dir: Path, project_path: str, hash_suffix: str
+) -> Path:
+    """Creates a project directory as the CLI would, with a foreign hash.
+
+    Older CLI builds hashed long paths with Bun.hash while this SDK uses
+    simpleHash, so their directory for the same path has a different suffix.
+    """
+    sanitized = _sanitize_path(project_path)
+    assert len(sanitized) > 200, "fixture path must exceed MAX_SANITIZED_LENGTH"
+    name = f"{sanitized[:200]}-{hash_suffix}"
+    assert name != sanitized, "fixture suffix must differ from simpleHash"
+    project_dir = config_dir / "projects" / name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    return project_dir
+
+
+class TestLongPathFallback:
+    """The >200-char prefix fallback must tolerate hash mismatches for the
+    SAME project path (older CLI Bun.hash vs SDK simpleHash) without resolving a
+    DIFFERENT project path that shares the 200-char sanitized prefix."""
+
+    def test_hash_mismatch_still_resolves(self, claude_config_dir: Path):
+        """Compat: a CLI-created dir (foreign hash suffix) is still found."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid, _ = _make_session_file(cli_dir, cwd=project_a)
+
+        sessions = list_sessions(directory=project_a, include_worktrees=False)
+        assert [s.session_id for s in sessions] == [sid]
+        assert get_session_info(sid, directory=project_a) is not None
+
+    def test_other_project_sharing_prefix_not_listed(self, claude_config_dir: Path):
+        """Another long path sharing the prefix must not resolve."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        project_b = _LONG_BASE + os.sep + "beta"
+        assert _sanitize_path(project_a)[:200] == _sanitize_path(project_b)[:200]
+
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid, _ = _make_session_file(cli_dir, cwd=project_a)
+
+        assert list_sessions(directory=project_b, include_worktrees=False) == []
+        assert get_session_info(sid, directory=project_b) is None
+
+    def test_two_long_projects_sharing_prefix_resolve_separately(
+        self, claude_config_dir: Path
+    ):
+        project_a = _LONG_BASE + os.sep + "alpha"
+        project_b = _LONG_BASE + os.sep + "beta"
+        dir_a = _make_cli_project_dir(claude_config_dir, project_a, "bunaaa")
+        dir_b = _make_cli_project_dir(claude_config_dir, project_b, "bunbbb")
+        sid_a, _ = _make_session_file(dir_a, cwd=project_a)
+        sid_b, _ = _make_session_file(dir_b, cwd=project_b)
+
+        ids_a = [
+            s.session_id
+            for s in list_sessions(directory=project_a, include_worktrees=False)
+        ]
+        ids_b = [
+            s.session_id
+            for s in list_sessions(directory=project_b, include_worktrees=False)
+        ]
+        assert ids_a == [sid_a]
+        assert ids_b == [sid_b]
+
+    def test_relocated_stamp_outranks_stale_head_cwd(self, claude_config_dir: Path):
+        """A transcript relocated into this project's dir (the CLI's /cd
+        handling) keeps its original cwd in the head; the appended
+        "relocated" stamp names its current home and must win."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid = str(uuid.uuid4())
+        lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": "/somewhere/else",
+                    "message": {"role": "user", "content": "hello"},
+                },
+                **_COMPACT,
+            ),
+            json.dumps({"type": "relocated", "relocatedCwd": project_a}, **_COMPACT),
+        ]
+        (cli_dir / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        sessions = list_sessions(directory=project_a, include_worktrees=False)
+        assert [s.session_id for s in sessions] == [sid]
+
+    def test_relocated_stamp_nested_in_tool_payload_ignored(
+        self, claude_config_dir: Path
+    ):
+        """A tool payload shaped like a relocated entry is an object, so it
+        serializes unescaped into its transcript line. It must neither
+        resolve the nested path nor mask the genuine head cwd."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        project_b = _LONG_BASE + os.sep + "beta"
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid = str(uuid.uuid4())
+        lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": project_a,
+                    "message": {"role": "user", "content": "hello"},
+                },
+                **_COMPACT,
+            ),
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "x",
+                                "name": "mcp__foo__bar",
+                                "input": {
+                                    "type": "relocated",
+                                    "relocatedCwd": project_b,
+                                },
+                            }
+                        ],
+                    },
+                },
+                **_COMPACT,
+            ),
+        ]
+        (cli_dir / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        assert list_sessions(directory=project_b, include_worktrees=False) == []
+        sessions = list_sessions(directory=project_a, include_worktrees=False)
+        assert [s.session_id for s in sessions] == [sid]
+
+    def test_nested_cwd_before_top_level_stamp_ignored(self, claude_config_dir: Path):
+        """The CLI's writer key order stamps the top-level cwd AFTER the
+        message spread, so nested unescaped objects (tool_use input,
+        toolUseResult) serialize BEFORE it within the line. A naive
+        first-occurrence scan would extract the nested value; strict
+        extraction must pin cwd to the top level."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        project_b = _LONG_BASE + os.sep + "beta"
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid = str(uuid.uuid4())
+        line = json.dumps(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": "run the tool"},
+                "toolUseResult": {"cwd": project_b},
+                "cwd": project_a,
+            },
+            **_COMPACT,
+        )
+        (cli_dir / f"{sid}.jsonl").write_text(line + "\n", encoding="utf-8")
+
+        assert list_sessions(directory=project_b, include_worktrees=False) == []
+        sessions = list_sessions(directory=project_a, include_worktrees=False)
+        assert [s.session_id for s in sessions] == [sid]
+
+    def test_nested_only_cwd_line_skipped_for_later_genuine_stamp(
+        self, claude_config_dir: Path
+    ):
+        """A head whose first line carries cwd only inside a nested payload
+        (no top-level stamp at all) must neither resolve the nested value nor
+        mask a later line's genuine top-level cwd."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        project_b = _LONG_BASE + os.sep + "beta"
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid = str(uuid.uuid4())
+        lines = [
+            json.dumps(
+                {
+                    "type": "summary",
+                    "summary": "earlier work",
+                    "leafUuid": "22222222-2222-2222-2222-222222222222",
+                    "toolUseResult": {"cwd": project_b},
+                },
+                **_COMPACT,
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": "hi"},
+                    "cwd": project_a,
+                },
+                **_COMPACT,
+            ),
+        ]
+        (cli_dir / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        assert list_sessions(directory=project_b, include_worktrees=False) == []
+        sessions = list_sessions(directory=project_a, include_worktrees=False)
+        assert [s.session_id for s in sessions] == [sid]
+
+    def test_exact_dir_resolves_without_cwd_evidence(self, claude_config_dir: Path):
+        """Back-compat: exact-name dirs (SDK simpleHash) are returned without
+        a content check — sessions stored without cwd evidence keep working."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        exact_dir = _make_project_dir(claude_config_dir, project_a)
+        sid, _ = _make_session_file(exact_dir)  # no cwd field
+
+        sessions = list_sessions(directory=project_a, include_worktrees=False)
+        assert [s.session_id for s in sessions] == [sid]
+
+    def test_fallback_dir_without_cwd_evidence_not_matched(
+        self, claude_config_dir: Path
+    ):
+        """A prefix-matched dir with no cwd evidence is not resolved: it
+        cannot be distinguished from another project's directory."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        _make_session_file(cli_dir)  # no cwd field
+
+        assert list_sessions(directory=project_a, include_worktrees=False) == []
+
+    def test_worktree_scan_verifies_prefix_matches(
+        self, claude_config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The worktree scan applies the same rules: hash-mismatched dirs of
+        real worktrees are found via cwd evidence; prefix-sharing dirs of
+        unrelated projects are not swept in."""
+        import claude_agent_sdk._internal.sessions as sessions_mod
+
+        main = os.path.realpath("/main/repo")
+        wt_long = _LONG_BASE + os.sep + "alpha"  # a worktree with a long path
+        other_long = _LONG_BASE + os.sep + "beta"  # not a worktree; same prefix
+
+        main_dir = _make_project_dir(claude_config_dir, main)
+        sid_main, _ = _make_session_file(main_dir, cwd=main)
+        wt_dir = _make_cli_project_dir(claude_config_dir, wt_long, "bunh4sh")
+        sid_wt, _ = _make_session_file(wt_dir, cwd=wt_long)
+        other_dir = _make_cli_project_dir(claude_config_dir, other_long, "bunzzz")
+        sid_other, _ = _make_session_file(other_dir, cwd=other_long)
+
+        monkeypatch.setattr(
+            sessions_mod, "_get_worktree_paths", lambda cwd: [main, wt_long]
+        )
+
+        sessions = list_sessions(directory=main)
+        ids = {s.session_id for s in sessions}
+        assert ids == {sid_main, sid_wt}
+        assert sid_other not in ids
+
+    def test_long_first_prompt_still_resolves(self, claude_config_dir: Path):
+        """The first entry with a cwd can end past the 64KB head window."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid = str(uuid.uuid4())
+        line = json.dumps(
+            {
+                "type": "user",
+                "uuid": str(uuid.uuid4()),
+                "parentUuid": None,
+                "sessionId": sid,
+                "message": {"role": "user", "content": "x" * 100_000},
+                "cwd": project_a,
+            },
+            **_COMPACT,
+        )
+        (cli_dir / f"{sid}.jsonl").write_text(line + "\n", encoding="utf-8")
+
+        assert len(get_session_messages(sid, directory=project_a)) == 1
+
+    def test_unparseable_sibling_does_not_break_lookup(self, claude_config_dir: Path):
+        """A prefix-sharing directory with lines that can't be parsed is skipped."""
+        project_a = _LONG_BASE + os.sep + "alpha"
+        project_b = _LONG_BASE + os.sep + "beta"
+        other = _make_cli_project_dir(claude_config_dir, project_b, "aaa")
+        (other / f"{uuid.uuid4()}.jsonl").write_text(
+            '{"cwd":' + "[" * 200_000 + "\n", encoding="utf-8"
+        )
+        (other / "dir.jsonl").mkdir()
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid, _ = _make_session_file(cli_dir, cwd=project_a)
+
+        sessions = list_sessions(directory=project_a, include_worktrees=False)
+        assert [s.session_id for s in sessions] == [sid]
+
+    def test_worktree_listing_agrees_with_lookup(
+        self, claude_config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Every session listed through a worktree can also be looked up."""
+        import claude_agent_sdk._internal.sessions as sessions_mod
+
+        main = os.path.realpath("/main/repo")
+        wt_long = _LONG_BASE + os.sep + "alpha"
+        _make_session_file(_make_project_dir(claude_config_dir, wt_long), cwd=wt_long)
+        old_dir = _make_cli_project_dir(claude_config_dir, wt_long, "bunh4sh")
+        _make_session_file(old_dir, cwd=wt_long)
+        monkeypatch.setattr(
+            sessions_mod, "_get_worktree_paths", lambda cwd: [main, wt_long]
+        )
+
+        sessions = list_sessions(directory=main)
+        assert sessions
+        for s in sessions:
+            assert get_session_info(s.session_id, directory=main) is not None

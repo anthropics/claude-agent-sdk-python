@@ -161,8 +161,15 @@ def test_initialize_omits_forward_subagent_text_by_default():
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_forward_subagent_text_option_reaches_initialize(enabled):
-    """ClaudeAgentOptions.forward_subagent_text is plumbed through query()."""
+@pytest.mark.parametrize(
+    ("option", "field"),
+    [
+        ("forward_subagent_text", "forwardSubagentText"),
+        ("ask_when_auto_mode_cannot_check", "askWhenAutoModeCannotCheck"),
+    ],
+)
+def test_boolean_option_reaches_initialize(option, field, enabled):
+    """query() sends the option in initialize, and only when it is on."""
 
     async def _test():
         mock_transport = _make_mock_transport(messages=_ASSISTANT_AND_RESULT)
@@ -182,12 +189,13 @@ def test_forward_subagent_text_option_reaches_initialize(enabled):
             mock_cls.return_value = mock_transport
             async for _ in query(
                 prompt="Hello",
-                options=ClaudeAgentOptions(forward_subagent_text=enabled),
+                options=ClaudeAgentOptions(**{option: enabled}),
             ):
                 pass
 
         assert captured["subtype"] == "initialize"
-        assert captured.get("forwardSubagentText") == (True if enabled else None)
+        assert (field in captured) is enabled
+        assert captured.get(field) is (True if enabled else None)
 
     anyio.run(_test)
 

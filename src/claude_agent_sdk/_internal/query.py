@@ -1193,11 +1193,41 @@ class Query:
                     + "\n"
                 )
                 # This prompt owes a run of its own, result included: an
-                # earlier one having ended does not end it.
+                # earlier one having ended does not end it. Snapshot prior
+                # run state so a failed write rolls back cleanly without
+                # clobbering concurrent _read_messages() updates.
+                prev_event = self._run_ended_event
+                prev_result_received = self._result_received
+                prev_session_state = self._session_state
                 self._reopen_run()
+                reopened_event = self._run_ended_event
                 self._result_received = False
                 self._clear_run_end_ceiling()
-                await self.transport.write(line)
+                try:
+                    await self.transport.write(line)
+                except Exception:
+                    self._result_received = (
+                        self._result_received or prev_result_received
+                    )
+                    if (
+                        prev_event.is_set()
+                        and self._run_ended_event is reopened_event
+                        and not self._run_ended_event.is_set()
+                        and not self._turn_in_progress
+                        and not self._inflight_tasks
+                        and self._session_state == prev_session_state
+                        and self._session_state in (None, "idle")
+                    ):
+                        self._run_ended_event = prev_event
+                    elif (
+                        self._result_received
+                        and self._session_state == "idle"
+                        and not self._turn_in_progress
+                    ):
+                        self._maybe_end_run()
+                    else:
+                        self._rearm_run_end_ceiling_between_turns()
+                    raise
                 written += 1
         except Exception as e:
             # A user-supplied prompt iterable (or the write) failed. Don't

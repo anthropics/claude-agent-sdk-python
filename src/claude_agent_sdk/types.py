@@ -1314,6 +1314,9 @@ class SandboxCredentialsConfig(TypedDict, total=False):
     """Credentials to hide from sandboxed commands.
 
     Attributes:
+        preset: "standard" keeps sandboxed commands from reading well-known
+            credential stores, such as ~/.ssh and ~/.aws; "none" turns that
+            off. Needs Claude Code 2.1.341 or later. Default: "standard"
         files: Credential files or directories to protect.
         envVars: Environment variables to protect.
         allowPlaintextInject: Allow the real value to be sent over plain HTTP.
@@ -1323,6 +1326,7 @@ class SandboxCredentialsConfig(TypedDict, total=False):
         sigv4: How to handle AWS requests the proxy cannot re-sign.
     """
 
+    preset: Literal["standard", "none"]
     files: list[SandboxCredentialFileEntry]
     envVars: list[SandboxCredentialEnvVarEntry]
     allowPlaintextInject: bool
@@ -2995,7 +2999,8 @@ class ClaudeAgentOptions:
     ``network.tlsTerminate`` are replaced whole. Some values from
     ``settings`` are dropped when this option would otherwise lose its
     effect: ``filesystem.disabled: true``, when this option sets
-    ``filesystem`` or any ``credentials.files`` entry but not
+    ``filesystem``, any ``credentials.files`` entry or
+    ``credentials.preset: "standard"``, but not
     ``filesystem.disabled``; a ``filesystem.allowRead`` path at or
     inside one in this option's ``filesystem.denyRead``, unless this option
     sets ``allowRead``; and ``network.httpProxyPort`` or

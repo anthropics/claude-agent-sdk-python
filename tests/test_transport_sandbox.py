@@ -318,6 +318,7 @@ class TestSandboxFilesystemDisabled:
             {"filesystem": {}},
             {"credentials": {"files": [{"path": "~/.netrc", "mode": "deny"}]}},
             {"credentials": {"files": [{"path": "~/.aws", "mode": "mask"}]}},
+            {"credentials": {"preset": "standard"}},
         ],
     )
     def test_settings_disabled_is_dropped_when_option_configures_filesystem(
@@ -335,6 +336,7 @@ class TestSandboxFilesystemDisabled:
             {"enabled": True},
             {"network": {"allowedDomains": ["example.com"]}},
             {"credentials": {"files": []}},
+            {"credentials": {"preset": "none"}},
             {"credentials": {"envVars": [{"name": "TOKEN", "mode": "deny"}]}},
         ],
     )
@@ -391,6 +393,34 @@ class TestSandboxAllowRead:
             {"filesystem": {"allowRead": [allow]}}, {"filesystem": {"denyRead": [deny]}}
         )
         assert result["filesystem"]["allowRead"] == ([allow] if kept else [])
+
+    @pytest.mark.parametrize(
+        ("deny", "allow", "kept"),
+        [
+            ("~/p", "{env_home}/p/a", False),
+            ("{env_home}/p", "~/p/a", False),
+            ("~/p", "{own_home}/p/a", True),
+        ],
+    )
+    def test_tilde_is_the_home_set_in_env(
+        self, tmp_path: Path, deny: str, allow: str, kept: bool
+    ):
+        homes = {"env_home": tmp_path, "own_home": Path.home()}
+        deny, allow = deny.format(**homes), allow.format(**homes)
+        result = settings_arg(
+            settings=json.dumps({"sandbox": {"filesystem": {"allowRead": [allow]}}}),
+            sandbox={"filesystem": {"denyRead": [deny]}},
+            env={"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        )
+        assert result["sandbox"]["filesystem"]["allowRead"] == ([allow] if kept else [])
+
+    def test_no_home_folder_does_not_raise(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(os.path, "expanduser", lambda path: path)
+        result = merged_sandbox(
+            {"filesystem": {"allowRead": ["~/p/a"]}},
+            {"filesystem": {"denyRead": ["~/p"]}},
+        )
+        assert result["filesystem"]["allowRead"] == []
 
     def test_allow_read_set_by_option_is_kept(self):
         result = merged_sandbox(

@@ -150,9 +150,9 @@ def _merge_sandbox_block(
     return merged
 
 
-def _comparable_path(path: str) -> str:
+def _comparable_path(path: str, home: str) -> str:
     """Make a sandbox path normal and lowercase, without ``~`` or a last ``/**``."""
-    path = re.sub(r"^~(?=$|[\\/])", lambda _: str(Path.home()), path.strip())
+    path = re.sub(r"^~(?=$|[\\/])", lambda _: home, path.strip())
     path = os.path.normpath(re.sub(r"[\\/]\*\*$", "/", path))
     return re.sub(r"^//+", "/", path).lower()
 
@@ -173,11 +173,13 @@ def _reopens_any(allowed: str, denied_paths: list[str]) -> bool:
     )
 
 
-def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any]:
+def _merge_sandbox_settings(
+    base: Any, sandbox: dict[str, Any], home: str
+) -> dict[str, Any]:
     """Combine the settings' ``sandbox`` block with the sandbox option.
 
     ``sandbox`` is the caller's dict and is not changed; ``base`` was parsed
-    for this call, so it may be changed.
+    for this call, so it may be changed. ``home`` is what ``~`` stands for.
     """
     option = _without_none(sandbox)
     merged = _merge_sandbox_block(base, option)
@@ -185,10 +187,13 @@ def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any
     option_filesystem = option.get("filesystem")
     credentials = option.get("credentials")
     files = credentials.get("files") if isinstance(credentials, dict) else None
+    preset = credentials.get("preset") if isinstance(credentials, dict) else None
     # Entries with mode "mask" count too: Claude Code denies reads instead when
     # it can't mask the path, such as a directory, a glob or a binary file.
-    configures_filesystem = "filesystem" in option or (
-        isinstance(files, list) and len(files) > 0
+    configures_filesystem = (
+        "filesystem" in option
+        or preset == "standard"
+        or (isinstance(files, list) and len(files) > 0)
     )
     sets_disabled = (
         isinstance(option_filesystem, dict) and "disabled" in option_filesystem
@@ -212,13 +217,13 @@ def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any
             and isinstance(allow_read, list)
         ):
             denied_paths = [
-                _comparable_path(p) for p in deny_read if isinstance(p, str)
+                _comparable_path(p, home) for p in deny_read if isinstance(p, str)
             ]
             merged_filesystem["allowRead"] = [
                 entry
                 for entry in allow_read
                 if not isinstance(entry, str)
-                or not _reopens_any(_comparable_path(entry), denied_paths)
+                or not _reopens_any(_comparable_path(entry, home), denied_paths)
             ]
 
     option_network = option.get("network")
@@ -701,8 +706,14 @@ class SubprocessCLITransport(Transport):
                 if not isinstance(parsed, dict):
                     raise TypeError(f"{path} must contain a JSON object")
                 settings_obj = parsed
+            home_variable = "USERPROFILE" if os.name == "nt" else "HOME"
             settings_obj["sandbox"] = _merge_sandbox_settings(
-                settings_obj.get("sandbox"), cast(dict[str, Any], sandbox)
+                settings_obj.get("sandbox"),
+                cast(dict[str, Any], sandbox),
+                # Unlike Path.home(), expanduser doesn't raise without a home folder.
+                os.fsdecode(
+                    self._options.env.get(home_variable) or os.path.expanduser("~")  # noqa: PTH111
+                ),
             )
         except OSError as e:
             if "{" in str(settings):

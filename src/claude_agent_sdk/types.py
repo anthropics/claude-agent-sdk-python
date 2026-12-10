@@ -3017,6 +3017,10 @@ class ClaudeAgentOptions:
     ``settings`` when ``settings`` is unset, and is never sent as a second
     ``--settings`` flag, which would replace the merged value.
 
+    When the settings come from a file, that file is added to
+    ``filesystem.denyWrite`` and gets an Edit ask rule, which applies even in
+    ``bypassPermissions`` mode.
+
     See https://docs.anthropic.com/en/docs/claude-code/settings#sandbox-settings.
     """
 

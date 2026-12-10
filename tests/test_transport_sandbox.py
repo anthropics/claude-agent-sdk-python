@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import pytest
 
@@ -514,10 +515,10 @@ class TestSettingsFileWithSandbox:
             },
         )
         assert parsed == {
-            "permissions": {"deny": ["Read(//etc/**)"]},
+            "permissions": {"deny": ["Read(//etc/**)"], "ask": [ANY]},
             "sandbox": {
                 "enabled": True,
-                "filesystem": {"denyRead": ["~/.ssh", "~/.aws"]},
+                "filesystem": {"denyRead": ["~/.ssh", "~/.aws"], "denyWrite": [ANY]},
                 "network": {"allowedDomains": ["example.com"]},
             },
         }
@@ -536,8 +537,8 @@ class TestSettingsFileWithSandbox:
         self.write_settings(settings_file, {"permissions": {"deny": ["Bash"]}})
         parsed = settings_arg(settings=str(settings_file), sandbox={"enabled": True})
         assert parsed == {
-            "permissions": {"deny": ["Bash"]},
-            "sandbox": {"enabled": True},
+            "permissions": {"deny": ["Bash"], "ask": [ANY]},
+            "sandbox": {"enabled": True, "filesystem": {"denyWrite": [ANY]}},
         }
 
     @pytest.mark.parametrize("content", ["[1, 2]", '"text"', "1", "null"])
@@ -577,7 +578,8 @@ class TestSettingsInExtraArgs:
         assert cmd.count("--settings") == 1
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
             "model": "a",
-            "sandbox": {"enabled": True},
+            "permissions": {"ask": [ANY]},
+            "sandbox": {"enabled": True, "filesystem": {"denyWrite": [ANY]}},
         }
 
     def test_settings_option_takes_precedence_over_extra_args(self):
@@ -602,7 +604,8 @@ class TestSettingsInExtraArgs:
         )
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
             "model": "a",
-            "sandbox": {"enabled": True},
+            "permissions": {"ask": [ANY]},
+            "sandbox": {"enabled": True, "filesystem": {"denyWrite": [ANY]}},
         }
 
     def test_extra_args_settings_path_object_is_read(self, tmp_path: Path):

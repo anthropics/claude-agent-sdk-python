@@ -10,7 +10,7 @@ import shutil
 import signal
 from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePath
 from subprocess import PIPE
 from typing import Any, cast
 
@@ -241,6 +241,41 @@ def _merge_sandbox_settings(
                     merged_network.pop(port, None)
 
     return merged
+
+
+def _rule_path(path: PurePath) -> str:
+    """Spell an absolute path as permission rules do: //home/a, or C:/a on Windows."""
+    pattern = re.sub(r"^/+", "//", path.as_posix())
+    # Escaped once for the gitignore-style pattern, then for the Tool(...) around it.
+    pattern = re.sub(r"[\\*]", r"\\\g<0>", pattern).replace("[", "[[]")
+    return re.sub(r"[\\()]", r"\\\g<0>", pattern)
+
+
+def _append_setting(settings: dict[str, Any], key_path: str, entry: str) -> None:
+    """Add to the list at a dotted path, creating what is missing or None.
+
+    Raises TypeError if a value on the path has another type.
+    """
+    keys = key_path.split(".")
+    node: Any = settings
+    for depth, key in enumerate(keys, start=1):
+        expected, kind = (list, "array") if depth == len(keys) else (dict, "object")
+        if node.get(key) is None:
+            node[key] = expected()
+        node = node[key]
+        if not isinstance(node, expected):
+            name = ".".join(keys[:depth])
+            raise TypeError(
+                f'"{name}" in the settings file or sandbox option must be a JSON {kind}'
+            )
+    node.append(entry)
+
+
+def _protect_settings_file(settings: dict[str, Any], file: Path) -> None:
+    """Keep sandboxed commands from writing the file, and require approval to edit it."""
+    # Claude Code does this itself only when it is given the file's path.
+    _append_setting(settings, "sandbox.filesystem.denyWrite", str(file))
+    _append_setting(settings, "permissions.ask", f"Edit({_rule_path(file)})")
 
 
 # Track live CLI subprocesses so we can terminate them when the parent Python
@@ -694,6 +729,7 @@ class SubprocessCLITransport(Transport):
             settings = self._options.extra_args.get("settings")
 
         settings_obj: dict[str, Any] = {}
+        settings_file: Path | None = None
         try:
             if settings is not None:
                 settings = str(settings).strip()  # extra_args may hold a Path
@@ -702,6 +738,7 @@ class SubprocessCLITransport(Transport):
                     # and with or without a BOM.
                     path = Path(self._cwd or "") / settings
                     settings = path.read_text(encoding="utf-8-sig")
+                    settings_file = path.resolve()
                 parsed = json.loads(settings)
                 if not isinstance(parsed, dict):
                     raise TypeError(f"{path} must contain a JSON object")
@@ -715,6 +752,8 @@ class SubprocessCLITransport(Transport):
                     self._options.env.get(home_variable) or os.path.expanduser("~")  # noqa: PTH111
                 ),
             )
+            if settings_file is not None:
+                _protect_settings_file(settings_obj, settings_file)
         except OSError as e:
             if "{" in str(settings):
                 # Probably malformed inline JSON, which can hold secrets. The

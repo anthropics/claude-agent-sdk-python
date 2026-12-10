@@ -15,7 +15,7 @@ from ..types import (
     SessionSummaryEntry,
 )
 from .session_summary import fold_session_summary
-from .sessions import project_key_for_directory
+from .sessions import _canonicalize_path, project_key_for_directory
 
 __all__ = [
     "InMemorySessionStore",
@@ -156,9 +156,12 @@ def file_path_to_session_key(file_path: str, projects_dir: str) -> SessionKey | 
     unrecognized shape.
     """
     try:
-        rel = os.path.relpath(file_path, projects_dir)
+        rel = os.path.relpath(
+            _canonicalize_path(file_path), _canonicalize_path(projects_dir)
+        )
     except ValueError:
         # Windows: relpath raises when the paths are on different drives.
+        # Canonicalization can also raise ValueError on embedded NUL bytes.
         # Treat as "not under projects_dir" so the batcher drops the frame
         # with a warning instead of letting the exception escape _drain().
         return None

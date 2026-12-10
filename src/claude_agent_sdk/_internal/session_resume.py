@@ -164,7 +164,7 @@ async def materialize_resume_session(
         return None
     session_id, entries = resolved
 
-    tmp_base = Path(tempfile.mkdtemp(prefix="claude-resume-"))
+    tmp_base = Path(tempfile.mkdtemp(prefix="claude-resume-")).resolve()
     try:
         project_dir = tmp_base / "projects" / project_key
         project_dir.mkdir(parents=True, exist_ok=True)

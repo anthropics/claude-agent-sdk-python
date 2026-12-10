@@ -153,6 +153,38 @@ class TestHappyPath:
         assert not m.config_dir.exists()
 
     @pytest.mark.anyio
+    async def test_materialize_resolves_symlinked_tmpdir(
+        self,
+        cwd: Path,
+        project_key: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        real_tmp = tmp_path / "real-tmp"
+        real_tmp.mkdir()
+        link_tmp = tmp_path / "link-tmp"
+        try:
+            link_tmp.symlink_to(real_tmp, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks unavailable on this platform")
+
+        monkeypatch.setattr(tempfile, "tempdir", str(link_tmp))
+        store = InMemorySessionStore()
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID},
+            [{"type": "user", "uuid": "u1"}],
+        )
+
+        opts = ClaudeAgentOptions(cwd=cwd, session_store=store, resume=SESSION_ID)
+        m = await materialize_resume_session(opts)
+        assert m is not None
+        try:
+            assert m.config_dir == m.config_dir.resolve()
+            assert m.config_dir.parent == real_tmp.resolve()
+        finally:
+            await m.cleanup()
+
+    @pytest.mark.anyio
     async def test_credentials_redacted(
         self, cwd: Path, project_key: str, isolated_home: Path
     ) -> None:

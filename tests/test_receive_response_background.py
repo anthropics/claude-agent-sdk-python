@@ -1319,6 +1319,83 @@ def test_once_results_list_prompts_a_result_listing_none_answers_none() -> None:
     anyio.run(_test)
 
 
+def done_with(prompt: int, how: str) -> Callable[[Any], Any]:
+    """The CLI's report that it is done with a prompt."""
+    return lambda cli: {
+        "type": "command_lifecycle",
+        "command_uuid": cli.uuids(prompt)[0],
+        "state": how,
+        "uuid": "c",
+        "session_id": SID,
+    }
+
+
+def test_a_prompt_blocked_during_a_turn_does_not_stop_the_wait() -> None:
+    """A UserPromptSubmit hook blocks a prompt sent during a turn. No result
+    ever names that prompt."""
+
+    async def _test() -> None:
+        transport = ScriptedCLI(
+            [state("running"), init()],
+            [
+                done_with(1, "completed"),
+                *LAUNCH_TURN[1:-1],
+                echo(LAUNCH_TURN[-1], 0),
+                done_with(0, "completed"),
+                *BACKGROUND_TURN,
+                state("idle"),
+            ],
+        )
+        async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+            await client.query("start a background agent")
+            await client.query("blocked")
+            got = await collect(client)
+            assert [m for m in got if m.startswith("result:")] == [
+                "result:LAUNCHED",
+                "result:BACKGROUND_FOLLOWUP",
+            ]
+
+    run_on_both_backends(_test)
+
+
+def test_an_interrupted_turn_naming_no_prompt_does_not_stop_later_waits() -> None:
+    async def _test() -> None:
+        interrupted_turn = [
+            state("running"),
+            init(),
+            {**result(""), "subtype": "error_during_execution", "is_error": True},
+        ]
+        transport = ScriptedCLI(
+            [state("running"), init(), echo(result("A"), 0), state("idle")],
+            [*interrupted_turn, done_with(1, "cancelled"), state("idle")],
+            [
+                state("running"),
+                *LAUNCH_TURN[:-1],
+                echo(LAUNCH_TURN[-1], 2),
+                *BACKGROUND_TURN,
+                state("idle"),
+            ],
+            [*interrupted_turn, done_with(3, "cancelled"), state("idle")],
+        )
+        async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+            await client.query("a")
+            await collect(client)
+            await client.query("to be interrupted")
+            assert await first_result(client) == ["init", "result:"]
+            await client.query("start a background agent")
+            got = await collect(client)
+            assert [m for m in got if m.startswith("result:")] == [
+                "result:LAUNCHED",
+                "result:BACKGROUND_FOLLOWUP",
+            ]
+            # Nor may the interrupted response wait for another answer.
+            await client.query("to be interrupted")
+            with anyio.fail_after(2):
+                assert await collect(client) == ["init", "result:"]
+
+    run_on_both_backends(_test)
+
+
 @pytest.mark.parametrize("opted", [False, True])
 def test_malformed_prompt_lists_are_ignored(opted: bool) -> None:
     async def _test() -> None:

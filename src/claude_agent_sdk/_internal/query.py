@@ -378,8 +378,10 @@ class Query:
         self.consumed_session_state: str | None = None
         # Uuids of prompts written and not yet answered, oldest first. An
         # entry is removed when a result that answers it is taken off the
-        # stream. Values are unused; a dict keeps the order.
-        self._pending_prompts: dict[str, None] = {}
+        # stream. The value turns True when the CLI reports that it is done
+        # with the prompt; the entry then goes at the next result or idle,
+        # answered or not.
+        self._pending_prompts: dict[str, bool] = {}
         self.prompts_written = 0
         # prompts_written when the last result that answered a prompt was
         # taken off the stream.
@@ -492,14 +494,15 @@ class Query:
             message = {**message, "uuid": prompt_uuid}
         # A message that can't be written must not count as a prompt: raise first.
         json.dumps(message)
-        self._pending_prompts[prompt_uuid] = None
+        self._pending_prompts[prompt_uuid] = False
         self.prompts_written += 1
         self._notify_message_arrived()
         return message
 
     @property
     def unanswered_prompts(self) -> int:
-        """Prompts written that no result taken off the stream has answered."""
+        """Prompts written that no result taken off the stream has answered and
+        the CLI has not dropped."""
         return len(self._pending_prompts)
 
     @property
@@ -538,6 +541,31 @@ class Query:
         self.last_result_answered_prompt = answered
         if answered:
             self._written_at_last_answer = self.prompts_written
+        self._drop_finished_prompts()
+
+    def _note_finished_prompt(self, message: dict[str, Any]) -> None:
+        """Note the prompt a ``command_lifecycle`` frame says the CLI is done with.
+
+        No result names a prompt the CLI drops, such as one sent during a turn
+        and blocked by a ``UserPromptSubmit`` hook. Left in ``_pending_prompts``,
+        it would end every later response at its first result. It is removed
+        at the next result or ``idle``, not here, because the result that names
+        a prompt taken in mid-turn comes after this frame.
+        """
+        prompt_uuid = message.get("command_uuid")
+        if (
+            message.get("state") in ("completed", "cancelled", "discarded")
+            and isinstance(prompt_uuid, str)
+            and prompt_uuid in self._pending_prompts
+        ):
+            self._pending_prompts[prompt_uuid] = True
+
+    def _drop_finished_prompts(self) -> None:
+        self._pending_prompts = {
+            prompt_uuid: False
+            for prompt_uuid, finished in self._pending_prompts.items()
+            if not finished
+        }
 
     async def initialize(self) -> dict[str, Any] | None:
         """Initialize control protocol if in streaming mode.
@@ -1470,6 +1498,8 @@ class Query:
         if is_session_state_frame(message):
             state = message.get("state")
             self.consumed_session_state = state if isinstance(state, str) else None
+            if state == "idle":
+                self._drop_finished_prompts()
             if (
                 state == "idle"
                 and not self._results_list_prompts
@@ -1483,6 +1513,8 @@ class Query:
                 self._pending_prompts.clear()
         elif message.get("type") == "result":
             self._account_result(message)
+        elif message.get("type") == "command_lifecycle":
+            self._note_finished_prompt(message)
         return message
 
     async def _receive_before(

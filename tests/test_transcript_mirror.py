@@ -153,6 +153,17 @@ class TestFilePathToSessionKey:
         assert (
             file_path_to_session_key(_p("proj", "sess\x00.jsonl"), PROJECTS_DIR) is None
         )
+        assert (
+            file_path_to_session_key(_p("proj", "sess.jsonl"), PROJECTS_DIR + "\x00")
+            is None
+        )
+
+    def test_empty_paths_return_none(self) -> None:
+        assert file_path_to_session_key("", PROJECTS_DIR) is None
+        assert (
+            file_path_to_session_key(str(Path.cwd() / "proj" / "sess.jsonl"), "")
+            is None
+        )
 
 
 class TestGetProjectsDirEnvOverride:

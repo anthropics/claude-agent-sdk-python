@@ -155,13 +155,22 @@ def file_path_to_session_key(file_path: str, projects_dir: str) -> SessionKey | 
     Returns ``None`` if ``file_path`` is not under ``projects_dir`` or has an
     unrecognized shape.
     """
+    # Guard empty paths (realpath("") resolves to cwd) and embedded NUL bytes
+    # explicitly because ntpath.realpath(strict=False) on Windows swallows NUL
+    # ValueErrors instead of raising.
+    if (
+        not file_path
+        or not projects_dir
+        or "\x00" in file_path
+        or "\x00" in projects_dir
+    ):
+        return None
     try:
         rel = os.path.relpath(
             _canonicalize_path(file_path), _canonicalize_path(projects_dir)
         )
     except ValueError:
         # Windows: relpath raises when the paths are on different drives.
-        # Canonicalization can also raise ValueError on embedded NUL bytes.
         # Treat as "not under projects_dir" so the batcher drops the frame
         # with a warning instead of letting the exception escape _drain().
         return None

@@ -54,6 +54,10 @@ logger = logging.getLogger(__name__)
 # CLAUDE_CONFIG_DIR is unset (production OAUTH_FILE_SUFFIX is empty).
 _KEYCHAIN_SERVICE_NAME = "Claude Code-credentials"
 
+# Config dir whose OS credential store entry the CLI uses, when it differs from
+# CLAUDE_CONFIG_DIR.
+_SECURE_STORAGE_DIR_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+
 
 @dataclass
 class MaterializedResume:
@@ -81,14 +85,22 @@ def apply_materialized_options(
 
     Sets ``CLAUDE_CONFIG_DIR`` in ``env``, ``resume`` to the materialized
     session id, and clears ``continue_conversation`` (already resolved to a
-    concrete session id during materialization).
+    concrete session id during materialization). Also sets
+    ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` (unless the caller did) so the CLI
+    still finds its login in the OS credential store.
     """
+    env = {**options.env, "CLAUDE_CONFIG_DIR": str(materialized.config_dir)}
+    if _SECURE_STORAGE_DIR_ENV not in options.env:
+        # Either variable in options.env beats an inherited one, so an inherited
+        # value can't select a different account's login.
+        if "CLAUDE_CONFIG_DIR" in options.env:
+            env[_SECURE_STORAGE_DIR_ENV] = options.env["CLAUDE_CONFIG_DIR"]
+        elif _SECURE_STORAGE_DIR_ENV not in os.environ:
+            # "" selects the default entry, used when CLAUDE_CONFIG_DIR is unset.
+            env[_SECURE_STORAGE_DIR_ENV] = os.environ.get("CLAUDE_CONFIG_DIR", "")
     return replace(
         options,
-        env={
-            **options.env,
-            "CLAUDE_CONFIG_DIR": str(materialized.config_dir),
-        },
+        env=env,
         resume=materialized.resume_session_id,
         continue_conversation=False,
     )
@@ -346,7 +358,8 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
 
     # macOS default setup keeps OAuth tokens in the Keychain, not a file.
     # Redirecting CLAUDE_CONFIG_DIR changes the Keychain service-name suffix,
-    # so the subprocess's lookup misses and falls back to plainTextStorage at
+    # so on CLIs that predate CLAUDE_SECURESTORAGE_CONFIG_DIR the
+    # subprocess's lookup misses and falls back to plainTextStorage at
     # ${tmp_base}/.credentials.json. Populate that file from the parent's
     # Keychain so the resumed subprocess can auth. Skipped when env-based
     # auth or a custom config dir is already in play.
@@ -431,10 +444,10 @@ def _strip_settings_for_resume(content: bytes) -> bytes:
 def _write_redacted_credentials(creds_json: str | None, dst: Path) -> None:
     """Write ``creds_json`` with ``claudeAiOauth.refreshToken`` removed.
 
-    The resumed subprocess runs under a redirected ``CLAUDE_CONFIG_DIR``; if it
-    refreshed, the single-use refresh token would be consumed server-side and
-    the new tokens written to a location the parent never reads back — leaving
-    the parent's stored creds revoked. With no ``refreshToken``, the
+    This copy is for CLIs that predate ``CLAUDE_SECURESTORAGE_CONFIG_DIR``. If
+    one refreshed, the single-use refresh token would be consumed server-side
+    and the new tokens written to a location the parent never reads back —
+    leaving the parent's stored creds revoked. With no ``refreshToken``, the
     subprocess's refresh check short-circuits.
     """
     if creds_json is None:

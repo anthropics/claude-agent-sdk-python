@@ -645,7 +645,10 @@ class SubprocessCLITransport(Transport):
         if sandbox is None:
             return settings
         if settings is None:
-            settings = self._options.extra_args.get("settings")
+            for flag, value in self._options.extra_args.items():
+                name, sep, inline_value = flag.partition("=")
+                if name == "settings":
+                    settings = inline_value if sep and value is None else value
 
         settings_obj: dict[str, Any] = {}
         try:
@@ -938,7 +941,10 @@ class SubprocessCLITransport(Transport):
 
         # Add extra args for future CLI flags
         for flag, value in self._options.extra_args.items():
-            if flag == "settings" and self._options.sandbox is not None:
+            if (
+                flag.partition("=")[0] == "settings"
+                and self._options.sandbox is not None
+            ):
                 # _build_settings_value handles it; a second --settings flag
                 # would replace its value.
                 continue

@@ -564,3 +564,45 @@ class TestSettingsInExtraArgs:
         )
         values = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--settings"]
         assert values == ['{"model": "a"}', '{"model": "b"}']
+
+    def test_sandbox_is_merged_into_inline_extra_args_settings(self):
+        cmd = self.command(
+            extra_args={
+                'settings={"model": "a", "sandbox": {"enabled": false}}': None
+            },
+            sandbox={"enabled": True},
+        )
+        assert cmd.count("--settings") == 1
+        assert not any(arg.startswith("--settings=") for arg in cmd)
+        assert json.loads(cmd[cmd.index("--settings") + 1]) == {
+            "model": "a",
+            "sandbox": {"enabled": True},
+        }
+
+    def test_inline_extra_args_settings_file_is_merged(self, tmp_path: Path):
+        settings_file = tmp_path / "settings.json"
+        settings_file.write_text(json.dumps({"model": "a"}), encoding="utf-8")
+        cmd = self.command(
+            extra_args={f"settings={settings_file}": None},
+            sandbox={"enabled": True},
+        )
+        assert cmd.count("--settings") == 1
+        assert not any(arg.startswith("--settings=") for arg in cmd)
+        assert json.loads(cmd[cmd.index("--settings") + 1]) == {
+            "model": "a",
+            "sandbox": {"enabled": True},
+        }
+
+    def test_settings_option_takes_precedence_over_inline_extra_args(self):
+        cmd = self.command(
+            settings='{"model": "a"}',
+            extra_args={'settings={"model": "b"}': None, "debug-to-stderr": None},
+            sandbox={"enabled": True},
+        )
+        assert cmd.count("--settings") == 1
+        assert not any(arg.startswith("--settings=") for arg in cmd)
+        assert json.loads(cmd[cmd.index("--settings") + 1]) == {
+            "model": "a",
+            "sandbox": {"enabled": True},
+        }
+        assert "--debug-to-stderr" in cmd

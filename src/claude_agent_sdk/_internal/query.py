@@ -87,6 +87,41 @@ def run_end_ceiling_ms(options_env: Mapping[str, str]) -> int:
     return value if value >= 0 else DEFAULT_RUN_END_CEILING_MS
 
 
+# How long the SDK waits for the CLI to answer initialize, in milliseconds. Read
+# only by the SDK; MCP servers that start slowly can need more than the default.
+_INITIALIZE_TIMEOUT_ENV = "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"
+DEFAULT_INITIALIZE_TIMEOUT_MS = 60_000
+
+
+def initialize_timeout_s(options_env: Mapping[str, str]) -> float:
+    """Read ``CLAUDE_CODE_STREAM_CLOSE_TIMEOUT`` as seconds to wait for initialize.
+
+    ``options_env`` (``ClaudeAgentOptions.env``) overrides the inherited
+    environment, as it does for the CLI subprocess. Never below the 60-second
+    default, and capped like the run-end ceiling; a value that is not a plain
+    integer falls back to the default with a warning.
+    """
+    if _INITIALIZE_TIMEOUT_ENV in options_env:
+        raw: Any = options_env[_INITIALIZE_TIMEOUT_ENV]
+    else:
+        raw = os.environ.get(_INITIALIZE_TIMEOUT_ENV)
+    if raw is None:
+        return DEFAULT_INITIALIZE_TIMEOUT_MS / 1000.0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Ignoring %s=%r because it is not an integer; waiting the default "
+            "%d ms for initialize",
+            _INITIALIZE_TIMEOUT_ENV,
+            raw,
+            DEFAULT_INITIALIZE_TIMEOUT_MS,
+        )
+        value = DEFAULT_INITIALIZE_TIMEOUT_MS
+    value = min(value, _MAX_RUN_END_CEILING_MS)
+    return max(value, DEFAULT_INITIALIZE_TIMEOUT_MS) / 1000.0
+
+
 def _error_result_text(message: dict[str, Any]) -> str:
     """Pick the most informative text from a ``result`` frame with ``is_error``.
 

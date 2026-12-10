@@ -26,7 +26,11 @@ from claude_agent_sdk import (
     tool,
 )
 from claude_agent_sdk._errors import CLIConnectionError, ProcessError, ResultError
-from claude_agent_sdk._internal.query import Query, run_end_ceiling_ms
+from claude_agent_sdk._internal.query import (
+    Query,
+    initialize_timeout_s,
+    run_end_ceiling_ms,
+)
 from claude_agent_sdk.types import HookMatcher, _hooks_to_internal_format
 
 
@@ -1429,6 +1433,59 @@ class TestRunEndCeilingFromEnv:
             monkeypatch.setenv("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", ambient)
 
         assert run_end_ceiling_ms(options_env) == expected
+
+
+class TestInitializeTimeoutFromEnv:
+    """CLAUDE_CODE_STREAM_CLOSE_TIMEOUT is read from options.env first."""
+
+    @pytest.mark.parametrize(
+        ("options_env", "ambient", "expected"),
+        [
+            ({}, None, 60.0),
+            ({}, "120000", 120.0),
+            ({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "180000"}, None, 180.0),
+            ({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "180000"}, "120000", 180.0),
+            ({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "1000"}, "120000", 60.0),
+            ({}, "-5", 60.0),
+            ({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "abc"}, None, 60.0),
+            ({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "1e6"}, None, 60.0),
+            ({}, "90000.5", 60.0),
+            ({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": ""}, "120000", 60.0),
+        ],
+        ids=[
+            "default",
+            "ambient",
+            "options",
+            "options_over_ambient",
+            "floor_applies_to_options",
+            "negative",
+            "not_a_number",
+            "exponent",
+            "ambient_not_an_integer",
+            "empty_option_wins",
+        ],
+    )
+    def test_resolves(self, monkeypatch, options_env, ambient, expected):
+        if ambient is None:
+            monkeypatch.delenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", raising=False)
+        else:
+            monkeypatch.setenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", ambient)
+
+        assert initialize_timeout_s(options_env) == expected
+
+    def test_caps_huge_value(self, monkeypatch):
+        monkeypatch.delenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", raising=False)
+        options_env = {"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "9" * 400}
+
+        assert initialize_timeout_s(options_env) == (2**31 - 1) / 1000.0
+
+    def test_warns_on_value_that_is_not_an_integer(self, monkeypatch, caplog):
+        monkeypatch.delenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", raising=False)
+
+        with caplog.at_level("WARNING", logger="claude_agent_sdk._internal.query"):
+            initialize_timeout_s({"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "90s"})
+
+        assert "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT='90s'" in caplog.text
 
 
 class TestAsyncIterablePromptWithSdkMcpServers:

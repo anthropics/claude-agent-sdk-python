@@ -157,6 +157,7 @@ class TestHappyPath:
         self,
         cwd: Path,
         project_key: str,
+        isolated_home: Path,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:

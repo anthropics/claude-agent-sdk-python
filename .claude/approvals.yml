@@ -36,15 +36,18 @@ rules:
   - purpose: "A change to what gets built, bundled or released takes two people."
     paths:
       - "**/Dockerfile*"
+      - ".gitignore"
       - "pyproject.toml"
       - "scripts/**"
       - "src/claude_agent_sdk/_bundled/**"
       - "src/claude_agent_sdk/_cli_version.py"
+      - "src/claude_agent_sdk/_version.py"
     nested: inherit
     verdict: { claude: comments, seats: 2 }
 
   - purpose: "A change to credentials, permissions or how the CLI is launched takes two people."
     paths:
+      - "src/claude_agent_sdk/_internal/_client_app.py"
       - "src/claude_agent_sdk/_internal/client.py"
       - "src/claude_agent_sdk/_internal/query.py"
       - "src/claude_agent_sdk/_internal/session_resume.py"

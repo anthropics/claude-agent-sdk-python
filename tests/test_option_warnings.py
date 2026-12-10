@@ -99,6 +99,18 @@ class TestGetCanUseToolShadowedWarning:
         assert "Read" not in message
         assert "Write" not in message
 
+    def test_dont_ask_message(self):
+        message = _get_can_use_tool_shadowed_warning("dontAsk", [])
+        assert message is not None
+        assert "'dontAsk'" in message
+        assert "auto-approves" not in message
+
+    def test_dont_ask_takes_precedence_over_bare_entries(self):
+        message = _get_can_use_tool_shadowed_warning("dontAsk", ["Read", "Write"])
+        assert message is not None
+        assert "'dontAsk'" in message
+        assert "invoked for" not in message
+
     def test_preserves_allowed_tools_order(self):
         message = _get_can_use_tool_shadowed_warning(None, ["Write", "Read"])
         assert message is not None
@@ -106,6 +118,10 @@ class TestGetCanUseToolShadowedWarning:
 
     def test_accept_edits_without_bare_entries_returns_none(self):
         assert _get_can_use_tool_shadowed_warning("acceptEdits", []) is None
+
+    @pytest.mark.parametrize("mode", ["default", "plan", "auto"])
+    def test_other_modes_without_bare_entries_return_none(self, mode):
+        assert _get_can_use_tool_shadowed_warning(mode, []) is None
 
     def test_accept_edits_still_reports_bare_entries(self):
         """acceptEdits alone is silent, but bare entries shadow in any mode."""
@@ -204,6 +220,14 @@ class TestWarnIfCanUseToolShadowed:
             permission_mode="bypassPermissions",
         )
         with pytest.warns(CanUseToolShadowedWarning, match="bypassPermissions"):
+            _warn_if_can_use_tool_shadowed(options)
+
+    def test_warns_when_callback_set_with_dont_ask(self):
+        options = ClaudeAgentOptions(
+            can_use_tool=_can_use_tool,
+            permission_mode="dontAsk",
+        )
+        with pytest.warns(CanUseToolShadowedWarning, match="dontAsk"):
             _warn_if_can_use_tool_shadowed(options)
 
     def test_no_warning_without_callback(self):

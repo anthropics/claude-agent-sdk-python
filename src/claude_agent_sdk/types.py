@@ -2475,7 +2475,7 @@ ThinkingConfig = ThinkingConfigAdaptive | ThinkingConfigEnabled | ThinkingConfig
 
 
 class CanUseToolShadowedWarning(UserWarning):
-    """can_use_tool is set but some tool calls are auto-approved before it runs.
+    """can_use_tool is set but some tool calls are approved or denied before it runs.
 
     The TypeScript SDK reports the same condition as a process warning with code
     ``CLAUDE_SDK_CAN_USE_TOOL_SHADOWED``; suppress this one with
@@ -2513,6 +2513,13 @@ def _get_can_use_tool_shadowed_warning(
             "'bypassPermissions' auto-approves every tool call (except "
             "explicit deny rules) before the callback is consulted. To gate "
             "every tool call, use a PreToolUse hook instead."
+        )
+    if permission_mode == "dontAsk":
+        return (
+            "can_use_tool will not be invoked: permission_mode 'dontAsk' "
+            "denies every tool call that would otherwise ask for permission, "
+            "so the callback is never consulted. To let the callback decide "
+            "those calls, use permission_mode 'default'."
         )
     # dict.fromkeys dedupes while preserving order: redundant configs like
     # ["Read", "Read()"] resolve to the same tool and must not report it twice.
@@ -2810,11 +2817,13 @@ class ClaudeAgentOptions:
     invoked for tool calls already permitted by ``allowed_tools``,
     ``permission_mode`` (e.g. ``"acceptEdits"`` / ``"bypassPermissions"``), or
     ``permissions.allow`` rules in settings, since those never reach a prompt.
+    Under ``permission_mode="dontAsk"`` it is never invoked: calls that would
+    prompt are denied instead.
     A :class:`CanUseToolShadowedWarning` is emitted when the client connects
     (or the query starts) if this callback is set alongside options that
     visibly shadow it (``allowed_tools`` entries that allow a whole tool, such
     as ``"Read"``, ``"Read()"`` or ``"Read(*)"``, or
-    ``permission_mode="bypassPermissions"``).
+    ``permission_mode="bypassPermissions"`` or ``"dontAsk"``).
     To observe or gate *every* tool call regardless of permission rules, use a
     ``PreToolUse`` hook via ``hooks`` instead — but note that a ``PreToolUse``
     hook returning an *allow* decision also skips this callback.

@@ -271,6 +271,10 @@ class Query:
         # takes up after the run ended swaps in a fresh event (_reopen_run).
         self._run_ended_event = anyio.Event()
         self._result_received = False
+        # True once stream_input, having written no prompt, waits for a run the
+        # CLI reported (_cli_has_run_under_way). "idle" then ends the run even
+        # without a result.
+        self._waits_without_prompt = False
         # The CLI's latest session_state_changed state, or None while it sends
         # none (a CLI too old to honor CLAUDE_CODE_SDK_READS_SESSION_STATE).
         # A CLI that reports state stays "running" while a background agent
@@ -661,8 +665,9 @@ class Query:
                     description=permission_request.get("description"),
                 )
 
+                tool_name = permission_request["tool_name"]
                 response = await self.can_use_tool(
-                    permission_request["tool_name"],
+                    tool_name,
                     permission_request["input"],
                     context,
                 )
@@ -684,7 +689,12 @@ class Query:
                         if updates is not None:
                             response_data["updatedPermissions"] = updates
                 elif isinstance(response, PermissionResultDeny):
-                    response_data = {"behavior": "deny", "message": response.message}
+                    # Claude Code can put this message in an error tool result, and the
+                    # API refuses one with empty content.
+                    deny_message = response.message
+                    if not deny_message or deny_message.isspace():
+                        deny_message = f"Permission to use {tool_name} has been denied."
+                    response_data = {"behavior": "deny", "message": deny_message}
                     if response.interrupt:
                         response_data["interrupt"] = response.interrupt
                 else:
@@ -980,7 +990,7 @@ class Query:
         """Track the CLI's ``session_state_changed`` state (#1190)."""
         self._session_state = state
         if state == "idle":
-            if self._result_received:
+            if self._result_received or self._waits_without_prompt:
                 self._maybe_end_run()
             return
         # Work the CLI took up after the run ended (a finished background task
@@ -1105,17 +1115,33 @@ class Query:
         """
         return bool(self.sdk_mcp_servers or self.hooks or self.can_use_tool)
 
+    def _cli_has_run_under_way(self) -> bool:
+        """Whether the CLI reports a run, such as a deferred tool call it reruns.
+
+        A run is under way if the latest session_state_changed message says
+        "running" or "requires_action". Before one has been read, the
+        initialize response decides, with ``resumes_deferred_tool: true`` or
+        one of those states as its ``session_state``.
+        """
+        state = self._session_state
+        if state is None:
+            result = self._initialization_result or {}
+            if result.get("resumes_deferred_tool") is True:
+                return True
+            state = result.get("session_state")
+        return state in ("running", "requires_action")
+
     async def wait_for_result_and_end_input(self) -> None:
         """Wait for the end of the run (if needed) then close stdin.
 
         If SDK MCP servers, hooks, or a ``can_use_tool`` callback require
         bidirectional communication, keeps stdin open until the run ends: the
-        CLI's "idle" session state after a result, or, from a CLI that reports
-        no session state, the first result with no tracked tasks in flight. A
-        result frame ends one turn, not necessarily the run: background tasks
-        keep running past it, or have just finished and still wake the parent
-        for a follow-up turn, and those turns need stdin for control responses
-        (#1088, #1190).
+        CLI's "idle" session state after a result (any "idle" when stream_input
+        wrote no prompt), or, from a CLI that reports no session state, the
+        first result with no tracked tasks in flight. A result frame ends one
+        turn, not necessarily the run: background tasks keep running past it,
+        or have just finished and still wake the parent for a follow-up turn,
+        and those turns need stdin for control responses (#1088, #1190).
 
         The wait is bounded between turns: if the CLI still reports
         "running" ``CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`` (10 minutes by
@@ -1152,22 +1178,26 @@ class Query:
         waits for the run to end before closing stdin to allow
         bidirectional control protocol communication. Each prompt written
         owes a run of its own, so the wait is for the last prompt's run, not
-        an earlier one's.
+        an earlier one's. With no prompt written, it waits only if the CLI
+        reports a run under way, such as a deferred tool call it reruns on a
+        resume.
         """
         written = 0
         try:
             async for message in stream:
                 if self._closed:
                     break
+                # First, so that a prompt that can't be encoded leaves the run as it is.
+                line = (
+                    json.dumps(stamp_user_message(message, self._verbatim_prompts))
+                    + "\n"
+                )
                 # This prompt owes a run of its own, result included: an
                 # earlier one having ended does not end it.
                 self._reopen_run()
                 self._result_received = False
                 self._clear_run_end_ceiling()
-                await self.transport.write(
-                    json.dumps(stamp_user_message(message, self._verbatim_prompts))
-                    + "\n"
-                )
+                await self.transport.write(line)
                 written += 1
         except Exception as e:
             # A user-supplied prompt iterable (or the write) failed. Don't
@@ -1176,12 +1206,12 @@ class Query:
             # close it like a normal end of input.
             logger.error("Prompt stream failed; closing stdin: %s", e)
         try:
-            if written:
+            if written or self._cli_has_run_under_way():
+                self._waits_without_prompt = not written
                 await self.wait_for_result_and_end_input()
             else:
-                # Nothing was sent, so no result will arrive to release the
-                # hold; close immediately (mirrors the TypeScript SDK's
-                # messageCount guard).
+                # No prompt was written and the CLI reports no run, so nothing
+                # will end a wait. Close stdin now.
                 self._run_final = True
                 await self.transport.end_input()
         except Exception as e:

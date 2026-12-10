@@ -54,7 +54,8 @@ class TestFileIsProtected:
         real = tmp_path / "real"
         real.mkdir()
         (tmp_path / "app.json").symlink_to(real / "b.json")
-        sent = sent_settings(tmp_path, {})
+        sent = sent_settings(tmp_path, {"sandbox": {"filesystem": {"denyRead": ["a"]}}})
+        assert sent["sandbox"]["filesystem"]["denyRead"] == [str(real / "a")]
         assert sent["sandbox"]["filesystem"]["denyWrite"] == [str(real / "b.json")]
 
     @pytest.mark.parametrize(
@@ -78,3 +79,66 @@ class TestFileIsProtected:
     )
     def test_rule_path(self, path: PurePath, expected: str):
         assert _rule_path(path) == expected
+
+
+class TestRelativePaths:
+    @pytest.mark.parametrize(
+        ("key", "path"),
+        [
+            ("allowRead", "a"),
+            ("allowWrite", ".."),
+            ("denyRead", "./a/**"),
+            ("denyWrite", "~a"),
+        ],
+    )
+    def test_sandbox_path(self, tmp_path: Path, key: str, path: str):
+        sent = sent_settings(tmp_path, {"sandbox": {"filesystem": {key: [path]}}})
+        assert Path(sent["sandbox"]["filesystem"][key][0]) == tmp_path / path
+
+    def test_credentials_file(self, tmp_path: Path):
+        files = [{"path": "a", "mode": "deny"}]
+        sent = sent_settings(tmp_path, {"sandbox": {"credentials": {"files": files}}})
+        assert sent["sandbox"]["credentials"]["files"] == [
+            {"path": str(tmp_path / "a"), "mode": "deny"}
+        ]
+
+    @pytest.mark.parametrize(
+        ("key", "tool"), [("allow", "Edit"), ("ask", "Read"), ("deny", "Read")]
+    )
+    def test_rule(self, tmp_path: Path, key: str, tool: str):
+        sent = sent_settings(tmp_path, {"permissions": {key: [f"{tool}(/a/**)"]}})
+        assert sent["permissions"][key][0] == f"{tool}({_rule_path(tmp_path)}/a/**)"
+
+    def test_relative_allows_are_dropped_when_option_denies_reads(self, tmp_path: Path):
+        content = {
+            "permissions": {"allow": ["Edit(/a)", "Bash"], "deny": ["Read(/b)"]},
+            "sandbox": {"filesystem": {"allowRead": ["a"], "allowWrite": ["a", "/c"]}},
+        }
+        sent = sent_settings(tmp_path, content, {"filesystem": {"denyRead": ("/d",)}})
+        assert sent["permissions"]["allow"] == ["Bash"]
+        assert sent["permissions"]["deny"] == [f"Read({_rule_path(tmp_path)}/b)"]
+        assert sent["sandbox"]["filesystem"]["allowRead"] == []
+        assert sent["sandbox"]["filesystem"]["allowWrite"] == ["/c"]
+
+    def test_other_entries_are_kept(self, tmp_path: Path):
+        paths = ["/a", "//a", "~", " ~/a", str(tmp_path), 1]
+        rules = ["Read(//a)", "Read(~/a)", "Read(./a)", "Read", "Bash(/bin/ls)", 1]
+        content = {
+            "permissions": {"deny": rules},
+            "sandbox": {"filesystem": {"denyRead": paths}},
+        }
+        sent = sent_settings(tmp_path, content)
+        assert sent["permissions"]["deny"] == rules
+        assert sent["sandbox"]["filesystem"]["denyRead"] == paths
+
+    def test_paths_expanded_on_windows_are_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("platform.system", lambda: "Windows")
+        paths = [r"%USERPROFILE%\.ssh", r"~\a"]
+        sent = sent_settings(tmp_path, {"sandbox": {"filesystem": {"denyRead": paths}}})
+        assert sent["sandbox"]["filesystem"]["denyRead"] == paths
+
+    def test_paths_in_the_sandbox_option_are_kept(self, tmp_path: Path):
+        sent = sent_settings(tmp_path, {}, {"filesystem": {"denyRead": ["a"]}})
+        assert sent["sandbox"]["filesystem"]["denyRead"] == ["a"]

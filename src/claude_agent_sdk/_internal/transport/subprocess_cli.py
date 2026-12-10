@@ -278,6 +278,58 @@ def _protect_settings_file(settings: dict[str, Any], file: Path) -> None:
     _append_setting(settings, "permissions.ask", f"Edit({_rule_path(file)})")
 
 
+def _list_at(node: Any, *keys: str) -> list[Any]:
+    """Return the list under these nested keys, or an empty one if there is none."""
+    for key in keys:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, list) else []
+
+
+def _make_paths_absolute(settings: dict[str, Any], folder: Path, sandbox: Any) -> None:
+    """Rewrite, in place, the paths that are relative to a settings file's folder.
+
+    Those that allow access are dropped if the sandbox option has a denyRead.
+    """
+    # In settings sent as JSON text, Claude Code resolves them from a temporary folder.
+    # Made absolute, an allowed path could reach a denied one, and through a link
+    # no check would see it.
+    drop_allows = bool(_list_at(_without_none(sandbox), "filesystem", "denyRead"))
+
+    def absolute_path(path: Any) -> Any:
+        if not isinstance(path, str):
+            return path
+        stripped = path.strip()
+        # Claude Code expands a leading ~, and on Windows variables like %APPDATA%.
+        expanded = r"~($|[\\/])|%\w+%" if platform.system() == "Windows" else "~($|/)"
+        if Path(stripped).anchor or re.match(expanded, stripped):
+            return path
+        return f"{folder}{os.sep}{stripped}"
+
+    def absolute_rule(rule: Any) -> Any:
+        # In a rule, /a starts from the file's folder, and //a is absolute.
+        if isinstance(rule, str) and re.match(r"(Read|Edit)\(/(?!/)", rule):
+            return rule.replace("(", f"({_rule_path(folder)}", 1)
+        return rule
+
+    for keys, absolute in [
+        (("sandbox", "filesystem", "allowRead"), absolute_path),
+        (("sandbox", "filesystem", "allowWrite"), absolute_path),
+        (("sandbox", "filesystem", "denyRead"), absolute_path),
+        (("sandbox", "filesystem", "denyWrite"), absolute_path),
+        (("permissions", "allow"), absolute_rule),
+        (("permissions", "ask"), absolute_rule),
+        (("permissions", "deny"), absolute_rule),
+    ]:
+        entries = _list_at(settings, *keys)
+        if drop_allows and keys[-1].startswith("allow"):
+            entries[:] = [entry for entry in entries if absolute(entry) == entry]
+        else:
+            entries[:] = map(absolute, entries)
+    for entry in _list_at(settings, "sandbox", "credentials", "files"):
+        if isinstance(entry, dict) and "path" in entry:
+            entry["path"] = absolute_path(entry["path"])
+
+
 # Track live CLI subprocesses so we can terminate them when the parent Python
 # process exits. This mirrors the TypeScript SDK's parent-exit cleanup and
 # prevents orphaned `claude` processes from leaking when callers crash or exit
@@ -742,6 +794,8 @@ class SubprocessCLITransport(Transport):
                 parsed = json.loads(settings)
                 if not isinstance(parsed, dict):
                     raise TypeError(f"{path} must contain a JSON object")
+                if settings_file is not None:
+                    _make_paths_absolute(parsed, settings_file.parent, sandbox)
                 settings_obj = parsed
             home_variable = "USERPROFILE" if os.name == "nt" else "HOME"
             settings_obj["sandbox"] = _merge_sandbox_settings(

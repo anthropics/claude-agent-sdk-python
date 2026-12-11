@@ -11,6 +11,7 @@ from ..types import (
     Message,
     _configure_can_use_tool,
     _hooks_to_internal_format,
+    _validate_agents,
 )
 from .message_parser import parse_message
 from .query import Query, run_end_ceiling_ms, stamp_user_message
@@ -79,6 +80,7 @@ class InternalClient:
     ) -> AsyncGenerator[Message, None]:
         # Validate and configure permission settings (matching TypeScript SDK logic)
         configured_options = _configure_can_use_tool(options)
+        _validate_agents(configured_options)
 
         if materialized is not None:
             configured_options = apply_materialized_options(

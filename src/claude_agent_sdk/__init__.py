@@ -568,7 +568,7 @@ def create_sdk_mcp_server(
         >>> # Use with Claude
         >>> options = ClaudeAgentOptions(
         ...     mcp_servers={"calc": calculator},
-        ...     allowed_tools=["add", "multiply"]
+        ...     allowed_tools=["mcp__calc__add", "mcp__calc__multiply"]
         ... )
 
         Server with application state access:

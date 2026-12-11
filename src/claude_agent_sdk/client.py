@@ -328,6 +328,10 @@ class ClaudeSDKClient:
             async with ClaudeSDKClient() as client:
                 # Start with default permissions
                 await client.query("Help me analyze this codebase")
+                # Read the whole reply first. While Claude is still working, a
+                # mode change applies to this prompt too.
+                async for message in client.receive_response():
+                    print(message)
 
                 # Review mode done, switch to auto-accept edits
                 await client.set_permission_mode('acceptEdits')
@@ -351,6 +355,10 @@ class ClaudeSDKClient:
             async with ClaudeSDKClient() as client:
                 # Start with default model
                 await client.query("Help me understand this problem")
+                # Read the whole reply first. While Claude is still working, a
+                # model change can apply to this prompt, or miss the next one.
+                async for message in client.receive_response():
+                    print(message)
 
                 # Switch to a different model for implementation
                 await client.set_model('claude-sonnet-5')

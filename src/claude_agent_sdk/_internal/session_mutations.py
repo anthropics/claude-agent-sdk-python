@@ -675,6 +675,29 @@ def _append_to_session(
     raise FileNotFoundError(f"Session {session_id} not found in any project directory")
 
 
+def _ends_with_newline(path: Path) -> bool:
+    """Return whether the file's last byte is a newline.
+
+    Reads through its own read-only open, so appending still needs only
+    write permission. If the file cannot be read (e.g. a write-only
+    transcript), answers ``True``: the entry is then appended as-is, which
+    is what happened before this check existed.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM):
+            return True
+        raise
+    try:
+        if os.fstat(fd).st_size == 0:
+            return True
+        os.lseek(fd, -1, os.SEEK_END)
+        return os.read(fd, 1) == b"\n"
+    finally:
+        os.close(fd)
+
+
 def _try_append(path: Path, data: str) -> bool:
     """Try appending to a path.
 
@@ -705,7 +728,13 @@ def _try_append(path: Path, data: str) -> bool:
         stat = os.fstat(fd)
         if stat.st_size == 0:
             return False
-        os.write(fd, data.encode("utf-8"))
+        payload = data.encode("utf-8")
+        # A transcript may lack a final newline (CLI killed mid-write, or
+        # written by another tool). Start the entry on its own line, or it
+        # is glued onto the last one and neither parses as JSON.
+        if not _ends_with_newline(path):
+            payload = b"\n" + payload
+        os.write(fd, payload)
         return True
     finally:
         os.close(fd)

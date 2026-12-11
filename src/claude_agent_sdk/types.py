@@ -3038,11 +3038,17 @@ class ClaudeAgentOptions:
     ``settings`` are dropped when this option would otherwise lose its
     effect: ``filesystem.disabled: true``, when this option sets
     ``filesystem`` or any ``credentials.files`` entry but not
-    ``filesystem.disabled``; and ``network.httpProxyPort`` or
+    ``filesystem.disabled``; a ``filesystem.allowRead`` path at or
+    inside one in this option's ``filesystem.denyRead``, unless this option
+    sets ``allowRead``; and ``network.httpProxyPort`` or
     ``network.socksProxyPort``, when this option sets
     ``network.allowedDomains`` (even an empty list), a non-empty
     ``network.deniedDomains`` or ``network.strictAllowlist: true``, but
-    not that port.
+    not that port. To keep a dropped ``allowRead`` path readable, list it in
+    this option's ``allowRead``. A wildcard entry is also dropped if it could
+    match something there, except a trailing ``/**``, which counts as the
+    folder. Links are not followed, and wildcards in ``denyRead`` are not
+    expanded.
 
     With this option set, ``extra_args["settings"]`` is used in place of
     ``settings`` when ``settings`` is unset, and is never sent as a second

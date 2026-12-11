@@ -153,6 +153,29 @@ def _merge_sandbox_block(
     return merged
 
 
+def _comparable_path(path: str) -> str:
+    """Make a sandbox path normal and lowercase, without ``~`` or a last ``/**``."""
+    path = re.sub(r"^~(?=$|[\\/])", lambda _: str(Path.home()), path.strip())
+    path = os.path.normpath(re.sub(r"[\\/]\*\*$", "/", path))
+    return re.sub(r"^//+", "/", path).lower()
+
+
+def _reopens_any(allowed: str, denied_paths: list[str]) -> bool:
+    """Whether Claude Code would let ``allowed`` re-open one of ``denied_paths``.
+
+    It does for a path at or inside a denied one, and for a wildcard that may
+    match something there. A relative path counts too, because Claude Code reads
+    it from a temporary folder.
+    """
+    folder = re.sub(r"[^\\/]*[*?[].*$", "", allowed, flags=re.DOTALL)
+    return any(
+        not Path(allowed).root
+        or Path(folder).is_relative_to(denied)
+        or (folder != allowed and Path(denied).is_relative_to(folder))
+        for denied in denied_paths
+    )
+
+
 def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any]:
     """Combine the settings' ``sandbox`` block with the sandbox option.
 
@@ -182,6 +205,24 @@ def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any
         and merged_filesystem.get("disabled") is True
     ):
         del merged_filesystem["disabled"]
+
+    if isinstance(option_filesystem, dict) and isinstance(merged_filesystem, dict):
+        deny_read = option_filesystem.get("denyRead")
+        allow_read = merged_filesystem.get("allowRead")
+        if (
+            "allowRead" not in option_filesystem
+            and isinstance(deny_read, list)
+            and isinstance(allow_read, list)
+        ):
+            denied_paths = [
+                _comparable_path(p) for p in deny_read if isinstance(p, str)
+            ]
+            merged_filesystem["allowRead"] = [
+                entry
+                for entry in allow_read
+                if not isinstance(entry, str)
+                or not _reopens_any(_comparable_path(entry), denied_paths)
+            ]
 
     option_network = option.get("network")
     merged_network = merged.get("network")

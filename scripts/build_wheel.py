@@ -22,6 +22,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 import zlib
@@ -471,36 +472,39 @@ def _isolation_args(no_isolation: bool) -> list[str]:
 
 def build_wheel(recompress: str | None = None, no_isolation: bool = False) -> None:
     """Build the wheel."""
-    run_command(
-        [sys.executable, "-m", "build", "--wheel", *_isolation_args(no_isolation)],
-        "Building wheel",
-    )
-
-    # Check if we have a bundled CLI - if so, retag the wheel as platform-specific
+    dist_dir = Path("dist")
+    dist_dir.mkdir(exist_ok=True)
     bundled_cli = Path("src/claude_agent_sdk/_bundled/claude")
     bundled_cli_exe = Path("src/claude_agent_sdk/_bundled/claude.exe")
+    has_bundled_cli = bundled_cli.exists() or bundled_cli_exe.exists()
 
-    if bundled_cli.exists() or bundled_cli_exe.exists():
-        # Find the built wheel
-        dist_dir = Path("dist")
-        wheels = list(dist_dir.glob("*.whl"))
-
-        if wheels:
-            # Get platform tag
-            platform_tag = get_platform_tag()
-
-            # Retag each wheel (should only be one)
-            for wheel in wheels:
-                if "-any.whl" in wheel.name:
-                    retag_wheel(wheel, platform_tag)
-        else:
+    # Stage the wheel separately so retagging and recompression cannot touch
+    # artifacts left in dist/ by an earlier build.
+    with tempfile.TemporaryDirectory(prefix=".wheel-", dir=dist_dir) as tmp_dir:
+        run_command(
+            [
+                sys.executable,
+                "-m",
+                "build",
+                "--wheel",
+                "--outdir",
+                tmp_dir,
+                *_isolation_args(no_isolation),
+            ],
+            "Building wheel",
+        )
+        wheels = sorted(Path(tmp_dir).glob("*.whl"))
+        if has_bundled_cli and not wheels:
             print("Warning: No wheel found to retag")
-    else:
-        print("\nNo bundled CLI found - wheel will be platform-independent")
+        if not has_bundled_cli:
+            print("\nNo bundled CLI found - wheel will be platform-independent")
 
-    if recompress:
-        for wheel in sorted(Path("dist").glob("*.whl")):
-            recompress_wheel(wheel, recompress)
+        for wheel in wheels:
+            if has_bundled_cli and wheel.name.endswith("-any.whl"):
+                wheel = retag_wheel(wheel, get_platform_tag())
+            if recompress:
+                recompress_wheel(wheel, recompress)
+            wheel.replace(dist_dir / wheel.name)
 
 
 def build_sdist(no_isolation: bool = False) -> None:

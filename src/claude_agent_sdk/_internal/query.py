@@ -445,6 +445,7 @@ class Query:
 
     async def _read_messages(self) -> None:
         """Read messages from transport and route them."""
+        freed = False
         try:
             async for message in self.transport.read_messages():
                 if self._closed:
@@ -563,6 +564,12 @@ class Query:
                 # Regular SDK messages go to the stream
                 await self._message_send.send(message)
 
+        except GeneratorExit:
+            # The task is being freed unfinished, usually because its event loop was
+            # closed. Nothing is left to wait for it, and the code below may have no
+            # loop to run on.
+            freed = True
+            raise
         except anyio.get_cancelled_exc_class():
             # Task was cancelled - this is expected behavior
             logger.debug("Read task cancelled")
@@ -615,22 +622,23 @@ class Query:
             # an early stdout EOF or transport error doesn't drop entries
             # batched this turn. flush() never raises. Shielded so the await
             # still runs when this finally is reached via cancellation.
-            if self._transcript_mirror_batcher is not None:
-                with anyio.CancelScope(shield=True):
-                    await self._transcript_mirror_batcher.flush()
-            # Unblock any waiters (e.g. string-prompt path waiting for the end
-            # of the run) so they don't stall on early exit.
-            self._run_final = True
-            self._end_run()
-            # Always signal end of stream. send_nowait: trio's level-triggered
-            # cancellation would re-raise Cancelled at an await checkpoint
-            # here, dropping the sentinel and leaving receive_messages() hung.
-            # close() is the fallback for the buffer-full case where
-            # send_nowait raises WouldBlock — receivers then exit on
-            # EndOfStream after draining.
-            with suppress(anyio.WouldBlock):
-                self._message_send.send_nowait({"type": "end"})
-            self._message_send.close()
+            if not freed:
+                if self._transcript_mirror_batcher is not None:
+                    with anyio.CancelScope(shield=True):
+                        await self._transcript_mirror_batcher.flush()
+                # Unblock any waiters (e.g. string-prompt path waiting for the end
+                # of the run) so they don't stall on early exit.
+                self._run_final = True
+                self._end_run()
+                # Always signal end of stream. send_nowait: trio's level-triggered
+                # cancellation would re-raise Cancelled at an await checkpoint
+                # here, dropping the sentinel and leaving receive_messages() hung.
+                # close() is the fallback for the buffer-full case where
+                # send_nowait raises WouldBlock — receivers then exit on
+                # EndOfStream after draining.
+                with suppress(anyio.WouldBlock):
+                    self._message_send.send_nowait({"type": "end"})
+                self._message_send.close()
 
     async def _handle_control_request(self, request: SDKControlRequest) -> None:
         """Handle incoming control request from CLI."""
@@ -1264,7 +1272,12 @@ class Query:
         (~20s worst case).
         """
         with anyio.CancelScope(shield=True):
-            await self._close_impl()
+            try:
+                await self._close_impl()
+            finally:
+                # A raw asyncio cancellation gets past the shield and can land above.
+                # The CLI still has to be stopped.
+                await self.transport.close()
 
     async def _close_impl(self) -> None:
         self._closed = True
@@ -1289,7 +1302,6 @@ class Query:
         # EndOfStream after the buffer drains; the consumer calls
         # close_receive_stream() once it's done iterating (#859).
         self._message_send.close()
-        await self.transport.close()
 
     def close_receive_stream(self) -> None:
         """Close the receive side of the message stream.

@@ -1,8 +1,15 @@
 """Query function for one-shot interactions with Claude Code."""
 
-from collections.abc import AsyncIterable, AsyncIterator
-from typing import Any
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from typing import Any, cast
 
+from ._internal._task_compat import (
+    TaskHandle,
+    current_loop,
+    open_until_closed,
+    run_to_end,
+    runs_in,
+)
 from ._internal.client import InternalClient
 from ._internal.transport import Transport
 from .types import ClaudeAgentOptions, Message
@@ -126,7 +133,34 @@ async def query(
 
     client = InternalClient()
 
-    async for message in client.process_query(
-        prompt=prompt, options=options, transport=transport
-    ):
-        yield message
+    inner = cast(
+        AsyncGenerator[Message, None],
+        client.process_query(prompt=prompt, options=options, transport=transport),
+    )
+    closing: list[TaskHandle] = []
+    guard = None
+    loop = current_loop()
+    if transport is None and loop is not None:
+        guard = open_until_closed(closing)
+        await guard.__anext__()
+    try:
+        async for message in inner:
+            yield message
+    finally:
+        # `async for` doesn't close its iterator. Without this, the session would close
+        # in a task that asyncio starts later, and an event loop that ends first would
+        # leave Claude Code running. A custom transport still closes that way, as its
+        # close() may never return. Nor is the session closed from another event loop,
+        # or with none running; see runs_in().
+        if transport is None:
+            if runs_in(loop):
+                await run_to_end(inner.aclose, closing, guard)
+            elif loop is not None and loop.is_closed():
+                # Its loop is closed, so nothing else will close the generators. Here
+                # they skip the session's close and don't wait. Claude Code may still
+                # be running: where _loop_watch runs, for about 5 more seconds,
+                # elsewhere until it ends. A session resumed from a session store keeps
+                # its temporary folder, with its copy of the login, while Claude Code
+                # may run. Where _loop_watch runs, it removes it once Claude Code has
+                # exited.
+                await inner.aclose()

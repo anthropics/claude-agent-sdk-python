@@ -423,8 +423,7 @@ class TestPrecedence:
 
     def test_a_failed_scan_does_not_stop_connect(self):
         with patch(
-            "claude_agent_sdk._internal.transport.subprocess_cli"
-            ".anyio.to_thread.run_sync",
+            "claude_agent_sdk._internal.transport.subprocess_cli._in_thread",
             side_effect=RuntimeError("can't start new thread"),
         ):
             env = _env_passed_to_subprocess(self._options())

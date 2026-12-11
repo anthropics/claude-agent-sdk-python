@@ -239,6 +239,21 @@ class ClaudeSDKClient:
                 )
             )
 
+        # If the app closes the loop without disconnect(), _loop_watch removes the
+        # resumed session's folder, with its copy of the login, after Claude Code
+        # exits. (Tests replace the transport with mocks, which aren't Transports.)
+        own_transport: Any = self._transport
+        if (
+            (materialized := self._materialized) is not None
+            and not self._custom_transport
+            and isinstance(self._transport, Transport)
+        ):
+            from ._internal.client import _clean_up_without_waiting
+
+            own_transport.call_after_exit_if_loop_closes(
+                lambda: _clean_up_without_waiting(materialized)
+            )
+
         # Start reading messages and initialize
         await self._query.start()
         await self._query.initialize()

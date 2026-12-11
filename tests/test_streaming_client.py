@@ -20,6 +20,7 @@ from claude_agent_sdk import (
     UserMessage,
     query,
 )
+from claude_agent_sdk._internal.query import Query
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 
 
@@ -175,6 +176,27 @@ class TestClaudeSDKClientStreaming:
 
             # Verify disconnect was called on exit
             mock_transport.close.assert_called_once()
+
+    @pytest.mark.anyio
+    async def test_connect_reads_initialize_timeout_from_options_env(self, monkeypatch):
+        """options.env overrides the inherited CLAUDE_CODE_STREAM_CLOSE_TIMEOUT."""
+        monkeypatch.setenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "120000")
+
+        with (
+            patch(
+                "claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport"
+            ) as mock_transport_class,
+            patch("claude_agent_sdk._internal.query.Query", wraps=Query) as query_class,
+        ):
+            mock_transport_class.return_value = create_mock_transport()
+
+            options = ClaudeAgentOptions(
+                env={"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "180000"}
+            )
+            async with ClaudeSDKClient(options=options):
+                pass
+
+        assert query_class.call_args.kwargs["initialize_timeout"] == 180.0
 
     @pytest.mark.anyio
     async def test_manual_connect_disconnect(self):

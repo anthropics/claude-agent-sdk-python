@@ -8,7 +8,7 @@ import platform
 import re
 import shutil
 import signal
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from contextlib import suppress
 from pathlib import Path
 from subprocess import PIPE
@@ -370,6 +370,19 @@ def _parse_stdout_line(line: str) -> dict[str, Any] | None:
     return data
 
 
+def _sandbox_with_fail_closed(sandbox: Mapping[str, Any]) -> dict[str, Any]:
+    """Return sandbox settings that fail closed when the backend is missing.
+
+    The TypeScript SDK (0.2.91) defaults ``failIfUnavailable`` to true when
+    ``enabled`` is true, so a missing sandbox backend errors instead of
+    silently running unsandboxed. An explicit ``failIfUnavailable`` value
+    is left unchanged (set it to false for graceful degradation).
+    """
+    if sandbox.get("enabled") and "failIfUnavailable" not in sandbox:
+        return {**sandbox, "failIfUnavailable": True}
+    return dict(sandbox)
+
+
 def _argument_text(flag: str, value: object) -> str:
     """Return the text of flag's value, as it would be as an argument of its own.
 
@@ -663,8 +676,11 @@ class SubprocessCLITransport(Transport):
                 if not isinstance(parsed, dict):
                     raise TypeError(f"{path} must contain a JSON object")
                 settings_obj = parsed
+            # Fail-closed on the option first (TS 0.2.91), then merge over
+            # settings so an omitted failIfUnavailable still defaults to True.
             settings_obj["sandbox"] = _merge_sandbox_settings(
-                settings_obj.get("sandbox"), cast(dict[str, Any], sandbox)
+                settings_obj.get("sandbox"),
+                _sandbox_with_fail_closed(cast(dict[str, Any], sandbox)),
             )
         except OSError as e:
             if "{" in str(settings):

@@ -1379,9 +1379,11 @@ class SandboxSettings(TypedDict, total=False):
 
     Attributes:
         enabled: Enable bash sandboxing (macOS/Linux only). Default: False
-        failIfUnavailable: Exit with an error at startup when enabled is true
-            but the sandbox cannot start. When False, commands run unsandboxed
-            with a warning instead. Default: False
+        failIfUnavailable: When True, the session errors instead of silently
+            running unsandboxed if the sandbox backend cannot start. The SDK
+            defaults this to True when ``enabled`` is True and the field is
+            omitted (TypeScript SDK 0.2.91 parity). Set False for graceful
+            degradation.
         autoAllowBashIfSandboxed: Auto-approve bash commands when sandboxed. Default: True
         excludedCommands: Commands that should run outside the sandbox (e.g., ["git", "docker"])
         allowUnsandboxedCommands: Allow commands to bypass sandbox via dangerouslyDisableSandbox.
@@ -3027,6 +3029,11 @@ class ClaudeAgentOptions:
     ``credentials`` keys set those limits. Claude Code's own tools, such as
     Read, Edit and WebFetch, follow permission rules instead. See
     :class:`SandboxSettings`.
+
+    If the sandbox backend cannot start, the SDK defaults
+    ``failIfUnavailable`` to True so the session errors rather than silently
+    running unsandboxed. Set ``failIfUnavailable`` to False to allow graceful
+    degradation.
 
     When ``settings`` also has a ``sandbox`` block, this option is merged
     over it key by key: a key set here replaces the value from ``settings``,

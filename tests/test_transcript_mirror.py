@@ -113,6 +113,58 @@ class TestFilePathToSessionKey:
             "subpath": "subagents/agent-xyz",
         }
 
+    def test_symlinked_projects_dir_matches_realpath_transcript(
+        self, tmp_path: Path
+    ) -> None:
+        real_cfg = tmp_path / "real"
+        real_projects = real_cfg / "projects"
+        (real_projects / "proj" / "sess-1" / "subagents").mkdir(parents=True)
+        link_cfg = tmp_path / "link"
+        try:
+            link_cfg.symlink_to(real_cfg, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks unavailable on this platform")
+
+        link_projects = str(link_cfg / "projects")
+        main_file = str(real_projects / "proj" / "sess-1.jsonl")
+        sub_file = str(
+            real_projects / "proj" / "sess-1" / "subagents" / "agent-a1.jsonl"
+        )
+
+        assert file_path_to_session_key(main_file, link_projects) == {
+            "project_key": "proj",
+            "session_id": "sess-1",
+        }
+        assert file_path_to_session_key(sub_file, link_projects) == {
+            "project_key": "proj",
+            "session_id": "sess-1",
+            "subpath": "subagents/agent-a1",
+        }
+
+    def test_unicode_nfc_nfd_projects_dir_equivalence(self, tmp_path: Path) -> None:
+        nfd_projects = str(tmp_path / "cafe\u0301" / "projects")
+        nfc_file = str(tmp_path / "caf\u00e9" / "projects" / "proj" / "sess-1.jsonl")
+        assert file_path_to_session_key(nfc_file, nfd_projects) == {
+            "project_key": "proj",
+            "session_id": "sess-1",
+        }
+
+    def test_embedded_nul_byte_returns_none(self) -> None:
+        assert (
+            file_path_to_session_key(_p("proj", "sess\x00.jsonl"), PROJECTS_DIR) is None
+        )
+        assert (
+            file_path_to_session_key(_p("proj", "sess.jsonl"), PROJECTS_DIR + "\x00")
+            is None
+        )
+
+    def test_empty_paths_return_none(self) -> None:
+        assert file_path_to_session_key("", PROJECTS_DIR) is None
+        assert (
+            file_path_to_session_key(str(Path.cwd() / "proj" / "sess.jsonl"), "")
+            is None
+        )
+
 
 class TestGetProjectsDirEnvOverride:
     """``_get_projects_dir`` must consult ``options.env`` before ``os.environ``

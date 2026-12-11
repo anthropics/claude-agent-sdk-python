@@ -145,10 +145,11 @@ async def materialize_resume_session(
     """Load a session from ``options.session_store`` and write it to a temp dir.
 
     Returns ``None`` when no materialization is needed (no store, no
-    resume/continue, store has no entries, or the resolved session ID is not a
-    valid UUID) — caller falls through to the normal (no-store) resume/spawn
-    path. For ``continue_conversation`` this means a fresh session; for an
-    explicit ``resume`` value the CLI receives it unchanged.
+    resume/continue, or ``continue_conversation`` when the store has no
+    non-sidechain entries, which starts a fresh session). When
+    ``session_store`` is set and an explicit ``resume`` value is provided,
+    raises ``ValueError`` if it is not a valid UUID or is absent/empty in the
+    store rather than falling through to a local CLI transcript.
 
     Raises ``RuntimeError`` if a store call fails or times out.
     """
@@ -167,13 +168,24 @@ async def materialize_resume_session(
     if options.resume is not None:
         # session_id is used as a path component below; reject anything that
         # isn't a UUID to prevent traversal and match every other resume path.
+        # With a session_store, the store decides what can be resumed: passing
+        # the value on unchanged would let the CLI pick a local transcript
+        # (by id or by title) that the store never had.
         if _validate_uuid(options.resume) is None:
-            return None
+            raise ValueError(
+                f"resume={options.resume!r} is not a valid session UUID; "
+                "with a session_store, resume must name a session in the store"
+            )
         resolved = await _load_candidate(store, project_key, options.resume, timeout_s)
+        if resolved is None:
+            raise ValueError(
+                f"session_store has no session {options.resume!r} for this "
+                "directory; refusing to fall back to a local transcript"
+            )
     else:
         resolved = await _resolve_continue_candidate(store, project_key, timeout_s)
-    if resolved is None:
-        return None
+        if resolved is None:
+            return None
     session_id, entries = resolved
 
     tmp_base = Path(tempfile.mkdtemp(prefix="claude-resume-"))

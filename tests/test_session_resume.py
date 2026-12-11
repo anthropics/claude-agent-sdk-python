@@ -89,21 +89,24 @@ class TestNoMaterialization:
         opts = ClaudeAgentOptions(
             cwd=cwd, session_store=store, resume="../../etc/passwd"
         )
-        assert await materialize_resume_session(opts) is None
+        with pytest.raises(ValueError, match="session_store"):
+            await materialize_resume_session(opts)
 
     @pytest.mark.anyio
     async def test_load_returns_none(self, cwd: Path) -> None:
         opts = ClaudeAgentOptions(
             cwd=cwd, session_store=InMemorySessionStore(), resume=SESSION_ID
         )
-        assert await materialize_resume_session(opts) is None
+        with pytest.raises(ValueError, match="session_store"):
+            await materialize_resume_session(opts)
 
     @pytest.mark.anyio
     async def test_load_returns_empty(self, cwd: Path, project_key: str) -> None:
         store = InMemorySessionStore()
         await store.append({"project_key": project_key, "session_id": SESSION_ID}, [])
         opts = ClaudeAgentOptions(cwd=cwd, session_store=store, resume=SESSION_ID)
-        assert await materialize_resume_session(opts) is None
+        with pytest.raises(ValueError, match="session_store"):
+            await materialize_resume_session(opts)
 
     @pytest.mark.anyio
     async def test_continue_with_empty_list_sessions(self, cwd: Path) -> None:
@@ -1156,6 +1159,29 @@ class TestClientIntegration:
         )._build_command()
         assert "--continue" not in cmd
         assert not any(arg.startswith("--resume") for arg in cmd)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("resume_val", [SESSION_ID, "budget-2027"])
+    async def test_connect_resume_missing_or_non_uuid_with_store_raises(
+        self, cwd: Path, isolated_home: Path, resume_val: str
+    ) -> None:
+        """Explicit resume missing from session_store must raise before spawning CLI,
+        not fall back to a local transcript by ID or title."""
+        store = InMemorySessionStore()
+        opts = ClaudeAgentOptions(
+            cwd=cwd,
+            session_store=store,
+            resume=resume_val,
+            cli_path="/usr/bin/claude",
+        )
+        client = ClaudeSDKClient(options=opts)
+
+        with patch(
+            "claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport"
+        ) as mock_transport_cls:
+            with pytest.raises(ValueError, match="session_store"):
+                await client.connect()
+            mock_transport_cls.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

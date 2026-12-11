@@ -62,6 +62,13 @@ class InMemorySessionStore(SessionStore):
         return now_ms
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+        if not entries:
+            # Contract: appending an empty list is a no-op. Creating the key
+            # here would surface a phantom session — load() would return []
+            # instead of None, list_sessions()/size() would count it, and a
+            # summary sidecar would be written for a transcript that was
+            # never stored.
+            return
         k = _key_to_string(key)
         self._store.setdefault(k, []).extend(entries)
         now_ms = self._next_mtime()

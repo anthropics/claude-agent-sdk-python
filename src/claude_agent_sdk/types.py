@@ -2092,11 +2092,11 @@ class ConversationResetMessage:
     Attributes:
         new_conversation_id: Opaque identifier for the fresh conversation, for
             UIs to key an empty transcript on (and discard any cached session
-            title). This is *not* the ``session_id`` of subsequent messages —
-            read that from the next message.
+            title). This is *not* the new ``session_id``: read that from the next
+            :class:`ResultMessage`.
         uuid: Unique ID of this message.
-        session_id: ID of the session that was reset (the outgoing session;
-            messages after the reset carry a new ``session_id``).
+        session_id: ID of the session that was reset. Messages that arrive right
+            after this one can still carry it.
     """
 
     new_conversation_id: str
@@ -2622,8 +2622,7 @@ class ClaudeAgentOptions:
     - ``[]`` (empty list) — Disable all built-in tools.
     - ``{"type": "preset", "preset": "claude_code"}`` — Use all default Claude Code tools.
 
-    To restrict which tools the model may call without being prompted, use
-    ``allowed_tools`` instead.
+    To skip the permission prompt for some tools, use ``allowed_tools``.
     """
 
     allowed_tools: list[str] = field(default_factory=list)

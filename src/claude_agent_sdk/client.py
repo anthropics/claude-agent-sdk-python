@@ -544,6 +544,12 @@ class ClaudeSDKClient:
         - Available commands (slash commands, system commands, etc.)
         - Current and available output styles
         - Server capabilities
+        - ``account`` on current CLIs: ``email``, ``organization``,
+          ``subscriptionType``, ``tokenSource``, and ``apiKeySource``, plus
+          ``apiProvider`` where the CLI reports it. These are the CLI's own
+          configuration observations for the credential it selected, not
+          validated credentials. See the subscription-only credentials
+          section in README.md for a fail-closed OAuth-route check.
 
         Returns:
             Dictionary with server info from the initialize response, or None

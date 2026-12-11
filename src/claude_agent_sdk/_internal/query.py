@@ -1004,7 +1004,7 @@ class Query:
                 "response": {
                     "subtype": "error",
                     "request_id": request_id,
-                    "error": str(e),
+                    "error": str(e) or type(e).__name__,
                 },
             }
             await self.transport.write(json.dumps(error_response) + "\n")

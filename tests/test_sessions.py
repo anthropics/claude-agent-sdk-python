@@ -795,6 +795,113 @@ class TestGetSessionMessages:
         # All SessionMessage instances
         assert all(isinstance(m, SessionMessage) for m in messages)
 
+    def test_negative_offset_with_limit_treated_as_absent(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """A negative offset behaves the same with and without a limit.
+
+        Regression for #1519: the limited slice used the raw negative offset
+        and returned an empty/wrong page, while the no-limit branch treated
+        the same offset as absent.
+        """
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+
+        u1 = str(uuid.uuid4())
+        a1 = str(uuid.uuid4())
+        u2 = str(uuid.uuid4())
+        a2 = str(uuid.uuid4())
+
+        entries = [
+            _make_transcript_entry("user", u1, None, sid, content="hello"),
+            _make_transcript_entry("assistant", a1, u1, sid, content="hi!"),
+            _make_transcript_entry("user", u2, a1, sid, content="thanks"),
+            _make_transcript_entry("assistant", a2, u2, sid, content="welcome"),
+        ]
+        _write_transcript(project_dir, sid, entries)
+
+        with_offset = get_session_messages(
+            sid, directory=project_path, limit=2, offset=-1
+        )
+        without_offset = get_session_messages(sid, directory=project_path, limit=2)
+        assert with_offset == without_offset
+        assert len(with_offset) == 2
+        assert with_offset[0].uuid == u1
+
+    def test_undecodable_bytes_do_not_drop_valid_lines(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """Invalid UTF-8 bytes no longer void the whole transcript.
+
+        Regression for #1518: strict UTF-8 decoding raised
+        UnicodeDecodeError out of get_session_messages. Reading with
+        errors="replace" keeps every parseable line — undecodable bytes
+        only damage the single line they are in.
+        """
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+
+        # Invalid UTF-8 bytes followed by a valid JSONL line: the garbage
+        # line is skipped, the valid line survives.
+        (project_dir / f"{sid}.jsonl").write_bytes(
+            b"\xff\xfe\n"
+            + b'{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n'
+        )
+        messages = get_session_messages(sid, directory=project_path)
+        assert [m.uuid for m in messages] == ["u1"]
+
+        # Same for a subagent transcript. The parent session file must
+        # exist (and be non-empty) for the subagents directory to resolve,
+        # so give it one valid line.
+        (project_dir / f"{sid}.jsonl").write_bytes(
+            b'{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n'
+        )
+        subagents_dir = project_dir / f"{sid}" / "subagents"
+        subagents_dir.mkdir(parents=True)
+        agent_id = str(uuid.uuid4())
+        (subagents_dir / f"{agent_id}.jsonl").write_bytes(
+            b"\xff\xfe not utf-8\n"
+            + b'{"type":"user","uuid":"a1","message":{"role":"user","content":"ok"}}\n'
+        )
+        sub_messages = get_subagent_messages(sid, agent_id, directory=project_path)
+        assert [m.uuid for m in sub_messages] == ["a1"]
+
+    def test_truncated_multibyte_tail_keeps_history(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """A kill mid-write truncates the last line inside a multi-byte char.
+
+        Reported by predmaxim on #1518: appending a partial line like
+        b'{"type":"user","message":"\\xd0' to a valid transcript must not
+        void the earlier history — the damaged tail line is skipped and
+        every complete line before it stays readable.
+        """
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+        u1 = str(uuid.uuid4())
+
+        (project_dir / f"{sid}.jsonl").write_bytes(
+            json.dumps(
+                _make_transcript_entry("user", u1, None, sid, content="你好")
+            ).encode("utf-8")
+            + b"\n"
+            + b'{"type":"user","message":"\xd0'  # killed mid-write, no newline
+        )
+        messages = get_session_messages(sid, directory=project_path)
+        assert [m.uuid for m in messages] == [u1]
+
     def test_filters_meta_messages(self, claude_config_dir: Path, tmp_path: Path):
         """isMeta entries in the chain are filtered from output."""
         project_path = str(tmp_path / "proj")

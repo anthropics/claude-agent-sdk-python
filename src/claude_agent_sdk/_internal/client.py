@@ -12,6 +12,7 @@ from ..types import (
     _configure_can_use_tool,
     _hooks_to_internal_format,
 )
+from ._task_compat import current_loop, runs_in
 from .message_parser import parse_message
 from .query import Query, run_end_ceiling_ms, stamp_user_message
 from .session_resume import (
@@ -22,7 +23,55 @@ from .session_resume import (
 )
 from .session_store_validation import validate_session_store_options
 from .transport import Transport
-from .transport.subprocess_cli import SubprocessCLITransport
+from .transport.subprocess_cli import SubprocessCLITransport, call_at_exit
+
+
+class _StartedCLI:
+    """The Claude Code a query started, for removing its resumed session's folder."""
+
+    def __init__(self) -> None:
+        # Set before connect() starts Claude Code.
+        self.transport: Any = None
+        # A forked process must leave its parent's folder alone.
+        self._owner = os.getpid()
+
+    def may_be_running(self) -> bool:
+        """False only if Claude Code is known not to be running."""
+        if self.transport is None:
+            return False  # The query stopped before it made a transport.
+        may_be_running = getattr(self.transport, "may_be_running", None)
+        return may_be_running is None or bool(may_be_running())
+
+    def watched(self) -> bool:
+        """Whether _loop_watch watches the session's event loop. Then it removes the
+        folder once Claude Code has exited."""
+        return getattr(self.transport, "_after_exit", None) is not None
+
+    def forked(self) -> bool:
+        return os.getpid() != self._owner
+
+
+def _clean_up_without_waiting(materialized: MaterializedResume) -> None:
+    """Run ``materialized.cleanup()`` where nothing can be awaited.
+
+    It ends in one step unless a removal needs a retry. Then the config folder, which
+    holds the copy of the login, is removed here, and an empty folder around it may
+    stay.
+    """
+    steps = materialized.cleanup().__await__()
+    try:
+        next(steps)
+    except StopIteration:
+        return
+    except Exception:  # Such as anyio finding no event loop for the retry's sleep.
+        pass
+    else:
+        steps.close()
+    # Not imported at the top: the usual path above can run while Python exits, when
+    # imports fail, and it doesn't need this.
+    import shutil
+
+    shutil.rmtree(materialized.config_dir, ignore_errors=True)
 
 
 class InternalClient:
@@ -42,6 +91,7 @@ class InternalClient:
         # Fail fast on invalid session_store option combinations before
         # spawning the subprocess.
         validate_session_store_options(options)
+        loop = current_loop()
 
         # resume/continue + session_store: load the session from the store
         # into a temp CLAUDE_CONFIG_DIR for the subprocess to resume from.
@@ -51,7 +101,8 @@ class InternalClient:
         materialized = (
             await materialize_resume_session(options) if transport is None else None
         )
-        inner = self._process_query_inner(prompt, options, transport, materialized)
+        cli = _StartedCLI()
+        inner = self._process_query_inner(prompt, options, transport, materialized, cli)
         try:
             async for msg in inner:
                 yield msg
@@ -68,7 +119,21 @@ class InternalClient:
                 # every exit path, including transport spawn failure before
                 # the inner try/finally is reached.
                 if materialized is not None:
-                    await materialized.cleanup()
+                    if runs_in(loop):
+                        await materialized.cleanup()
+                    elif cli.forked():
+                        pass  # The folder belongs to the parent process.
+                    elif not cli.may_be_running():
+                        _clean_up_without_waiting(materialized)
+                    elif not cli.watched():
+                        # The session wasn't closed and Claude Code may still run, so
+                        # the folder stays while Python runs. Without it, Claude Code
+                        # would lose its login and make the folder again. By the time
+                        # Python exits, it has told Claude Code to stop. If connect()
+                        # was stopped while starting Claude Code, its pid is unknown,
+                        # but it has had no input.
+                        call_at_exit(lambda: _clean_up_without_waiting(materialized))
+                    # Otherwise _loop_watch removes it once Claude Code has exited.
 
     async def _process_query_inner(
         self,
@@ -76,6 +141,7 @@ class InternalClient:
         options: ClaudeAgentOptions,
         transport: Transport | None,
         materialized: MaterializedResume | None,
+        cli: _StartedCLI,
     ) -> AsyncGenerator[Message, None]:
         # Validate and configure permission settings (matching TypeScript SDK logic)
         configured_options = _configure_can_use_tool(options)
@@ -89,7 +155,7 @@ class InternalClient:
         if transport is not None:
             chosen_transport = transport
         else:
-            chosen_transport = SubprocessCLITransport(
+            chosen_transport = cli.transport = SubprocessCLITransport(
                 prompt=prompt,
                 options=configured_options,
             )
@@ -170,6 +236,20 @@ class InternalClient:
                 )
             )
 
+        # If the app closes the loop without closing the session, _loop_watch removes
+        # the resumed session's folder, with its copy of the login, after Claude Code
+        # exits. (Tests replace the transport with mocks, which aren't Transports.)
+        own_transport: Any = chosen_transport
+        if (
+            materialized is not None
+            and transport is None
+            and isinstance(chosen_transport, Transport)
+        ):
+            own_transport.call_after_exit_if_loop_closes(
+                lambda: _clean_up_without_waiting(materialized)
+            )
+
+        loop = current_loop()
         try:
             # Start reading messages
             await query.start()
@@ -207,5 +287,7 @@ class InternalClient:
                     yield message
 
         finally:
-            await query.close()
-            query.close_receive_stream()
+            # Not from another event loop, or with none running; see runs_in().
+            if runs_in(loop):
+                await query.close()
+                query.close_receive_stream()

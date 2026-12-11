@@ -1620,7 +1620,14 @@ class UserMessage:
     content: str | list[ContentBlock]
     uuid: str | None = None
     parent_tool_use_id: str | None = None
-    tool_use_result: dict[str, Any] | None = None
+    tool_use_result: dict[str, Any] | str | None = None
+    """The tool's structured output, passed through from the CLI as-is.
+
+    Usually a dict whose shape depends on the tool (e.g. ``filePath`` and
+    ``structuredPatch`` for an edit). When the call failed, was denied or
+    was cancelled it is a plain string such as ``"Error: <message>"``, so
+    check ``isinstance(..., dict)`` before reading keys. ``None`` when the
+    message is not a tool result."""
     origin: MessageOrigin | None = None
     """Provenance of this message — see :class:`MessageOrigin`. ``None`` when
     the CLI did not attribute it. Populated on injected turns (task

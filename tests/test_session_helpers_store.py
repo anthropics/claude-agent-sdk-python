@@ -15,6 +15,7 @@ import pytest
 
 from claude_agent_sdk import (
     InMemorySessionStore,
+    SessionMessage,
     delete_session_via_store,
     fork_session_via_store,
     get_session_info_from_store,
@@ -354,6 +355,54 @@ class TestGetSessionMessagesFromStore:
         assert [m.uuid for m in msgs] == uuids
         assert msgs[0].type == "user"
         assert msgs[1].type == "assistant"
+
+    @pytest.mark.parametrize(
+        "store_factory",
+        [InMemorySessionStore, _MinimalStore],
+        ids=["memory", "minimal"],
+    )
+    @pytest.mark.parametrize("subagent", [False, True], ids=["main", "subagent"])
+    async def test_returned_message_payload_is_a_snapshot(
+        self,
+        store_factory: type[InMemorySessionStore] | type[_MinimalStore],
+        subagent: bool,
+    ) -> None:
+        store = store_factory()
+        sid = str(uuid_mod.uuid4())
+        uid = str(uuid_mod.uuid4())
+        key: SessionKey = {"project_key": PROJECT_KEY, "session_id": sid}
+        if subagent:
+            key["subpath"] = "subagents/agent-snapshot"
+        entry = _user("saved", uid, None, sid)
+        entry["message"]["content"] = [{"type": "text", "text": "saved"}]
+        await store.append(key, [entry])  # type: ignore[arg-type]
+
+        async def read() -> list[SessionMessage]:
+            if subagent:
+                return await get_subagent_messages_from_store(
+                    store, sid, "snapshot", directory=DIR
+                )
+            return await get_session_messages_from_store(store, sid, directory=DIR)
+
+        messages = await read()
+        assert len(messages) == 1
+        assert (messages[0].type, messages[0].uuid, messages[0].session_id) == (
+            "user",
+            uid,
+            sid,
+        )
+        messages[0].message["content"][0]["text"] = "display-only"
+
+        # Editing returned history is not an append to the transcript.
+        stored = await store.load(key)
+        assert stored is not None
+        assert stored[0]["message"]["content"][0]["text"] == "saved"
+        reread = await read()
+        assert reread[0].message["content"][0]["text"] == "saved"
+        if not subagent:
+            info = await get_session_info_from_store(store, sid, directory=DIR)
+            assert info is not None
+            assert info.first_prompt == "saved"
 
     async def test_ignores_metadata_entries(self) -> None:
         """custom-title/tag entries from rename/tag don't appear as messages."""

@@ -1091,6 +1091,58 @@ def test_disconnect_in_the_loop_body_ends_the_response() -> None:
     run_on_both_backends(lambda: _test("assistant:The background agent found X"))
 
 
+@pytest.mark.parametrize("opted", [False, True])
+@pytest.mark.parametrize("read", ["receive_response", "receive_messages"])
+def test_disconnect_in_the_loop_body_before_any_result(read: str, opted: bool) -> None:
+    async def _test() -> None:
+        transport = ScriptedCLI([init(), assistant("one"), assistant("two")])
+        options = ClaudeAgentOptions(wait_for_background_agents=opted)
+        client = ClaudeSDKClient(options=options, transport=transport)
+        await client.connect()
+        await client.query("hi")
+        seen: list[str] = []
+        with anyio.fail_after(2):
+            async for m in getattr(client, read)():
+                seen.append(describe(m))
+                if seen[-1] == "assistant:one":
+                    await client.disconnect()
+        # What was already buffered is dropped.
+        assert seen == ["init", "assistant:one"]
+
+    run_on_both_backends(_test)
+
+
+@pytest.mark.parametrize("opted", [False, True])
+def test_disconnect_from_another_task_ends_a_busy_reader(opted: bool) -> None:
+    """The reader is in its loop body, not waiting for a message, when another
+    task disconnects."""
+
+    async def _test() -> None:
+        transport = ScriptedCLI([init(), assistant("one"), assistant("two")])
+        options = ClaudeAgentOptions(wait_for_background_agents=opted)
+        client = ClaudeSDKClient(options=options, transport=transport)
+        await client.connect()
+        await client.query("hi")
+        busy, disconnected = anyio.Event(), anyio.Event()
+        seen: list[str] = []
+
+        async def consume() -> None:
+            async for m in client.receive_response():
+                seen.append(describe(m))
+                busy.set()
+                await disconnected.wait()
+
+        with anyio.fail_after(2):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(consume)
+                await busy.wait()
+                await client.disconnect()
+                disconnected.set()
+        assert seen == ["init"]
+
+    run_on_both_backends(_test)
+
+
 def test_ceiling_counts_only_the_wait_between_turns() -> None:
     async def _test() -> None:
         # Ceiling 100 ms. The owed turn starts after 50 ms and then runs for

@@ -1496,7 +1496,9 @@ class Query:
                 if received is None:
                     return None
                 message = received
-        except anyio.EndOfStream:
+        except (anyio.EndOfStream, anyio.ClosedResourceError):
+            # ClosedResourceError: disconnect() was called, by the code reading
+            # the messages or while it waited. Either way the stream is over.
             return None
 
         if message.get("type") == "end":
@@ -1549,10 +1551,6 @@ class Query:
                 return self._message_receive.receive_nowait()
             except anyio.WouldBlock:
                 pass
-            except anyio.ClosedResourceError:
-                # disconnect() was called, while this waited or by the code
-                # reading the response: either way the stream is over.
-                return None
             with anyio.CancelScope(deadline=deadline) as scope:
                 await arrived.wait()
             if scope.cancelled_caught:

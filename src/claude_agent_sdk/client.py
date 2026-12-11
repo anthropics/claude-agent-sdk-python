@@ -627,6 +627,8 @@ class ClaudeSDKClient:
             a ResultMessage. With it, the list can hold several and can end on
             another message. It can hold no ResultMessage at all if you call
             ``interrupt()`` between turns and then read what is left.
+            Either way, ``disconnect()`` ends the list early, perhaps with no
+            ResultMessage.
         """
         if self._query is not None and self._query.read_until_idle:
             async for message in self._receive_until_idle(self._query):
@@ -796,6 +798,9 @@ class ClaudeSDKClient:
         writing a reply, or waiting on background work), it is stopped, that
         work is lost, and a warning is logged. To let background sub-agents
         finish first, see ``ClaudeAgentOptions.wait_for_background_agents``.
+
+        A loop still reading messages ends without an error. Messages that it
+        has not read yet are dropped.
         """
         if self._query:
             await self._query.close()

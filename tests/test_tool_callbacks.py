@@ -550,6 +550,55 @@ class TestToolPermissionCallbacks:
         assert received_context.description == "rm -rf /tmp/x"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("wire_fields", "expected"),
+        [
+            ({"auto_mode_unchecked": True}, True),
+            ({}, False),
+            ({"auto_mode_unchecked": None}, False),
+            ({"auto_mode_unchecked": "true"}, False),
+        ],
+    )
+    async def test_permission_callback_receives_auto_mode_unchecked(
+        self, wire_fields: dict, expected: bool
+    ):
+        """auto_mode_unchecked reaches the context, and is False unless the CLI
+        sends true."""
+        received_context = None
+
+        async def capture_callback(
+            tool_name: str, input_data: dict, context: ToolPermissionContext
+        ) -> PermissionResultAllow:
+            nonlocal received_context
+            received_context = context
+            return PermissionResultAllow()
+
+        query = Query(
+            transport=MockTransport(),
+            is_streaming_mode=True,
+            can_use_tool=capture_callback,
+            hooks=None,
+        )
+
+        await query._handle_control_request(
+            {
+                "type": "control_request",
+                "request_id": "test-unchecked",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": {"command": "ls"},
+                    "permission_suggestions": [],
+                    "tool_use_id": "toolu_01GHI789",
+                    **wire_fields,
+                },
+            }
+        )
+
+        assert received_context is not None
+        assert received_context.auto_mode_unchecked is expected
+
+    @pytest.mark.anyio
     async def test_callback_exception_handling(self):
         """Test that callback exceptions are properly handled."""
 

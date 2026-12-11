@@ -289,6 +289,14 @@ class ToolPermissionContext:
     button labels or compact UI."""
     description: str | None = None
     """Human-readable subtitle for the permission UI."""
+    auto_mode_unchecked: bool = False
+    """Auto mode's safety check did not run for this call. Show it to a person.
+    ``decision_reason`` has the sentence to show. It can be the tool's own reason
+    for asking, so also say that nothing checked the call.
+
+    An allow covers this call only, so the CLI drops any ``updated_permissions``
+    returned with it. See
+    :attr:`ClaudeAgentOptions.ask_when_auto_mode_cannot_check`."""
 
 
 # Match TypeScript's PermissionResult structure
@@ -3155,6 +3163,24 @@ class ClaudeAgentOptions:
     a CLI other than the bundled one, whose version is unknown until it starts.
     """
 
+    ask_when_auto_mode_cannot_check: bool = False
+    """Ask ``can_use_tool`` about tool calls that auto mode cannot check.
+
+    Where auto mode's safety check isn't available, such as behind a gateway
+    that drops it, the CLI refuses the calls that need it. When true, it sends
+    them to ``can_use_tool`` instead, with
+    ``ToolPermissionContext.auto_mode_unchecked`` set.
+
+    Turn this on only if a person answers ``can_use_tool``: a callback that
+    allows everything would run those calls with no check. Calls stay refused
+    when the check fails or times out, and under auto mode deny rules. Has no
+    effect without ``can_use_tool``. Matches the TypeScript SDK's
+    ``askWhenAutoModeCannotCheck``.
+
+    Requires Claude Code 2.1.339 or later; older versions ignore the field and
+    keep refusing the calls.
+    """
+
 
 # SDK Control Protocol
 class SDKControlInterruptRequest(TypedDict):
@@ -3171,6 +3197,7 @@ class SDKControlPermissionRequest(TypedDict):
     title: NotRequired[str]
     display_name: NotRequired[str]
     description: NotRequired[str]
+    auto_mode_unchecked: NotRequired[bool]
     tool_use_id: str
     agent_id: NotRequired[str]
 
@@ -3183,6 +3210,7 @@ class SDKControlInitializeRequest(TypedDict):
     systemPromptSnapshot: NotRequired[bool]
     skills: NotRequired[list[str]]
     forwardSubagentText: NotRequired[bool]
+    askWhenAutoModeCannotCheck: NotRequired[bool]
 
 
 class SDKControlSetPermissionModeRequest(TypedDict):

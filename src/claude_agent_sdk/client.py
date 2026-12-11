@@ -231,6 +231,9 @@ class ClaudeSDKClient:
             system_prompt_snapshot=system_prompt_snapshot,
             skills=self.options.skills,
             forward_subagent_text=self.options.forward_subagent_text,
+            ask_when_auto_mode_cannot_check=(
+                self.options.ask_when_auto_mode_cannot_check
+            ),
             verbatim_prompts=self._verbatim_prompts,
             run_end_ceiling_ms=run_end_ceiling_ms(self.options.env),
             read_until_idle=self.options.wait_for_background_agents,

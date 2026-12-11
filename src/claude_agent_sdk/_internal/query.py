@@ -297,6 +297,7 @@ class Query:
         system_prompt_snapshot: bool | None = None,
         skills: list[str] | Literal["all"] | None = None,
         forward_subagent_text: bool = False,
+        ask_when_auto_mode_cannot_check: bool = False,
         verbatim_prompts: bool = False,
         run_end_ceiling_ms: int = DEFAULT_RUN_END_CEILING_MS,
         read_until_idle: bool = False,
@@ -319,6 +320,9 @@ class Query:
                 can filter which skills are loaded into the system prompt
             forward_subagent_text: Ask the CLI (via initialize) to forward
                 subagent text/thinking blocks, not just tool_use/tool_result
+            ask_when_auto_mode_cannot_check: Ask the CLI (via initialize) to
+                send tool calls that auto mode cannot check to
+                ``can_use_tool`` instead of refusing them
             verbatim_prompts: Mark every outgoing user message
                 ``client_composed`` so the CLI delivers it as written (no
                 ``@path`` expansion, no slash-command dispatch)
@@ -348,6 +352,7 @@ class Query:
         self._system_prompt_snapshot = system_prompt_snapshot
         self._skills = skills
         self._forward_subagent_text = forward_subagent_text
+        self._ask_when_auto_mode_cannot_check = ask_when_auto_mode_cannot_check
         self._verbatim_prompts = verbatim_prompts
         self._run_end_ceiling_ms = run_end_ceiling_ms
         self.read_until_idle = read_until_idle
@@ -621,6 +626,8 @@ class Query:
             request["skills"] = self._skills
         if self._forward_subagent_text:
             request["forwardSubagentText"] = True
+        if self._ask_when_auto_mode_cannot_check:
+            request["askWhenAutoModeCannotCheck"] = True
 
         # Use longer timeout for initialize since MCP servers may take time to start
         response = await self._send_control_request(
@@ -894,6 +901,9 @@ class Query:
                     title=permission_request.get("title"),
                     display_name=permission_request.get("display_name"),
                     description=permission_request.get("description"),
+                    auto_mode_unchecked=(
+                        permission_request.get("auto_mode_unchecked") is True
+                    ),
                 )
 
                 tool_name = permission_request["tool_name"]

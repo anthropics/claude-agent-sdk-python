@@ -629,7 +629,7 @@ def _append_to_session(
     """Append data to an existing session file.
 
     Searches candidate paths and tries the append directly — no existence
-    check. Uses O_RDWR | O_APPEND (without O_CREAT) so the open fails with
+    check. Uses O_WRONLY | O_APPEND (without O_CREAT) so the open fails with
     ENOENT for missing files, avoiding TOCTOU.
     """
     file_name = f"{session_id}.jsonl"
@@ -675,10 +675,33 @@ def _append_to_session(
     raise FileNotFoundError(f"Session {session_id} not found in any project directory")
 
 
+def _ends_with_newline(path: Path) -> bool:
+    """Return whether the file's last byte is a newline.
+
+    Reads through its own read-only open, so appending still needs only
+    write permission. If the file cannot be read (e.g. a write-only
+    transcript), answers ``True``: the entry is then appended as-is, which
+    is what happened before this check existed.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM):
+            return True
+        raise
+    try:
+        if os.fstat(fd).st_size == 0:
+            return True
+        os.lseek(fd, -1, os.SEEK_END)
+        return os.read(fd, 1) == b"\n"
+    finally:
+        os.close(fd)
+
+
 def _try_append(path: Path, data: str) -> bool:
     """Try appending to a path.
 
-    Opens with O_RDWR | O_APPEND (no O_CREAT), so the open fails with
+    Opens with O_WRONLY | O_APPEND (no O_CREAT), so the open fails with
     ENOENT if the file does not exist — no separate existence check.
 
     Returns ``True`` on successful write, ``False`` if the file does not
@@ -696,7 +719,7 @@ def _try_append(path: Path, data: str) -> bool:
     fallback is needed.
     """
     try:
-        fd = os.open(path, os.O_RDWR | os.O_APPEND)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     except OSError as e:
         if e.errno in (errno.ENOENT, errno.ENOTDIR):
             return False
@@ -709,8 +732,7 @@ def _try_append(path: Path, data: str) -> bool:
         # A transcript may lack a final newline (CLI killed mid-write, or
         # written by another tool). Start the entry on its own line, or it
         # is glued onto the last one and neither parses as JSON.
-        os.lseek(fd, -1, os.SEEK_END)
-        if os.read(fd, 1) != b"\n":
+        if not _ends_with_newline(path):
             payload = b"\n" + payload
         os.write(fd, payload)
         return True

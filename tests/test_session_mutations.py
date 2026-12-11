@@ -122,6 +122,22 @@ class TestTryAppend:
         assert result is True
         assert f.read_bytes() == b'{"a":1}\n{"b":2}\n'
 
+    @pytest.mark.skipif(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        reason="needs POSIX file modes and a non-root user",
+    )
+    def test_write_only_file_still_appends(self, tmp_path: Path):
+        """Appending needs only write permission, as it did before the
+        newline check: an unreadable file is appended to as-is."""
+        f = tmp_path / "test.jsonl"
+        f.write_bytes(b'{"a":1}\n')
+        f.chmod(0o200)
+        try:
+            assert _try_append(f, '{"b":2}\n') is True
+        finally:
+            f.chmod(0o600)
+        assert f.read_bytes() == b'{"a":1}\n{"b":2}\n'
+
 
 # ---------------------------------------------------------------------------
 # rename_session() tests

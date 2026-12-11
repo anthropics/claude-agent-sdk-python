@@ -3,7 +3,6 @@
 import json
 import os
 from collections.abc import AsyncIterable, AsyncIterator
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -155,6 +154,7 @@ class ClaudeSDKClient:
         prompt: str | AsyncIterable[dict[str, Any]] | None,
         actual_prompt: AsyncIterable[dict[str, Any]],
     ) -> None:
+        from ._internal.agents import agents_to_dict
         from ._internal.query import Query, run_end_ceiling_ms, stamp_user_message
         from ._internal.session_resume import (
             apply_materialized_options,
@@ -167,6 +167,12 @@ class ClaudeSDKClient:
 
         if self._materialized is not None:
             options = apply_materialized_options(options, self._materialized)
+
+        # Convert agents before the subprocess is spawned so a bad definition
+        # fails fast with a message that names it.
+        agents_dict: dict[str, dict[str, Any]] | None = (
+            agents_to_dict(options.agents) if options.agents else None
+        )
 
         # Use provided custom transport or create subprocess transport
         if self._custom_transport:
@@ -205,14 +211,6 @@ class ClaudeSDKClient:
             snapshot = sp.get("snapshot")
             if isinstance(snapshot, bool):
                 system_prompt_snapshot = snapshot
-
-        # Convert agents to dict format for initialize request
-        agents_dict: dict[str, dict[str, Any]] | None = None
-        if self.options.agents:
-            agents_dict = {
-                name: {k: v for k, v in asdict(agent_def).items() if v is not None}
-                for name, agent_def in self.options.agents.items()
-            }
 
         self._verbatim_prompts = self.options.verbatim_prompts
 

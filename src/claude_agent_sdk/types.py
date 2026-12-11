@@ -2263,13 +2263,16 @@ class SessionStore(Protocol):
     The subprocess still writes to local disk under ``CLAUDE_CONFIG_DIR``; the
     adapter receives a secondary copy.
 
-    The SDK never deletes from your store unless you call
-    ``delete_session_via_store()`` with :meth:`delete` implemented. Retention is
-    the adapter's responsibility —
-    implement TTL, object-storage lifecycle policies, or scheduled cleanup
-    according to your compliance requirements (e.g. ZDR/HIPAA retention
-    windows). Local-disk transcripts under ``CLAUDE_CONFIG_DIR`` are swept by
-    the existing ``cleanupPeriodDays`` setting independently of this adapter.
+    The SDK never deletes from your store based on timestamps or retention
+    age. Store deletion happens only when you call
+    ``delete_session_via_store()`` with :meth:`delete` implemented. Retention
+    is the adapter's responsibility — implement TTL, object-storage lifecycle
+    policies, or scheduled cleanup according to your requirements. Local-disk
+    transcripts are separate: Claude Code may remove them during its
+    ``cleanupPeriodDays`` retention sweep, independently of this adapter. This
+    SDK does not authorize or override that CLI cleanup policy. See the
+    `Claude Code data directory documentation
+    <https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically>`_.
 
     Only :meth:`append` and :meth:`load` are required. The remaining methods
     are optional: implementers may omit them, and call sites probe for their

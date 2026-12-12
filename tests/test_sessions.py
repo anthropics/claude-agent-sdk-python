@@ -1180,6 +1180,47 @@ class TestGetSessionMessages:
         assert [m.type for m in messages[1:7]] == ["assistant"] * 3 + ["user"] * 3
         assert messages[-1].uuid == "answer"
 
+    @pytest.mark.parametrize("result_order", [[0, 1], [1, 0]])
+    def test_retried_tool_result_does_not_push_answer_off_page(
+        self, claude_config_dir: Path, tmp_path: Path, result_order: list[int]
+    ):
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir()
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+        calls, results = _parallel_tool_turn(sid, "prompt", 2, result_order)
+        # A failed attempt and the retry share a call, but only the retry
+        # is the parent of the next assistant message.
+        stale = _make_transcript_entry(
+            "user",
+            "failed-attempt",
+            results[-1]["parentUuid"],
+            sid,
+            content=[
+                {
+                    "type": "tool_result",
+                    "tool_use_id": f"toolu_{result_order[-1]}",
+                    "content": "failed",
+                    "is_error": True,
+                }
+            ],
+        )
+        entries = [
+            _make_transcript_entry("user", "prompt", None, sid, content="read them"),
+            *calls,
+            stale,
+            *results,
+            _make_transcript_entry(
+                "assistant", "answer", results[-1]["uuid"], sid, content="done"
+            ),
+        ]
+        _write_transcript(project_dir, sid, entries)
+
+        page = get_session_messages(sid, directory=project_path, offset=3, limit=3)
+        assert [m.uuid for m in page] == [r["uuid"] for r in results] + ["answer"]
+
     def test_parallel_tool_calls_as_last_turn(
         self, claude_config_dir: Path, tmp_path: Path
     ):
@@ -1451,6 +1492,30 @@ class TestBuildConversationChain:
             "result-1",
             "answer",
         ]
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"type": "text", "text": "user feedback"},
+            {"type": "tool_result", "tool_use_id": "toolu_0", "content": "ok"},
+            {"type": "tool_result", "content": "no id"},
+        ],
+    )
+    def test_recovery_keeps_partially_replayed_entries(self, extra):
+        calls, results = _parallel_tool_turn("s", "prompt", 2, [1])
+        mixed = {
+            **results[0],
+            "uuid": "mixed",
+            "message": {"content": [*results[0]["message"]["content"], extra]},
+        }
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            mixed,
+            *results,
+            {"type": "assistant", "uuid": "answer", "parentUuid": "result-1"},
+        ]
+        assert mixed in _build_conversation_chain(entries)
 
     def test_does_not_pull_in_another_agents_result(self):
         """A sidechain result that reuses a main-chain tool_use_id is not

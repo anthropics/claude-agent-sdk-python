@@ -85,6 +85,13 @@ class InternalClient:
                 configured_options, materialized
             )
 
+        # Hook conversion can raise before a Query exists to close the transport.
+        hooks = (
+            _hooks_to_internal_format(configured_options.hooks)
+            if configured_options.hooks
+            else None
+        )
+
         # Use provided transport or create subprocess transport
         if transport is not None:
             chosen_transport = transport
@@ -141,9 +148,7 @@ class InternalClient:
             transport=chosen_transport,
             is_streaming_mode=True,  # Always streaming internally
             can_use_tool=configured_options.can_use_tool,
-            hooks=_hooks_to_internal_format(configured_options.hooks)
-            if configured_options.hooks
-            else None,
+            hooks=hooks,
             sdk_mcp_servers=sdk_mcp_servers,
             initialize_timeout=initialize_timeout,
             agents=agents_dict,

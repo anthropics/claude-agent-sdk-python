@@ -156,6 +156,9 @@ class ClaudeSDKClient:
         if self._materialized is not None:
             options = apply_materialized_options(options, self._materialized)
 
+        # Hook conversion can raise before a Query exists to close the transport.
+        hooks = _hooks_to_internal_format(options.hooks) if options.hooks else None
+
         # Use provided custom transport or create subprocess transport
         if self._custom_transport:
             self._transport = self._custom_transport
@@ -209,9 +212,7 @@ class ClaudeSDKClient:
             transport=self._transport,
             is_streaming_mode=True,  # ClaudeSDKClient always uses streaming mode
             can_use_tool=self.options.can_use_tool,
-            hooks=_hooks_to_internal_format(self.options.hooks)
-            if self.options.hooks
-            else None,
+            hooks=hooks,
             sdk_mcp_servers=sdk_mcp_servers,
             initialize_timeout=initialize_timeout,
             agents=agents_dict,

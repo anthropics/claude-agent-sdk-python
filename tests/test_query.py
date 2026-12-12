@@ -18,6 +18,7 @@ import pytest
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
+    ClaudeSDKClient,
     PermissionResultAllow,
     ResultMessage,
     SystemMessage,
@@ -145,6 +146,21 @@ def test_hooks_to_internal_format_rejects_non_hookmatcher_entries():
     hooks = {"PreToolUse": [{"matcher": "Bash", "hooks": [_noop_hook]}]}
     with pytest.raises(TypeError, match="HookMatcher"):
         _hooks_to_internal_format(hooks)  # type: ignore[arg-type]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("entry_point", ["query", "connect"])
+async def test_invalid_hooks_fail_before_transport_connect(entry_point):
+    transport = AsyncMock()
+    options = ClaudeAgentOptions(
+        hooks={"PreToolUse": [{"matcher": "Bash", "hooks": [_noop_hook]}]}  # type: ignore[list-item]
+    )
+    with pytest.raises(TypeError, match="PreToolUse.*HookMatcher"):
+        if entry_point == "query":
+            await anext(query(prompt="hello", options=options, transport=transport))
+        else:
+            await ClaudeSDKClient(options=options, transport=transport).connect()
+    transport.connect.assert_not_awaited()
 
 
 def test_initialize_omits_hook_on_failure_when_unset():

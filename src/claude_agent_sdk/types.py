@@ -3,7 +3,7 @@
 import sys
 import warnings
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 
@@ -2572,6 +2572,72 @@ def _warn_if_can_use_tool_shadowed(options: "ClaudeAgentOptions") -> None:
         # different, async-frame-dependent depth for each entry point, so
         # precise caller attribution isn't feasible here.
         warnings.warn(message, CanUseToolShadowedWarning, stacklevel=2)
+
+
+class AgentInProcessMcpServerWarning(UserWarning):
+    """Emitted when an agent's ``mcpServers`` defines an in-process SDK server.
+
+    Mirrors the TypeScript SDK's ``CLAUDE_SDK_AGENT_IN_PROCESS_SERVER``
+    warning: a ``create_sdk_mcp_server()`` server works only in the top-level
+    ``mcp_servers`` option, so inside an agent definition the inline server is
+    replaced by its serializable name reference before the agent payload is
+    sent to the CLI.
+
+    Suppress with ``warnings.filterwarnings("ignore", category=AgentInProcessMcpServerWarning)``.
+    """
+
+
+def _get_agent_in_process_server_warning(agent_name: str, server_name: str) -> str:
+    """Build the in-process-server-in-agent warning (mirrors the TS message)."""
+    return (
+        f'Agent "{agent_name}": MCP server "{server_name}" in its mcpServers '
+        f"was ignored, because a create_sdk_mcp_server() server works only in "
+        f"the top-level mcp_servers option. Move it there and, if the agent "
+        f"has a tools list, add mcp__{server_name} to it."
+    )
+
+
+def _agent_definition_to_wire(
+    agent_name: str, agent_def: "AgentDefinition"
+) -> dict[str, Any]:
+    """Convert an ``AgentDefinition`` to its initialize-request wire shape.
+
+    Shared by ``query()`` and ``ClaudeSDKClient.connect()`` so both entry
+    points serialize agents identically. In-process SDK server configs in
+    ``mcpServers`` entries are replaced by ``{"type": "sdk", "name": ...}``
+    (see :class:`AgentInProcessMcpServerWarning`), which keeps the payload
+    JSON serializable; other entries pass through unchanged.
+    """
+    data = {k: v for k, v in asdict(agent_def).items() if v is not None}
+    mcp_servers = data.get("mcpServers")
+    if isinstance(mcp_servers, list):
+        converted: list[Any] = []
+        for entry in mcp_servers:
+            if isinstance(entry, dict):
+                stripped_entry: dict[str, Any] = {}
+                for server_name, config in entry.items():
+                    if (
+                        isinstance(config, dict)
+                        and config.get("type") == "sdk"
+                        and "instance" in config
+                    ):
+                        warnings.warn(
+                            _get_agent_in_process_server_warning(
+                                agent_name, server_name
+                            ),
+                            AgentInProcessMcpServerWarning,
+                            stacklevel=2,
+                        )
+                        stripped_entry[server_name] = {
+                            "type": "sdk",
+                            "name": config.get("name", server_name),
+                        }
+                    else:
+                        stripped_entry[server_name] = config
+                entry = stripped_entry
+            converted.append(entry)
+        data["mcpServers"] = converted
+    return data
 
 
 def _configure_can_use_tool(options: "ClaudeAgentOptions") -> "ClaudeAgentOptions":

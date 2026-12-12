@@ -382,7 +382,10 @@ class TestGetSessionMessagesFromStore:
         )
         assert msgs == []
 
-    async def test_parallel_tool_calls_keep_every_call_and_result(self) -> None:
+    @pytest.mark.parametrize("replay", [False, True])
+    async def test_parallel_tool_calls_keep_every_call_and_result(
+        self, replay: bool
+    ) -> None:
         """Parallel tool calls fork the transcript: each result's parent is
         its own call's entry. All calls and results are still returned."""
         store = InMemorySessionStore()
@@ -409,6 +412,9 @@ class TestGetSessionMessagesFromStore:
                 {"type": "tool_result", "tool_use_id": f"toolu_{i}", "content": "ok"}
             ]
             entries.append(result)
+        if replay:
+            # A replay of an off-branch result has its own entry UUID.
+            entries.append({**entries[-1], "uuid": "result-2-copy"})
         # The next response continues from the first result, so the walk
         # back from it reaches only call-0.
         entries.append(_assistant("done", "answer", "result-0", sid))

@@ -294,6 +294,24 @@ class TestListSessionsFromStore:
 
 
 class TestGetSessionInfoFromStore:
+    @pytest.mark.parametrize(
+        "prompt", ["界" * 12_000, "a\ud800b"], ids=["cjk", "surrogate"]
+    )
+    async def test_unicode_prompt_matches_session_listing(self, prompt: str) -> None:
+        # The CJK prompt fits in the 64 KiB head as UTF-8, but not as ASCII escapes.
+        store = InMemorySessionStore()
+        sid = str(uuid_mod.uuid4())
+        await store.append(
+            {"project_key": PROJECT_KEY, "session_id": sid},
+            [_user(prompt, str(uuid_mod.uuid4()), None, sid)],  # type: ignore[arg-type]
+        )
+
+        listed = await list_sessions_from_store(store, directory=DIR)
+        info = await get_session_info_from_store(store, sid, directory=DIR)
+        assert info is not None
+        assert info.first_prompt == listed[0].first_prompt
+        assert info.summary == listed[0].summary
+
     async def test_returns_info_for_seeded_session(self) -> None:
         store = InMemorySessionStore()
         sid = str(uuid_mod.uuid4())
@@ -678,6 +696,21 @@ class TestTagSessionViaStore:
         sid = str(uuid_mod.uuid4())
         await _seed_chain(store, sid)
         await tag_session_via_store(store, sid, "exp", directory=DIR)
+
+        info = await get_session_info_from_store(store, sid, directory=DIR)
+        assert info is not None
+        assert info.tag == "exp"
+
+    async def test_tag_survives_unicode_reply_within_tail_window(self) -> None:
+        store = InMemorySessionStore()
+        sid = str(uuid_mod.uuid4())
+        ids = await _seed_chain(store, sid)
+        await tag_session_via_store(store, sid, "exp", directory=DIR)
+        reply = _assistant("🧩" * 6_000, str(uuid_mod.uuid4()), ids[-1], sid)
+        await store.append(
+            {"project_key": PROJECT_KEY, "session_id": sid},
+            [reply],  # type: ignore[arg-type]
+        )
 
         info = await get_session_info_from_store(store, sid, directory=DIR)
         assert info is not None

@@ -309,20 +309,18 @@ class ClaudeSDKClient:
                 "parent_tool_use_id": None,
                 "session_id": session_id,
             }
-            message = self._query.track_prompt(
+            await self._query.write_prompt(
                 stamp_user_message(message, self._verbatim_prompts)
             )
-            await self._transport.write(json.dumps(message) + "\n")
         else:
             # Handle AsyncIterable prompts - stream them
             async for msg in prompt:
                 # Ensure session_id is set on each message
                 if "session_id" not in msg:
                     msg["session_id"] = session_id
-                msg = self._query.track_prompt(
+                await self._query.write_prompt(
                     stamp_user_message(msg, self._verbatim_prompts)
                 )
-                await self._transport.write(json.dumps(msg) + "\n")
 
     async def interrupt(self) -> None:
         """Send interrupt signal (only works with streaming mode)."""

@@ -134,6 +134,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                         uuid=uuid,
                         parent_tool_use_id=parent_tool_use_id,
                         tool_use_result=tool_use_result,
+                        timestamp=data.get("timestamp"),
                         origin=origin,
                     )
                 return UserMessage(
@@ -141,6 +142,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                     uuid=uuid,
                     parent_tool_use_id=parent_tool_use_id,
                     tool_use_result=tool_use_result,
+                    timestamp=data.get("timestamp"),
                     origin=origin,
                 )
             except KeyError as e:
@@ -217,6 +219,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                     stop_reason=data["message"].get("stop_reason"),
                     session_id=data.get("session_id"),
                     uuid=data.get("uuid"),
+                    timestamp=data.get("timestamp"),
                     user_message_uuid=data.get("user_message_uuid"),
                     user_message_uuids=data.get("user_message_uuids"),
                 )
@@ -301,6 +304,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                         return SystemMessage(
                             subtype=subtype,
                             data=data,
+                            timestamp=data.get("timestamp"),
                         )
             except KeyError as e:
                 raise MessageParseError(
@@ -318,6 +322,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                     num_turns=data["num_turns"],
                     session_id=data["session_id"],
                     stop_reason=data.get("stop_reason"),
+                    timestamp=data.get("timestamp"),
                     total_cost_usd=data.get("total_cost_usd"),
                     usage=data.get("usage"),
                     result=data.get("result"),
@@ -351,6 +356,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                     session_id=data["session_id"],
                     event=data["event"],
                     parent_tool_use_id=data.get("parent_tool_use_id"),
+                    timestamp=data.get("timestamp"),
                     user_message_uuid=data.get("user_message_uuid"),
                     user_message_uuids=data.get("user_message_uuids"),
                 )

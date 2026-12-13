@@ -1621,6 +1621,9 @@ class UserMessage:
     uuid: str | None = None
     parent_tool_use_id: str | None = None
     tool_use_result: dict[str, Any] | None = None
+    timestamp: str | None = field(default=None, kw_only=True)
+    """ISO 8601 timestamp when the message was created (e.g.
+    ``"2024-01-01T12:00:00.000Z"``). ``None`` when the CLI did not include it."""
     origin: MessageOrigin | None = None
     """Provenance of this message — see :class:`MessageOrigin`. ``None`` when
     the CLI did not attribute it. Populated on injected turns (task
@@ -1641,6 +1644,9 @@ class AssistantMessage:
     stop_reason: str | None = None
     session_id: str | None = None
     uuid: str | None = None
+    timestamp: str | None = field(default=None, kw_only=True)
+    """ISO 8601 timestamp when the message was created (e.g.
+    ``"2024-01-01T12:00:00.000Z"``). ``None`` when the CLI did not include it."""
     user_message_uuid: str | None = None
     """``uuid`` of the user message this turn is answering — see
     :attr:`ResultMessage.user_message_uuid`. Set on the first top-level
@@ -1663,6 +1669,9 @@ class SystemMessage:
 
     subtype: str
     data: dict[str, Any]
+    timestamp: str | None = field(default=None, kw_only=True)
+    """ISO 8601 timestamp when the message was created (e.g.
+    ``"2024-01-01T12:00:00.000Z"``). ``None`` when the CLI did not include it."""
 
 
 class SystemInitMcpServer(TypedDict):
@@ -1966,6 +1975,9 @@ class ResultMessage:
     num_turns: int
     session_id: str
     stop_reason: str | None = None
+    timestamp: str | None = field(default=None, kw_only=True)
+    """ISO 8601 timestamp when the result was created (e.g.
+    ``"2024-01-01T12:00:00.000Z"``). ``None`` when the CLI did not include it."""
     total_cost_usd: float | None = None
     usage: dict[str, Any] | None = None
     result: str | None = None
@@ -2026,6 +2038,9 @@ class StreamEvent:
     session_id: str
     event: dict[str, Any]  # The raw Anthropic API stream event
     parent_tool_use_id: str | None = None
+    timestamp: str | None = field(default=None, kw_only=True)
+    """ISO 8601 timestamp when the event was created (e.g.
+    ``"2024-01-01T12:00:00.000Z"``). ``None`` when the CLI did not include it."""
     user_message_uuid: str | None = None
     """``uuid`` of the user message this turn is answering — see
     :attr:`ResultMessage.user_message_uuid`. Set on the first top-level non-ping

@@ -289,6 +289,14 @@ class ToolPermissionContext:
     button labels or compact UI."""
     description: str | None = None
     """Human-readable subtitle for the permission UI."""
+    auto_mode_unchecked: bool = False
+    """Auto mode's safety check did not run for this call. Show it to a person.
+    ``decision_reason`` has the sentence to show. It can be the tool's own reason
+    for asking, so also say that nothing checked the call.
+
+    An allow covers this call only, so the CLI drops any ``updated_permissions``
+    returned with it. See
+    :attr:`ClaudeAgentOptions.ask_when_auto_mode_cannot_check`."""
 
 
 # Match TypeScript's PermissionResult structure
@@ -1993,11 +2001,12 @@ class ResultMessage:
     message taken in while it was running.
 
     Covers only messages sent as dicts with a top-level ``uuid`` string; prompts
-    passed as a plain string have none. Use a new uuid for every message, as the
-    CLI can skip one whose uuid it has already seen. ``None`` when the turn took
-    in no such message, or on older CLIs. Set on error results too, so check
-    ``terminal_reason`` and ``is_error`` before treating the message as
-    answered. Mirrors the TypeScript SDK's
+    passed as a plain string have none, unless
+    :attr:`ClaudeAgentOptions.wait_for_background_agents` is on. Use a new uuid
+    for every message, as the CLI can skip one whose uuid it has already seen.
+    ``None`` when the turn took in no such message, or on older CLIs. Set on
+    error results too, so check ``terminal_reason`` and ``is_error`` before
+    treating the message as answered. Mirrors the TypeScript SDK's
     ``SDKResultMessage.user_message_uuid``."""
     user_message_uuids: list[str] | None = None
     """``uuid`` of every user message this turn took in, in order: those that
@@ -2894,6 +2903,39 @@ class ClaudeAgentOptions:
     an older CLI with this option on. The option is read when the session starts.
     """
 
+    wait_for_background_agents: bool = False
+    """Make ``ClaudeSDKClient.receive_response()`` wait for background sub-agents.
+
+    By default ``receive_response()`` stops at the first ``ResultMessage``.
+    A sub-agent Claude started in the background can still be running then.
+    When it finishes, Claude runs a turn of its own to handle the result, and
+    that turn's messages wait for the next read. If the app calls
+    ``disconnect()`` while the sub-agent is still running, the sub-agent is
+    stopped and its work is lost.
+
+    When true, ``receive_response()`` keeps yielding messages, including
+    those later turns' ``ResultMessage`` objects, until Claude reports that
+    it is idle. The wait ends early if you send another prompt after the
+    answer to yours has arrived. It has no time limit while a background
+    sub-agent or workflow that the SDK saw start is still running. Anything
+    else that keeps Claude busy between turns ends the wait once
+    ``CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`` passes with no new turn
+    starting: milliseconds, read from ``env`` and then the process
+    environment, 10 minutes by default, ``0`` for no limit. That clock stops
+    while Claude waits for your ``can_use_tool`` callback to answer a
+    permission request.
+
+    This does not wait for a background shell command (``Bash`` with
+    ``run_in_background``): Claude Code does not count one as keeping it
+    busy. It needs Claude Code 2.1.284 or later (the bundled version
+    qualifies), and has no effect if ``CLAUDE_CODE_BG_TASKS_REPORT_RUNNING=0``
+    or ``CLAUDE_CODE_SDK_READS_SESSION_STATE=0`` is set; ``receive_response()``
+    then stops at the first result as before. To match results to prompts,
+    every prompt is sent with a ``uuid`` (a non-empty string ``uuid`` you set
+    is kept). ``query()`` ignores this option. The option is read when the
+    session starts.
+    """
+
     fork_session: bool = False
     """When true, resumed sessions fork to a new session ID rather than
     continuing the previous session. Use with ``resume``."""
@@ -3121,6 +3163,24 @@ class ClaudeAgentOptions:
     a CLI other than the bundled one, whose version is unknown until it starts.
     """
 
+    ask_when_auto_mode_cannot_check: bool = False
+    """Ask ``can_use_tool`` about tool calls that auto mode cannot check.
+
+    Where auto mode's safety check isn't available, such as behind a gateway
+    that drops it, the CLI refuses the calls that need it. When true, it sends
+    them to ``can_use_tool`` instead, with
+    ``ToolPermissionContext.auto_mode_unchecked`` set.
+
+    Turn this on only if a person answers ``can_use_tool``: a callback that
+    allows everything would run those calls with no check. Calls stay refused
+    when the check fails or times out, and under auto mode deny rules. Has no
+    effect without ``can_use_tool``. Matches the TypeScript SDK's
+    ``askWhenAutoModeCannotCheck``.
+
+    Requires Claude Code 2.1.339 or later; older versions ignore the field and
+    keep refusing the calls.
+    """
+
 
 # SDK Control Protocol
 class SDKControlInterruptRequest(TypedDict):
@@ -3137,6 +3197,7 @@ class SDKControlPermissionRequest(TypedDict):
     title: NotRequired[str]
     display_name: NotRequired[str]
     description: NotRequired[str]
+    auto_mode_unchecked: NotRequired[bool]
     tool_use_id: str
     agent_id: NotRequired[str]
 
@@ -3149,6 +3210,7 @@ class SDKControlInitializeRequest(TypedDict):
     systemPromptSnapshot: NotRequired[bool]
     skills: NotRequired[list[str]]
     forwardSubagentText: NotRequired[bool]
+    askWhenAutoModeCannotCheck: NotRequired[bool]
 
 
 class SDKControlSetPermissionModeRequest(TypedDict):

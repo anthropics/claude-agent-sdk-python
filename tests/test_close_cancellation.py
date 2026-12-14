@@ -11,6 +11,7 @@ conftest.py): the leak reproduces on both.
 """
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -171,6 +172,97 @@ async def test_still_running_child_stays_tracked_for_atexit_reaper(
         process.terminate.assert_called_once()
         process.kill.assert_called_once()
         assert process in _ACTIVE_CHILDREN
+
+
+async def test_warns_once_when_it_has_to_stop_a_running_cli(
+    restore_active_children: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A CLI still running after the grace period is about to lose its work,
+    and nothing else reports that (the exit status is never read)."""
+    with patch("anyio.open_process") as mock_exec:
+        process = MagicMock()
+        process.pid = 4242
+        process.returncode = None  # never exits, even after SIGKILL
+        process.terminate = MagicMock()
+        process.kill = MagicMock()
+        process.stdout = MagicMock()
+        process.stderr = MagicMock()
+        process.stdin = MagicMock(aclose=AsyncMock())
+        process.wait = AsyncMock()
+
+        mock_exec.return_value = process
+
+        transport = SubprocessCLITransport(
+            prompt="hi", options=ClaudeAgentOptions(cli_path="/usr/bin/claude")
+        )
+        await transport.connect()
+
+        with (
+            patch("anyio.fail_after", side_effect=TimeoutError),
+            caplog.at_level(logging.WARNING),
+        ):
+            await transport.close()
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].getMessage() == (
+        "Claude Code (pid 4242) was still running 5 seconds after its input was "
+        "closed, so the SDK stopped it. Any unfinished work was lost, such as a "
+        "reply in progress, a sub-agent or a background shell command. To let "
+        "background sub-agents finish, read query() to the end, or set "
+        "ClaudeAgentOptions(wait_for_background_agents=True) and read "
+        "ClaudeSDKClient.receive_response() to the end before disconnecting."
+    )
+    process.terminate.assert_called_once()
+
+
+async def test_no_warning_when_the_cli_exited_but_a_pipe_is_still_open(
+    restore_active_children: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """wait() can time out on a pipe that a child of the CLI still holds open."""
+    with patch("anyio.open_process") as mock_exec:
+        process = MagicMock()
+        process.returncode = None
+        process.stdout = MagicMock()
+        process.stderr = MagicMock()
+        process.stdin = MagicMock(aclose=AsyncMock())
+        process.wait = AsyncMock()
+
+        mock_exec.return_value = process
+
+        transport = SubprocessCLITransport(
+            prompt="hi", options=ClaudeAgentOptions(cli_path="/usr/bin/claude")
+        )
+        await transport.connect()
+
+        def exits_then_times_out(_: float) -> None:
+            process.returncode = 0
+            raise TimeoutError
+
+        with (
+            patch("anyio.fail_after", side_effect=exits_then_times_out),
+            caplog.at_level(logging.WARNING),
+        ):
+            await transport.close()
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@posix_only
+async def test_no_warning_when_the_cli_exits_on_its_own(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    transport = SubprocessCLITransport(
+        prompt="hi",
+        options=ClaudeAgentOptions(cli_path=str(_write_fake_cli(tmp_path))),
+    )
+    await transport.connect()
+    process = transport._process
+    assert process is not None
+    with caplog.at_level(logging.WARNING):
+        await transport.close()
+    assert process.returncode == 0
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 @posix_only

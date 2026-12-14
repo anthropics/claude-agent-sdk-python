@@ -3,12 +3,12 @@
 import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from dataclasses import asdict
 from typing import Any
 
 from ..types import (
     ClaudeAgentOptions,
     Message,
+    _agent_definition_to_wire,
     _configure_can_use_tool,
     _hooks_to_internal_format,
 )
@@ -124,7 +124,7 @@ class InternalClient:
         agents_dict = None
         if configured_options.agents:
             agents_dict = {
-                name: {k: v for k, v in asdict(agent_def).items() if v is not None}
+                name: _agent_definition_to_wire(name, agent_def)
                 for name, agent_def in configured_options.agents.items()
             }
 

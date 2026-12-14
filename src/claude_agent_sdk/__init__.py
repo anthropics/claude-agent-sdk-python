@@ -71,6 +71,7 @@ from .query import query
 from .types import (
     TERMINAL_TASK_STATUSES,
     AgentDefinition,
+    AgentInProcessMcpServerWarning,
     AssistantMessage,
     BackgroundTaskSummary,
     BaseHookInput,
@@ -720,6 +721,7 @@ __all__ = [
     "ContextUsageResponse",
     # Tool callbacks
     "CanUseTool",
+    "AgentInProcessMcpServerWarning",
     "CanUseToolShadowedWarning",
     "ToolPermissionContext",
     "PermissionResult",

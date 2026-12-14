@@ -3218,6 +3218,12 @@ class SDKControlSetPermissionModeRequest(TypedDict):
     mode: PermissionMode
 
 
+class SDKControlSetPermissionModeResponse(TypedDict):
+    """What ``ClaudeSDKClient.set_permission_mode()`` returns."""
+
+    mode: PermissionMode
+
+
 class SDKHookCallbackRequest(TypedDict):
     subtype: Literal["hook_callback"]
     callback_id: str

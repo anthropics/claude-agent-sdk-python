@@ -43,6 +43,7 @@ def _queued_attachment(
     sid: str,
     prompt: str,
     source_uuid: str,
+    attachment_fields: dict | None = None,
     **extra: object,
 ) -> dict:
     attachment: dict = {
@@ -50,6 +51,8 @@ def _queued_attachment(
         "prompt": prompt,
         "source_uuid": source_uuid,
     }
+    if attachment_fields:
+        attachment.update(attachment_fields)
     entry: dict = {
         "type": "attachment",
         "uuid": entry_uuid,
@@ -226,3 +229,166 @@ def test_meta_and_sidechain_queued_commands_stay_hidden(
 
     uuids = [m.uuid for m in messages]
     assert uuids == ["prompt"], f"meta/sidechain commands leaked; got {uuids}"
+
+
+def _write_and_read(
+    claude_config_dir: Path, tmp_path: Path, entries: list[dict]
+) -> list[str]:
+    """Writes ``entries`` to a fresh session and returns the message uuids."""
+    project_path = str(tmp_path / "proj")
+    Path(project_path).mkdir(parents=True, exist_ok=True)
+    project_dir = _make_project_dir(
+        claude_config_dir, str(Path(project_path).resolve())
+    )
+    sid = str(uuid.uuid4())
+    _write_transcript(project_dir, sid, entries)
+    return [m.uuid for m in get_session_messages(sid, directory=project_path)]
+
+
+def test_queued_command_marked_meta_in_payload_stays_hidden(
+    claude_config_dir: Path, tmp_path: Path
+) -> None:
+    """The queue writer also puts ``isMeta`` inside the attachment payload."""
+    sid = "sid"
+    entries = [
+        _make_transcript_entry(
+            "user", "prompt", None, sid, content=[{"type": "text", "text": "go"}]
+        ),
+        _make_transcript_entry(
+            "assistant",
+            "reply",
+            "prompt",
+            sid,
+            content=[{"type": "text", "text": "working on it"}],
+        ),
+        _queued_attachment(
+            "attach-1",
+            "reply",
+            sid,
+            "<task-notification>bg job 7 done</task-notification>",
+            "queued-1",
+            attachment_fields={"isMeta": True},
+        ),
+        _make_transcript_entry(
+            "assistant",
+            "reply2",
+            "attach-1",
+            sid,
+            content=[{"type": "text", "text": "noted"}],
+        ),
+    ]
+
+    uuids = _write_and_read(claude_config_dir, tmp_path, entries)
+
+    assert uuids == ["prompt", "reply", "reply2"], f"meta command leaked; got {uuids}"
+
+
+def test_queued_command_on_rewound_branch_is_not_surfaced(
+    claude_config_dir: Path, tmp_path: Path
+) -> None:
+    """A command queued on a branch the user rewound out of is not waiting."""
+    sid = "sid"
+    entries = [
+        _make_transcript_entry(
+            "user", "prompt", None, sid, content=[{"type": "text", "text": "go"}]
+        ),
+        _make_transcript_entry(
+            "assistant",
+            "reply",
+            "prompt",
+            sid,
+            content=[{"type": "text", "text": "first answer"}],
+        ),
+        _queued_attachment(
+            "attach-old", "reply", sid, "queued on the abandoned branch", "queued-old"
+        ),
+        _make_transcript_entry(
+            "assistant",
+            "reply-old",
+            "attach-old",
+            sid,
+            content=[{"type": "text", "text": "answer from the old branch"}],
+        ),
+        # The user rewinds to ``reply`` and continues from there.
+        _make_transcript_entry(
+            "user",
+            "rewind",
+            "reply",
+            sid,
+            content=[{"type": "text", "text": "try again"}],
+        ),
+        _make_transcript_entry(
+            "assistant",
+            "reply-new",
+            "rewind",
+            sid,
+            content=[{"type": "text", "text": "second answer"}],
+        ),
+    ]
+
+    uuids = _write_and_read(claude_config_dir, tmp_path, entries)
+
+    assert uuids == ["prompt", "reply", "rewind", "reply-new"], (
+        f"command from the rewound branch surfaced; got {uuids}"
+    )
+
+
+def test_waiting_queued_commands_chained_to_each_other_are_all_returned(
+    claude_config_dir: Path, tmp_path: Path
+) -> None:
+    """Two commands queued during one unfinished turn chain in write order."""
+    sid = "sid"
+    entries = [
+        _make_transcript_entry(
+            "user", "prompt", None, sid, content=[{"type": "text", "text": "go"}]
+        ),
+        _make_transcript_entry(
+            "assistant",
+            "reply",
+            "prompt",
+            sid,
+            content=[{"type": "text", "text": "working on it"}],
+        ),
+        _queued_attachment("attach-1", "reply", sid, "first queued", "queued-1"),
+        _queued_attachment("attach-2", "attach-1", sid, "second queued", "queued-2"),
+    ]
+
+    uuids = _write_and_read(claude_config_dir, tmp_path, entries)
+
+    assert uuids == ["prompt", "reply", "queued-1", "queued-2"], (
+        f"waiting commands missing or out of order; got {uuids}"
+    )
+
+
+def test_waiting_queued_command_behind_another_attachment_is_returned(
+    claude_config_dir: Path, tmp_path: Path
+) -> None:
+    """An unrelated attachment after the tail does not hide a waiting command."""
+    sid = "sid"
+    entries = [
+        _make_transcript_entry(
+            "user", "prompt", None, sid, content=[{"type": "text", "text": "go"}]
+        ),
+        _make_transcript_entry(
+            "assistant",
+            "reply",
+            "prompt",
+            sid,
+            content=[{"type": "text", "text": "working on it"}],
+        ),
+        {
+            "type": "attachment",
+            "uuid": "attach-diag",
+            "parentUuid": "reply",
+            "sessionId": sid,
+            "isSidechain": False,
+            "attachment": {"type": "diagnostics", "queries": {}},
+        },
+        _queued_attachment("attach-1", "attach-diag", sid, "still waiting", "queued-1"),
+    ]
+
+    uuids = _write_and_read(claude_config_dir, tmp_path, entries)
+
+    assert uuids == ["prompt", "reply", "queued-1"], (
+        f"waiting command hidden behind another attachment; got {uuids}"
+    )

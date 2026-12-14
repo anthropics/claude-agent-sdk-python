@@ -1405,17 +1405,24 @@ def _queued_command_to_user(
     silently disappears from the history.
 
     Returns ``None`` when the entry is not a convertible queued command:
-    meta/sidechain/team attachments, commands forwarded with an intent, and
-    prompts that are not text content are skipped. A command already rotated
-    into the conversation as a real user entry (its ``source_uuid`` reused)
-    is skipped as well so it is not returned twice.
+    meta/sidechain/team attachments (``isMeta`` on the entry or inside the
+    attachment payload, where the queue writer also puts it), commands
+    forwarded with an intent, and prompts that are not text content are
+    skipped. A command already rotated into the conversation as a real user
+    entry (its ``source_uuid`` reused) is skipped as well so it is not
+    returned twice.
     """
     attachment = entry.get("attachment")
     if not isinstance(attachment, dict):
         return None
     if attachment.get("type") != "queued_command":
         return None
-    if entry.get("isMeta") or entry.get("isSidechain") or entry.get("teamName"):
+    if (
+        entry.get("isMeta")
+        or attachment.get("isMeta")
+        or entry.get("isSidechain")
+        or entry.get("teamName")
+    ):
         return None
     if attachment.get("forwardedIntent") is not None:
         return None
@@ -1442,29 +1449,55 @@ def _surface_queued_commands(
 
     Queued commands that the conversation continued past sit on the chain
     (the absorbing reply points at the attachment via ``parentUuid``); those
-    are converted in place. Queued commands that were never absorbed hang
-    off a chain entry with nothing after them; those are appended at the end
-    in timestamp order, mirroring the TypeScript SDK's trailing treatment.
+    are converted in place. Queued commands still waiting at the end of the
+    conversation are appended after the last message.
     """
     user_uuids = {e["uuid"] for e in entries if e.get("type") == "user"}
-    chain_uuids = {e["uuid"] for e in chain}
     surfaced: list[_TranscriptEntry] = []
-    trailing: list[_TranscriptEntry] = []
     for entry in chain:
         synthetic = _queued_command_to_user(entry, user_uuids)
         surfaced.append(synthetic if synthetic is not None else entry)
-    for entry in entries:
-        if entry["uuid"] in chain_uuids:
-            continue
-        if entry.get("parentUuid") not in chain_uuids:
-            continue
-        synthetic = _queued_command_to_user(entry, user_uuids)
-        if synthetic is not None:
-            trailing.append(synthetic)
-    if trailing:
-        trailing.sort(key=_timestamp_sort_key)
-        surfaced.extend(trailing)
+    surfaced.extend(_trailing_queued_commands(entries, chain, user_uuids))
     return surfaced
+
+
+def _trailing_queued_commands(
+    entries: list[_TranscriptEntry],
+    chain: list[_TranscriptEntry],
+    user_uuids: set[str],
+) -> list[_TranscriptEntry]:
+    """Returns queued commands still waiting at the end of the conversation.
+
+    Only attachments hanging off the tail of the chain count, walking forward
+    through the attachments written after it: the CLI chains queued commands
+    to each other in write order, so more than one can be waiting. An
+    attachment hanging off an earlier entry is not waiting. After a rewind it
+    still links to an entry on the chain, but the conversation left it behind.
+    """
+    if not chain:
+        return []
+    chain_uuids = {e["uuid"] for e in chain}
+    by_parent: dict[str, list[_TranscriptEntry]] = {}
+    for entry in entries:
+        if entry["uuid"] in chain_uuids or entry.get("type") != "attachment":
+            continue
+        parent = entry.get("parentUuid")
+        if parent is not None:
+            by_parent.setdefault(parent, []).append(entry)
+    trailing: list[_TranscriptEntry] = []
+    frontier = [chain[-1]["uuid"]]
+    while frontier:
+        behind: list[str] = []
+        for parent_uuid in frontier:
+            for entry in sorted(
+                by_parent.get(parent_uuid, []), key=_timestamp_sort_key
+            ):
+                synthetic = _queued_command_to_user(entry, user_uuids)
+                if synthetic is not None:
+                    trailing.append(synthetic)
+                behind.append(entry["uuid"])
+        frontier = behind
+    return trailing
 
 
 # ---------------------------------------------------------------------------

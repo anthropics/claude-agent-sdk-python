@@ -907,6 +907,119 @@ def test_a_prompt_that_cannot_be_written_is_not_counted() -> None:
     anyio.run(_test)
 
 
+@pytest.mark.parametrize("streamed", [False, True])
+def test_failed_prompt_does_not_cut_short_the_retry(streamed: bool) -> None:
+    class RejectFirstPrompt(ScriptedCLI):
+        async def write(self, data: str) -> None:
+            if json.loads(data).get("message", {}).get("content") == "reject":
+                raise OSError("not sent")
+            await super().write(data)
+
+    async def messages() -> AsyncIterator[dict[str, Any]]:
+        yield {"type": "user", "message": {"role": "user", "content": "reject"}}
+
+    async def _test() -> None:
+        transport = RejectFirstPrompt(
+            [
+                state("running"),
+                *LAUNCH_TURN[:-1],
+                echo(LAUNCH_TURN[-1], 0),
+                *BACKGROUND_TURN,
+                state("idle"),
+            ]
+        )
+        async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+            with pytest.raises(OSError, match="not sent"):
+                await client.query(messages() if streamed else "reject")
+            await client.query("retry")
+            assert (await collect(client))[-1] == "result:BACKGROUND_FOLLOWUP"
+            assert len(transport.prompts) == 1
+            assert client._query is not None
+            assert client._query.unanswered_prompts == 0
+            assert client._query.prompts_written == 1
+
+    run_on_both_backends(_test)
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_cancelling_a_write_keeps_the_other_pending_prompt(answered: bool) -> None:
+    async def _test() -> None:
+        writing = anyio.Event()
+
+        class BlockSecondPrompt(ScriptedCLI):
+            async def write(self, data: str) -> None:
+                if self.prompts and json.loads(data).get("type") == "user":
+                    if answered:
+                        await super().write(data)
+                    writing.set()
+                    await anyio.sleep_forever()
+                await super().write(data)
+
+        transport = BlockSecondPrompt([state("running")], [echo(result("second"), 1)])
+        async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+            await client.query("first")
+            async with anyio.create_task_group() as group:
+                group.start_soon(client.query, "blocked")
+                with anyio.fail_after(2):
+                    await writing.wait()
+                if answered:
+                    assert (await first_result(client))[-1] == "result:second"
+                group.cancel_scope.cancel()
+            assert client._query is not None
+            assert list(client._query._pending_prompts) == transport.uuids(0)
+            assert client._query.prompts_written == (2 if answered else 1)
+
+    run_on_both_backends(_test)
+
+
+def test_overlapping_failed_writes_do_not_let_a_stale_idle_clear_a_retry() -> None:
+    async def _test() -> None:
+        started = [anyio.Event(), anyio.Event()]
+        release = [anyio.Event(), anyio.Event()]
+        done = [anyio.Event(), anyio.Event()]
+
+        class DelayedFailure(ScriptedCLI):
+            async def write(self, data: str) -> None:
+                msg = json.loads(data)
+                if msg.get("uuid") == "shared":
+                    index = msg["attempt"]
+                    started[index].set()
+                    await release[index].wait()
+                    raise OSError("not sent")
+                await super().write(data)
+
+        transport = DelayedFailure([result("first"), state("idle")], [])
+        async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+            await client.query("first")
+            query = client._query
+            assert query is not None
+
+            async def attempt(index: int) -> None:
+                with pytest.raises(OSError, match="not sent"):
+                    await query.write_prompt(
+                        {"type": "user", "uuid": "shared", "attempt": index}
+                    )
+                done[index].set()
+
+            # An older CLI answers the first prompt while both writes are
+            # pending. Its idle arrives after the next successful write.
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as group:
+                    for i in range(2):
+                        group.start_soon(attempt, i)
+                        await started[i].wait()
+                    assert await first_result(client) == ["result:first"]
+                    for i in range(2):
+                        release[i].set()
+                        await done[i].wait()
+            assert query.unanswered_prompts == 0
+            await client.query("retry")
+            assert await query.receive_frame() == state("idle")
+            assert list(query._pending_prompts) == transport.uuids(1)
+
+    run_on_both_backends(_test)
+
+
 def test_prompt_sent_ends_a_call_made_only_to_read_background_results() -> None:
     async def _test() -> None:
         transport = ScriptedCLI(

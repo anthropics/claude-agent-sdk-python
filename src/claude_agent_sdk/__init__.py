@@ -369,17 +369,62 @@ def tool(
     return decorator
 
 
-def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
+class _SchemaContext:
+    """Tracks active TypedDicts and `$defs` while converting recursive types."""
+
+    def __init__(self) -> None:
+        self.active: set[type] = set()
+        self.defs: dict[str, dict[str, Any]] = {}
+        self.ref_names: dict[type, str] = {}
+        self.referenced: set[type] = set()
+
+    def ref_name(self, td_class: type) -> str:
+        existing = self.ref_names.get(td_class)
+        if existing is not None:
+            return existing
+        base = td_class.__name__
+        name = base
+        used = set(self.ref_names.values())
+        suffix = 2
+        while name in used:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        self.ref_names[td_class] = name
+        return name
+
+    def ref_pointer(self, td_class: type) -> str:
+        name = self.ref_name(td_class)
+        escaped = name.replace("~", "~0").replace("/", "~1")
+        return f"#/$defs/{escaped}"
+
+
+def _python_type_to_json_schema(
+    py_type: Any,
+    *,
+    _ctx: _SchemaContext | None = None,
+) -> dict[str, Any]:
     """Convert a Python type annotation to a JSON Schema dict."""
+    is_root = _ctx is None
+    ctx = _SchemaContext() if _ctx is None else _ctx
+    schema = _python_type_to_json_schema_inner(py_type, ctx)
+    if is_root and ctx.defs:
+        schema["$defs"] = ctx.defs
+    return schema
+
+
+def _python_type_to_json_schema_inner(
+    py_type: Any,
+    ctx: _SchemaContext,
+) -> dict[str, Any]:
     origin = get_origin(py_type)
 
     # NotRequired/Required/ReadOnly survive include_extras=True; unwrap them
     if getattr(origin, "_name", None) in ("NotRequired", "Required", "ReadOnly"):
-        return _python_type_to_json_schema(get_args(py_type)[0])
+        return _python_type_to_json_schema_inner(get_args(py_type)[0], ctx)
 
     if origin is Annotated:
         args = get_args(py_type)
-        schema = _python_type_to_json_schema(args[0])
+        schema = _python_type_to_json_schema_inner(args[0], ctx)
         for meta in args[1:]:
             if isinstance(meta, str):
                 schema["description"] = meta
@@ -401,13 +446,16 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
         args = py_type.__args__
         non_none = [a for a in args if a is not builtin_types.NoneType]
         if len(non_none) == 1:
-            return _python_type_to_json_schema(non_none[0])
-        return {"anyOf": [_python_type_to_json_schema(a) for a in non_none]}
+            return _python_type_to_json_schema_inner(non_none[0], ctx)
+        return {"anyOf": [_python_type_to_json_schema_inner(a, ctx) for a in non_none]}
 
     if origin is list:
         item_args = getattr(py_type, "__args__", None)
         if item_args:
-            return {"type": "array", "items": _python_type_to_json_schema(item_args[0])}
+            return {
+                "type": "array",
+                "items": _python_type_to_json_schema_inner(item_args[0], ctx),
+            }
         return {"type": "array"}
     if origin is dict:
         return {"type": "object"}
@@ -418,18 +466,36 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
         return {"type": "object"}
 
     if is_typeddict(py_type):
-        return _typeddict_to_json_schema(py_type)
+        return _typeddict_to_json_schema(py_type, _ctx=ctx)
 
     return {"type": "string"}
 
 
-def _typeddict_to_json_schema(td_class: type) -> dict[str, Any]:
+def _typeddict_to_json_schema(
+    td_class: type,
+    *,
+    _ctx: _SchemaContext | None = None,
+) -> dict[str, Any]:
     """Convert a TypedDict class to a JSON Schema dict."""
-    hints = _get_type_hints(td_class, include_extras=True)
+    is_root = _ctx is None
+    ctx = _SchemaContext() if _ctx is None else _ctx
 
-    properties: dict[str, Any] = {}
-    for field_name, field_type in hints.items():
-        properties[field_name] = _python_type_to_json_schema(field_type)
+    if td_class in ctx.active:
+        ctx.referenced.add(td_class)
+        return {"$ref": ctx.ref_pointer(td_class)}
+    existing_name = ctx.ref_names.get(td_class)
+    if existing_name is not None and existing_name in ctx.defs:
+        return {"$ref": ctx.ref_pointer(td_class)}
+
+    ctx.active.add(td_class)
+    try:
+        hints = _get_type_hints(td_class, include_extras=True)
+
+        properties: dict[str, Any] = {}
+        for field_name, field_type in hints.items():
+            properties[field_name] = _python_type_to_json_schema_inner(field_type, ctx)
+    finally:
+        ctx.active.discard(td_class)
 
     required_keys = getattr(td_class, "__required_keys__", set(properties.keys()))
     schema: dict[str, Any] = {
@@ -438,6 +504,13 @@ def _typeddict_to_json_schema(td_class: type) -> dict[str, Any]:
     }
     if required_keys:
         schema["required"] = sorted(required_keys)
+
+    if td_class in ctx.referenced:
+        ctx.defs[ctx.ref_name(td_class)] = dict(schema)
+
+    if is_root and ctx.defs:
+        schema["$defs"] = ctx.defs
+
     return schema
 
 
@@ -450,15 +523,19 @@ def _build_input_schema(tool_def: SdkMcpTool[Any]) -> dict[str, Any]:
             and isinstance(tool_def.input_schema["type"], str)
         ):
             return tool_def.input_schema
+        ctx = _SchemaContext()
         properties = {
-            param_name: _python_type_to_json_schema(param_type)
+            param_name: _python_type_to_json_schema_inner(param_type, ctx)
             for param_name, param_type in tool_def.input_schema.items()
         }
-        return {
+        result: dict[str, Any] = {
             "type": "object",
             "properties": properties,
             "required": list(properties.keys()),
         }
+        if ctx.defs:
+            result["$defs"] = ctx.defs
+        return result
     if is_typeddict(tool_def.input_schema):
         return _typeddict_to_json_schema(tool_def.input_schema)
     return {"type": "object", "properties": {}}

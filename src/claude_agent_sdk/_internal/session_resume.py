@@ -341,15 +341,23 @@ def _resolve_env_value(opt_env: dict[str, str], key: str) -> str | None:
     return val or None
 
 
+def _paths_differ(a: Path, b: Path) -> bool:
+    """Compare paths after resolving symlinks and ``..`` segments."""
+    try:
+        return a.resolve() != b.resolve()
+    except OSError:
+        return a != b
+
+
 def _resolve_home_dir(opt_env: dict[str, str]) -> tuple[Path, bool]:
     """Resolve the subprocess home dir, honoring ``options.env`` overrides."""
     default_home = Path.home()
-    keys = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME",)
-    for key in keys:
-        if key in opt_env and opt_env[key]:
-            override = Path(opt_env[key])
-            return override, override != default_home
-    return default_home, False
+    key = "USERPROFILE" if os.name == "nt" else "HOME"
+    override_val = opt_env.get(key)
+    if not override_val:
+        return default_home, False
+    override = Path(override_val)
+    return override, _paths_differ(override, default_home)
 
 
 def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:

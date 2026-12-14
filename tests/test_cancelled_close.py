@@ -81,6 +81,92 @@ async def _connected(options: ClaudeAgentOptions) -> tuple[ClaudeSDKClient, Proc
     return client, transport._process
 
 
+@pytest.fixture
+def short_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of a CLI that doesn't finish in time."""
+    monkeypatch.setattr(f"{_SUBPROCESS_CLI}._EXIT_GRACE_SECONDS", 0.3)
+
+
+@pytest.mark.parametrize("steps", [2, 4, 6, 8, 12])
+async def test_a_cancelled_disconnect_lets_the_cli_finish(
+    tmp_path: Path, steps: int
+) -> None:
+    """So that it can write the last message to the session file."""
+    client, process = await _connected(_options(tmp_path, work=0.5))
+    task = asyncio.ensure_future(client.disconnect())
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert process.returncode == 0
+    assert process not in _ACTIVE_CHILDREN
+
+
+async def test_a_cancelled_disconnect_removes_a_resumed_sessions_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The folder holds a copy of the login."""
+    options = _options(tmp_path, work=0.5)
+    temp = await _resume_from_store(options, tmp_path, monkeypatch)
+    client, process = await _connected(options)
+    assert list(temp.iterdir())
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(client.disconnect(), 0.1)
+    assert process.returncode == 0
+    assert list(temp.iterdir()) == []
+
+
+async def test_a_failed_disconnect_keeps_a_resumed_sessions_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An app closes its loop, and Python then frees its generator around the client.
+    Claude Code may still run, so it must keep its login."""
+    options = _options(tmp_path)
+    temp = await _resume_from_store(options, tmp_path, monkeypatch)
+    started: list[Process] = []
+
+    async def chat() -> AsyncIterator[int]:
+        async with ClaudeSDKClient(options) as client:
+            assert isinstance(client._transport, SubprocessCLITransport)
+            assert client._transport._process is not None
+            started.append(client._transport._process)
+            yield 1
+
+    def read_one_and_close_loop() -> None:
+        monkeypatch.setattr(sys, "unraisablehook", lambda _: None)
+        loop = asyncio.new_event_loop()
+        messages = chat()
+        loop.run_until_complete(anext(messages))
+        loop.close()
+        del messages
+        gc.collect()
+
+    reader = threading.Thread(target=read_one_and_close_loop)
+    reader.start()
+    reader.join()
+    try:
+        os.kill(started[0].pid, 0)  # Still running.
+        assert list(temp.iterdir())
+    finally:
+        os.kill(started[0].pid, signal.SIGKILL)
+
+
+@pytest.mark.usefixtures("short_grace")
+async def test_a_cancellation_after_the_warning_does_not_repeat_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    exit_slowly = (
+        "signal.signal(signal.SIGTERM, lambda *_: time.sleep(1) or sys.exit(143))"
+    )
+    client, process = await _connected(_options(tmp_path, exit_slowly))
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(client.disconnect(), 0.6)
+    assert process.returncode == 143
+    assert caplog.text.count("was still running") == 1
+
+
+@pytest.mark.usefixtures("short_grace")
 @pytest.mark.parametrize("steps", [2, 4, 6, 8, 12])
 async def test_cancelling_disconnect_stops_the_cli(tmp_path: Path, steps: int) -> None:
     """Wherever in the close the cancellation lands."""
@@ -95,6 +181,7 @@ async def test_cancelling_disconnect_stops_the_cli(tmp_path: Path, steps: int) -
     assert process not in _ACTIVE_CHILDREN
 
 
+@pytest.mark.usefixtures("short_grace")
 async def test_timeout_around_disconnect_stops_the_cli(tmp_path: Path) -> None:
     client, process = await _connected(_options(tmp_path))
     with pytest.raises(asyncio.TimeoutError):
@@ -102,6 +189,7 @@ async def test_timeout_around_disconnect_stops_the_cli(tmp_path: Path) -> None:
     assert process.returncode == -signal.SIGTERM
 
 
+@pytest.mark.usefixtures("short_grace")
 async def test_more_cancellations_leave_the_cli_time_to_exit(tmp_path: Path) -> None:
     """An anyio scope around a task of the app's can cancel it at every step."""
     exit_slowly = (
@@ -116,6 +204,7 @@ async def test_more_cancellations_leave_the_cli_time_to_exit(tmp_path: Path) -> 
     assert await process.wait() == 143
 
 
+@pytest.mark.usefixtures("short_grace")
 async def test_cancelling_query_twice_stops_the_cli(tmp_path: Path) -> None:
     """The second cancellation lands while the first is closing the session."""
 
@@ -137,15 +226,20 @@ async def test_cancelling_query_twice_stops_the_cli(tmp_path: Path) -> None:
     assert process.returncode == -signal.SIGTERM
 
 
+@pytest.mark.parametrize("more_work", [False, True])
 async def test_leaving_query_early_does_not_outlive_the_event_loop(
-    tmp_path: Path,
+    tmp_path: Path, more_work: bool
 ) -> None:
-    """As in a web app with an event loop for each request."""
+    """As in a web app with an event loop for each request. If the app awaits anything
+    after it leaves query(), asyncio.run() cancels the close while it waits for the
+    CLI."""
 
     async def read_one(before: set[Process]) -> Process:
         async for _ in query(prompt="hi", options=_options(tmp_path, work=0.5)):
             break
         (process,) = _ACTIVE_CHILDREN - before
+        if more_work:
+            await asyncio.sleep(0.1)
         return process
 
     process = await asyncio.to_thread(asyncio.run, read_one(set(_ACTIVE_CHILDREN)))
@@ -191,7 +285,8 @@ async def _resume_from_store(
 
 
 _LOOP_WATCH = "claude_agent_sdk._internal.transport._loop_watch"
-_NO_WATCH = "claude_agent_sdk._internal.transport.subprocess_cli.stop_when_loop_closes"
+_SUBPROCESS_CLI = "claude_agent_sdk._internal.transport.subprocess_cli"
+_NO_WATCH = f"{_SUBPROCESS_CLI}.stop_when_loop_closes"
 
 
 def _free_leftovers() -> None:
@@ -431,12 +526,12 @@ async def test_without_the_watch_a_resumed_sessions_folder_stays_while_the_cli_r
         assert list(temp.iterdir()) == []
 
 
-@needs_watch
-@pytest.mark.parametrize("how", ["query", "coroutine", "client"])
-async def test_a_resumed_sessions_folder_goes_when_python_exits_first(
-    tmp_path: Path, how: str
-) -> None:
-    """Python exits right after the app closed its loop, before the CLI has stopped."""
+async def _run_app_that_closes_its_loop(
+    tmp_path: Path, how: str, after: str = ""
+) -> Path:
+    """Run an app, in a process of its own, that resumes a session from a session store
+    and closes its loop without closing the session. Returns the folder that the
+    session's folder was made in."""
     options = _options(tmp_path)
     temp = tmp_path / "temp"
     temp.mkdir()
@@ -477,13 +572,45 @@ async def test_a_resumed_sessions_folder_goes_when_python_exits_first(
             loop.close()
             """
         )
+        + textwrap.dedent(after)
     )
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     app_process = await asyncio.create_subprocess_exec(
         sys.executable, str(app), env=env
     )
     assert await app_process.wait() == 0
+    return temp
+
+
+@needs_watch
+@pytest.mark.parametrize("how", ["query", "coroutine", "client"])
+async def test_a_resumed_sessions_folder_goes_when_python_exits_first(
+    tmp_path: Path, how: str
+) -> None:
+    """Python exits right after the app closed its loop, before the CLI has stopped."""
+    temp = await _run_app_that_closes_its_loop(tmp_path, how)
     assert list(temp.iterdir()) == []
+
+
+@needs_watch
+async def test_a_forked_process_leaves_a_resumed_sessions_folder_alone(
+    tmp_path: Path,
+) -> None:
+    """The app forks after it closed its loop, and the new process exits while the CLI
+    still runs."""
+    after = """
+        import os, sys
+        from claude_agent_sdk._internal.transport import _loop_watch
+        assert _loop_watch._waiting
+        child = os.fork()
+        if not child:
+            sys.exit()
+        assert os.waitpid(child, 0)[1] == 0
+        assert _loop_watch._waiting  # The CLI still runs.
+        assert os.listdir(tempfile.tempdir)
+    """
+    temp = await _run_app_that_closes_its_loop(tmp_path, "client", after)
+    assert list(temp.iterdir()) == []  # It goes when the app itself exits.
 
 
 async def test_without_the_watch_a_resumed_sessions_folder_goes_once_the_cli_exited(

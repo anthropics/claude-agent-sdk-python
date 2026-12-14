@@ -42,6 +42,8 @@ _HAS_PIDFDS = (
 # CLIs whose loop was closed, by pidfd. Unlike a pid, a pidfd can't come to mean another
 # process. asyncio kills a CLI when its `Process` is freed, so it is kept here.
 _waiting: dict[int, Process] = {}
+# The process that started each of them. A process that it forks has these entries too.
+_owners: dict[int, int] = {}
 # What to do once each of them has exited, such as removing a resumed session's folder.
 _after_exit: dict[int, list[Callable[[], None]]] = {}
 
@@ -70,6 +72,7 @@ class _Watch:
             os.close(self._pidfd)
             return
         _waiting[self._pidfd] = self._process
+        _owners[self._pidfd] = self._owner
         _after_exit[self._pidfd] = self._after_exit
         self._on_loop_closed()
         if _has_exited(self._pidfd):
@@ -163,6 +166,7 @@ def _stop(pidfd: int) -> None:
 def _let_go(pidfd: int) -> None:
     """Let go of a CLI that has exited, so that its session can be freed."""
     process: Any = _waiting.pop(pidfd)
+    _owners.pop(pidfd, None)
     after_exit = _after_exit.pop(pidfd, [])  # Before the number can be reused.
     os.close(pidfd)
     # asyncio kills the pid of a process that it thinks is running when it frees it.
@@ -204,4 +208,6 @@ def _stop_without_waiting(pidfd: int) -> None:
 @atexit.register
 def _stop_at_exit() -> None:
     for pidfd in list(_waiting):
-        _stop_without_waiting(pidfd)
+        # A forked process leaves them alone. One that has just exited has no entry.
+        if _owners.get(pidfd) == os.getpid():
+            _stop_without_waiting(pidfd)

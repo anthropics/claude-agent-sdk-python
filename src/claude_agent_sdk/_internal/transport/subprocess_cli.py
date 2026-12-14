@@ -547,6 +547,9 @@ class SubprocessCLITransport(Transport):
             else _DEFAULT_MAX_BUFFER_SIZE
         )
         self._end_loop_watch: Callable[[], None] = lambda: None
+        # When a close that has begun stops waiting for the CLI to finish by itself.
+        self._grace_ends: float | None = None
+        self._warned_stopping = False
         # Set when connect() begins to start the CLI.
         self._spawning = False
         # Functions the loop watch calls once the CLI has exited, if the loop was closed
@@ -1194,6 +1197,8 @@ class SubprocessCLITransport(Transport):
             # If the loop is closed here, the CLI may start without the SDK learning its
             # pid. may_be_running() then stays True, unless asyncio is known to kill it.
             self._spawning = True
+            self._grace_ends = None
+            self._warned_stopping = False
             kills_on_error = _open_process_kills_on_error()
             try:
                 self._process = await anyio.open_process(
@@ -1326,10 +1331,10 @@ class SubprocessCLITransport(Transport):
     async def close(self) -> None:
         """Close the transport, and stop the CLI even if the close is cancelled.
 
-        The CLI normally gets 5 seconds to finish after its input ends (see
-        `_close()`). A raw asyncio cancellation, such as `task.cancel()` or
-        `asyncio.wait_for()` firing, can cut that short. Then the CLI is stopped
-        here, before the cancellation is raised.
+        The CLI gets 5 seconds to finish after its input ends (see `_close()`). A
+        raw asyncio cancellation, such as `task.cancel()` or `asyncio.wait_for()`
+        firing, ends `_close()` early. Then the CLI gets the rest of its 5 seconds
+        here, and is stopped if need be, before the cancellation is raised.
         """
         process = self._process
         try:
@@ -1343,23 +1348,59 @@ class SubprocessCLITransport(Transport):
                 self._end_loop_watch()
 
     async def _stop(self, process: Process) -> None:
-        """Stop the CLI: SIGTERM, then SIGKILL if it still runs after 5 seconds.
+        """Finish a close that was cancelled.
 
-        More cancellations don't cut that short, so that the CLI can end the commands
-        it is running.
+        The CLI gets the rest of its 5 seconds, so that it can write the last message
+        to its session file (see #625). If it still runs then, it gets SIGTERM, and
+        SIGKILL 5 seconds later. More cancellations don't cut that short.
         """
+        self._ready = False
+        if self._stdin_stream:  # The cancellation came before `_close()` closed it.
+            with suppress(Exception, asyncio.CancelledError):
+                await self._stdin_stream.aclose()
+            self._stdin_stream = None
+        deadline = self._grace_ends
+        if deadline is None:
+            deadline = anyio.current_time() + _EXIT_GRACE_SECONDS
+        await self._wait_for_exit(process, deadline)
+        if process.returncode is None:
+            self._warn_stopping(process)
         for send_signal in (process.terminate, process.kill):
+            if process.returncode is not None:
+                break
             with suppress(ProcessLookupError):
                 send_signal()
-            deadline = anyio.current_time() + 5
-            while process.returncode is None and anyio.current_time() < deadline:
-                with (
-                    suppress(asyncio.CancelledError),
-                    anyio.move_on_after(deadline - anyio.current_time(), shield=True),
-                ):
-                    await process.wait()
+            await self._wait_for_exit(process, anyio.current_time() + 5)
         if process.returncode is not None:
             _ACTIVE_CHILDREN.discard(process)
+
+    async def _wait_for_exit(self, process: Process, deadline: float) -> None:
+        """Wait until the CLI exits or `deadline`, whatever is cancelled meanwhile."""
+        while process.returncode is None and anyio.current_time() < deadline:
+            with (
+                suppress(asyncio.CancelledError),
+                anyio.move_on_after(deadline - anyio.current_time(), shield=True),
+            ):
+                await process.wait()
+
+    def _warn_stopping(self, process: Process) -> None:
+        """Log, once, that the CLI is being stopped, since nothing else reports it."""
+        if self._warned_stopping:
+            return
+        self._warned_stopping = True
+        logger.warning(
+            "Claude Code (pid %s) was still running %s seconds "
+            "after its input was closed, so the SDK stopped "
+            "it. Any unfinished work was lost, such as a reply "
+            "in progress, a sub-agent or a background shell "
+            "command. To let background sub-agents finish, "
+            "read query() to the end, or set "
+            "ClaudeAgentOptions(wait_for_background_agents="
+            "True) and read ClaudeSDKClient.receive_response() "
+            "to the end before disconnecting.",
+            process.pid,
+            _EXIT_GRACE_SECONDS,
+        )
 
     async def _close(self) -> None:
         """Close the transport and clean up resources.
@@ -1381,8 +1422,8 @@ class SubprocessCLITransport(Transport):
         Caveat: an anyio shield only defers cancellation that *originates from
         an anyio cancel scope*. A raw asyncio cancellation (`asyncio.wait_for` /
         `asyncio.timeout` firing, a bare `task.cancel()`, loop shutdown) is
-        still delivered at the next await in here and skips the escalation below.
-        `close()` stops the CLI in that case.
+        still delivered at the next await in here and skips the rest. `close()`
+        then waits for the CLI, and stops it if need be.
         """
         if not self._process:
             self._ready = False
@@ -1425,28 +1466,18 @@ class SubprocessCLITransport(Transport):
             # lost (see #625).
             try:
                 if self._process.returncode is None:
+                    if self._grace_ends is None:
+                        self._grace_ends = anyio.current_time() + _EXIT_GRACE_SECONDS
                     try:
                         with anyio.fail_after(_EXIT_GRACE_SECONDS):
                             await self._process.wait()
                     except TimeoutError:
-                        # Graceful shutdown timed out — force terminate. Say so,
-                        # since nothing else reports that work was stopped. Not
-                        # if it has already exited: wait() can also time out on
-                        # a pipe that a child process still holds open.
+                        # Graceful shutdown timed out — force terminate, and
+                        # say so. Not if it has already exited: wait() can also
+                        # time out on a pipe that a child process still holds
+                        # open.
                         if self._process.returncode is None:
-                            logger.warning(
-                                "Claude Code (pid %s) was still running %s seconds "
-                                "after its input was closed, so the SDK stopped "
-                                "it. Any unfinished work was lost, such as a reply "
-                                "in progress, a sub-agent or a background shell "
-                                "command. To let background sub-agents finish, "
-                                "read query() to the end, or set "
-                                "ClaudeAgentOptions(wait_for_background_agents="
-                                "True) and read ClaudeSDKClient.receive_response() "
-                                "to the end before disconnecting.",
-                                self._process.pid,
-                                _EXIT_GRACE_SECONDS,
-                            )
+                            self._warn_stopping(self._process)
                         with suppress(ProcessLookupError):
                             self._process.terminate()
                         try:

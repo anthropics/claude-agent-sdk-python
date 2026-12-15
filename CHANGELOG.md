@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.194
+
+### New Features
+
+- **`wait_for_background_agents` option**: When enabled, `receive_response()` keeps reading after a `ResultMessage` while background sub-agents are still running, yielding their results as they finish. Without it, background work started by Claude could be silently lost on `disconnect()`. The SDK now also logs a warning when it has to stop a CLI that is still running (#1620)
+- **`ask_when_auto_mode_cannot_check` option**: In auto permission mode, when the CLI cannot reach the safety check, tool calls that need it are refused. With this option on, those calls go to `can_use_tool` instead, with `context.auto_mode_unchecked` set to `True`, so a person can decide. Off by default (#1626)
+
+### Bug Fixes
+
+- **Fixed `ClosedResourceError` on disconnect during message loop**: Calling `disconnect()` while a `receive_response()` or `receive_messages()` loop is handling a message no longer raises `anyio.ClosedResourceError`. The loop now ends cleanly in every case (#1635)
+
+### Internal/Other Changes
+
+- Updated bundled Claude CLI from 2.1.345 to 2.1.347
+
 ## 0.2.178
 
 ### Internal/Other Changes

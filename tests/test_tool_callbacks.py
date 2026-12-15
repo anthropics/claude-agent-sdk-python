@@ -253,7 +253,9 @@ class TestToolPermissionCallbacks:
             },
         }
 
-        with caplog.at_level("WARNING", logger="claude_agent_sdk._internal.query"):
+        with caplog.at_level(
+            "WARNING", logger="claude_agent_sdk._internal.permissions"
+        ):
             await query._handle_control_request(request)
 
         assert len(transport.written_messages) == 1

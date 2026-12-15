@@ -151,6 +151,9 @@ class InternalClient:
             system_prompt_snapshot=system_prompt_snapshot,
             skills=configured_options.skills,
             forward_subagent_text=configured_options.forward_subagent_text,
+            ask_when_auto_mode_cannot_check=(
+                configured_options.ask_when_auto_mode_cannot_check
+            ),
             verbatim_prompts=configured_options.verbatim_prompts,
             run_end_ceiling_ms=run_end_ceiling_ms(configured_options.env),
         )

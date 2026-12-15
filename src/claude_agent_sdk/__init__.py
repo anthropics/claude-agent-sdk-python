@@ -136,10 +136,19 @@ from .types import (
     RateLimitStatus,
     RateLimitType,
     ResultMessage,
+    SandboxAwsPair,
+    SandboxCredentialEnvVarEntry,
+    SandboxCredentialFileEntry,
+    SandboxCredentialsConfig,
+    SandboxFilesystemConfig,
     SandboxIgnoreViolations,
     SandboxNetworkConfig,
+    SandboxRipgrepConfig,
     SandboxSettings,
+    SandboxSigv4Config,
+    SandboxTlsTerminateConfig,
     SdkBeta,
+    SDKControlSetPermissionModeResponse,
     SdkPluginConfig,
     SDKSessionInfo,
     ServerToolName,
@@ -560,7 +569,7 @@ def create_sdk_mcp_server(
         >>> # Use with Claude
         >>> options = ClaudeAgentOptions(
         ...     mcp_servers={"calc": calculator},
-        ...     allowed_tools=["add", "multiply"]
+        ...     allowed_tools=["mcp__calc__add", "mcp__calc__multiply"]
         ... )
 
         Server with application state access:
@@ -654,6 +663,7 @@ __all__ = [
     "ClaudeSDKClient",
     # Types
     "PermissionMode",
+    "SDKControlSetPermissionModeResponse",
     "EffortLevel",
     "McpServerConfig",
     "McpSdkServerConfig",
@@ -808,6 +818,14 @@ __all__ = [
     # Sandbox support
     "SandboxSettings",
     "SandboxNetworkConfig",
+    "SandboxTlsTerminateConfig",
+    "SandboxFilesystemConfig",
+    "SandboxCredentialsConfig",
+    "SandboxCredentialFileEntry",
+    "SandboxCredentialEnvVarEntry",
+    "SandboxAwsPair",
+    "SandboxSigv4Config",
+    "SandboxRipgrepConfig",
     "SandboxIgnoreViolations",
     # MCP Server Support
     "create_sdk_mcp_server",

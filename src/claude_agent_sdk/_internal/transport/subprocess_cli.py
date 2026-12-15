@@ -1098,11 +1098,15 @@ class SubprocessCLITransport(Transport):
             _ACTIVE_CHILDREN.add(self._process)
 
             if self._process.stdout:
-                self._stdout_stream = TextReceiveStream(self._process.stdout)
+                self._stdout_stream = TextReceiveStream(
+                    self._process.stdout, errors="replace"
+                )
 
             # Setup stderr stream if piped
             if stderr_dest is PIPE and self._process.stderr:
-                self._stderr_stream = TextReceiveStream(self._process.stderr)
+                self._stderr_stream = TextReceiveStream(
+                    self._process.stderr, errors="replace"
+                )
                 # Spawn the stderr reader via spawn_detached (not a manually-
                 # entered TaskGroup) so cleanup has no trio task-affinity —
                 # same pattern as Query._read_task.
@@ -1165,7 +1169,7 @@ class SubprocessCLITransport(Transport):
         except anyio.ClosedResourceError:
             pass  # Stream closed, exit normally
         except Exception:
-            logger.debug("stderr stream read failed", exc_info=True)
+            logger.warning("stderr stream read failed", exc_info=True)
         finally:
             # In a `finally` so the last partial line still reaches the callback
             # when close() cancels this task: cancellation arrives as a

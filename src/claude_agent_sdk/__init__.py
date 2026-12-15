@@ -148,6 +148,7 @@ from .types import (
     SandboxSigv4Config,
     SandboxTlsTerminateConfig,
     SdkBeta,
+    SDKControlSetPermissionModeResponse,
     SdkPluginConfig,
     SDKSessionInfo,
     ServerToolName,
@@ -662,6 +663,7 @@ __all__ = [
     "ClaudeSDKClient",
     # Types
     "PermissionMode",
+    "SDKControlSetPermissionModeResponse",
     "EffortLevel",
     "McpServerConfig",
     "McpSdkServerConfig",

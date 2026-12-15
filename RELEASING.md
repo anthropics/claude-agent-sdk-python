@@ -38,9 +38,9 @@ This is the most common release path. Every CLI version bump automatically produ
 1. A commit with message `chore: bump bundled CLI version to X.Y.Z` is pushed to `main`, updating `_cli_version.py`.
 2. The `Test` workflow runs on that push.
 3. On successful completion, `auto-release.yml` fires via `workflow_run`.
-4. It verifies the trigger commit message, that `_cli_version.py` changed, and that `main` still has the same CLI and SDK versions.
-5. It takes the newest SDK version in `_version.py` or on PyPI and increments the patch number (e.g., `0.1.24` → `0.1.25`).
-6. It calls `build-and-publish.yml`, which builds the bump commit, publishes, pushes, tags, and creates a GitHub Release.
+4. It verifies the trigger commit message and that `_cli_version.py` changed.
+5. It reads the current SDK version from `_version.py` and increments the patch number (e.g., `0.1.24` → `0.1.25`).
+6. It calls `build-and-publish.yml`, which builds, publishes, pushes, tags, and creates a GitHub Release.
 
 **Typical commit log after an auto-release:**
 ```
@@ -55,15 +55,9 @@ Use this when you need to release with a specific version number (e.g., for mino
 **Flow:**
 
 1. Go to [**Actions → Publish to PyPI**](https://github.com/anthropics/claude-agent-sdk-python/actions/workflows/publish.yml) and click **Run workflow**.
-2. Leave the branch as `main`, and enter the desired version (e.g., `0.2.0`).
+2. Enter the desired version (e.g., `0.2.0`).
 3. The workflow runs the full test suite (Python 3.10–3.13) and lint checks.
 4. On success, it calls `build-and-publish.yml`, which builds, publishes, pushes, tags, and creates a GitHub Release.
-
-## Merging During a Release
-
-You can merge to `main` while a release runs. What you merge goes out in the next release. The running release is merged into `main` at the end, and its tag marks the commit that was published.
-
-Don't change the SDK version, the CLI version or the top of `CHANGELOG.md` during a release. That can stop the release, or make the final merge conflict after the files are on PyPI. If the files did reach PyPI, the next automatic release uses the version after them.
 
 ## Scripts
 

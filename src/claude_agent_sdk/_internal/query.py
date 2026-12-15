@@ -807,6 +807,9 @@ class Query:
             logger.debug("Read task cancelled")
             raise  # Re-raise to properly handle cancellation
         except Exception as e:
+            if self._closed:
+                # close() stopped the CLI, which is not a crash.
+                return
             # When the CLI emits a result with is_error=True (e.g.
             # error_max_turns, error_during_execution, or an API failure) it
             # then exits non-zero on purpose, for shell-script consumers. The
@@ -1603,9 +1606,7 @@ class Query:
                 await self._close_impl()
             finally:
                 # A raw asyncio cancellation gets past the shield, and must not skip
-                # this. Stop reading first, or the stop looks like a crash.
-                if self._read_task is not None:
-                    self._read_task.cancel()
+                # this.
                 await self.transport.close()
 
     async def _close_impl(self) -> None:

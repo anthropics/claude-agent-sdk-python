@@ -183,7 +183,43 @@ async def test_cancel_before_the_transport_closes_still_stops_the_cli(
         await client.disconnect()
 
     assert _process_state(process.pid) == "gone"
-    await reading  # ends without an error
+    with anyio.fail_after(5):
+        await reading  # ends without an error
+
+
+@posix_only
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_cancel_during_the_last_store_write(
+    busy_cli: ClaudeAgentOptions,
+) -> None:
+    """The write still finishes, and then the message loop ends."""
+    client = ClaudeSDKClient(busy_cli)
+    await client.connect()
+    assert client._query is not None
+
+    async def read() -> None:
+        async for _ in client.receive_messages():
+            pass
+
+    writing, written = asyncio.Event(), asyncio.Event()
+
+    async def flush() -> None:
+        writing.set()
+        await asyncio.sleep(0.2)
+        written.set()
+
+    reading = asyncio.create_task(read())
+    await asyncio.sleep(0)
+    client._query._transcript_mirror_batcher = MagicMock(close=AsyncMock(), flush=flush)
+    closing = asyncio.create_task(client.disconnect())
+    await writing.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    with anyio.fail_after(5):
+        await reading
+    assert written.is_set()
 
 
 @posix_only

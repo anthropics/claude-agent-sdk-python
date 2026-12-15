@@ -7,6 +7,11 @@ on:
         description: 'Version to publish'
         required: true
         type: string
+      ref:
+        description: 'Commit to release. Defaults to the commit that started the run'
+        required: false
+        type: string
+        default: ''
       previous_tag:
         description: 'Previous release tag for changelog generation'
         required: false
@@ -21,6 +26,8 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
 
       - uses: actions/setup-python@v5
         with:
@@ -55,6 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - uses: actions/setup-python@v5
@@ -241,6 +249,7 @@ jobs:
     uses: ./.github/workflows/generate-changelog.yml
     with:
       version: ${{ inputs.version }}
+      ref: ${{ inputs.ref }}
       previous_tag: ${{ inputs.previous_tag }}
 
   release:
@@ -256,6 +265,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           ssh-key: ${{ secrets.DEPLOY_KEY }}
 
@@ -306,15 +316,32 @@ jobs:
           git add CHANGELOG.md
           git diff --cached --quiet || git commit -m "docs: update changelog for v$VERSION"
 
+      # main may have moved since the run started, and the files are already on PyPI,
+      # so this merges the release into main instead of failing. If main has not moved,
+      # the merge is a fast-forward.
       - name: Push to main
         run: |
           git remote set-url origin git@github.com:anthropics/claude-agent-sdk-python.git
-          git push origin main
+          release=$(git rev-parse HEAD)
+          echo "RELEASE_COMMIT=$release" >> "$GITHUB_ENV"
+          for _ in 1 2 3 4 5; do
+            git fetch origin main
+            git checkout --detach FETCH_HEAD
+            git merge -m "chore: merge release v$VERSION into main" "$release"
+            if git push origin HEAD:refs/heads/main; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Could not push the release to main"
+          exit 1
 
       - name: Create tag and GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # The released commit, without anything merged to main during the run.
+          git checkout --detach "$RELEASE_COMMIT"
           git tag -a "v$VERSION" -m "Release v$VERSION"
           git push origin "v$VERSION"
 

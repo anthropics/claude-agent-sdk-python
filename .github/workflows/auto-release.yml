@@ -17,8 +17,10 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       previous_tag: ${{ steps.previous_tag.outputs.previous_tag }}
     steps:
+      # The bump, which Test passed on. main may have moved since.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
       - name: Verify CLI version file was changed
@@ -28,14 +30,32 @@ jobs:
             exit 1
           fi
 
+      # Other merges since the bump are fine: they go out in the next release.
+      - name: Verify main still has these versions
+        run: |
+          if ! git diff --quiet HEAD origin/main -- src/claude_agent_sdk/_cli_version.py src/claude_agent_sdk/_version.py; then
+            echo "::error::main's CLI or SDK version has changed since this bump, so this run does not release it"
+            exit 1
+          fi
+
+      # One more than the newest version on main or PyPI. They differ if a release
+      # reached PyPI but not main.
       - name: Get current SDK version and calculate next
         id: version
         run: |
-          CURRENT=$(python -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('src/claude_agent_sdk/_version.py').read()).group(1))")
-          IFS='.' read -ra PARTS <<< "$CURRENT"
-          NEXT="${PARTS[0]}.${PARTS[1]}.$((PARTS[2] + 1))"
+          NEXT=$(python3 - <<'EOF'
+          import json, re, urllib.request
+
+          with open("src/claude_agent_sdk/_version.py") as f:
+              main = re.search(r'__version__ = "([^"]+)"', f.read()).group(1)
+          with urllib.request.urlopen("https://pypi.org/pypi/claude-agent-sdk/json", timeout=30) as r:
+              pypi = json.load(r)["info"]["version"]
+          major, minor, patch = max(tuple(map(int, v.split("."))) for v in (main, pypi))
+          print(f"{major}.{minor}.{patch + 1}")
+          EOF
+          )
           echo "version=$NEXT" >> $GITHUB_OUTPUT
-          echo "Current: $CURRENT -> Next: $NEXT"
+          echo "Next: $NEXT"
 
       - name: Get previous release tag
         id: previous_tag
@@ -52,5 +72,6 @@ jobs:
     uses: ./.github/workflows/build-and-publish.yml
     with:
       version: ${{ needs.check-trigger.outputs.version }}
+      ref: ${{ github.event.workflow_run.head_sha }}
       previous_tag: ${{ needs.check-trigger.outputs.previous_tag }}
     secrets: inherit

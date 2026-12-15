@@ -74,6 +74,8 @@ jobs:
 
   release:
     needs: [test, lint, get-previous-tag]
+    # The release is merged into main, so it must not start from another branch.
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
       # Required to mint the OIDC token exchanged for a Claude API access token (Workload Identity Federation)

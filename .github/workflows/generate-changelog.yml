@@ -14,6 +14,11 @@ on:
         description: 'Version being released'
         required: true
         type: string
+      ref:
+        description: 'Commit being released'
+        required: false
+        type: string
+        default: ''
       previous_tag:
         description: 'Previous release tag'
         required: false
@@ -33,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
 

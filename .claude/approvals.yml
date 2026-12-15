@@ -56,3 +56,6 @@ rules:
       - "src/claude_agent_sdk/types.py"
     nested: inherit
     verdict: { claude: comments, seats: 2 }
+    # Decides nothing yet: each run, which is billed, only shows whether these
+    # files change in docs alone.
+    advisory: [repo/docs_only]

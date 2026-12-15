@@ -1,6 +1,5 @@
 """Claude SDK Client for interacting with Claude Code."""
 
-import asyncio
 import json
 import os
 from collections.abc import AsyncIterable, AsyncIterator
@@ -255,21 +254,6 @@ class ClaudeSDKClient:
                     on_error=_on_mirror_error,
                     flush_mode=self.options.session_store_flush,
                 )
-            )
-
-        # If the app closes the loop without disconnect(), _loop_watch removes the
-        # resumed session's folder, with its copy of the login, after Claude Code
-        # exits. (Tests replace the transport with mocks, which aren't Transports.)
-        own_transport: Any = self._transport
-        if (
-            (materialized := self._materialized) is not None
-            and not self._custom_transport
-            and isinstance(self._transport, Transport)
-        ):
-            from ._internal.client import _clean_up_without_waiting
-
-            own_transport.call_after_exit_if_loop_closes(
-                lambda: _clean_up_without_waiting(materialized)
             )
 
         # Start reading messages and initialize
@@ -842,27 +826,17 @@ class ClaudeSDKClient:
         work is lost, and a warning is logged. To let background sub-agents
         finish first, see ``ClaudeAgentOptions.wait_for_background_agents``.
 
-        Cancelling this call, for example with a time limit around it, doesn't
-        cut those 5 seconds short: the cancellation is raised once Claude Code has
-        exited.
+        Claude Code is stopped even if this call is cancelled. The cancellation
+        can then take about 10 seconds; cancelling again stops it at once.
 
         A loop still reading messages ends without an error. Messages that it
         has not read yet are dropped.
         """
         if self._query:
-            try:
-                await self._query.close()
-            except asyncio.CancelledError:
-                # close() has stopped Claude Code all the same.
-                await self._remove_resumed_session()
-                raise
+            await self._query.close()
             self._query.close_receive_stream()
             self._query = None
         self._transport = None
-        await self._remove_resumed_session()
-
-    async def _remove_resumed_session(self) -> None:
-        """Remove a resumed session's temporary folder, which holds a copy of the login."""
         if self._materialized is not None:
             await self._materialized.cleanup()
             self._materialized = None

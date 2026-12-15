@@ -22,6 +22,7 @@ from .types import (
     Message,
     PermissionMode,
     ResultMessage,
+    SDKControlSetPermissionModeResponse,
     _configure_can_use_tool,
     _hooks_to_internal_format,
 )
@@ -346,7 +347,9 @@ class ClaudeSDKClient:
             raise CLIConnectionError("Not connected. Call connect() first.")
         await self._query.interrupt()
 
-    async def set_permission_mode(self, mode: PermissionMode) -> None:
+    async def set_permission_mode(
+        self, mode: PermissionMode
+    ) -> SDKControlSetPermissionModeResponse | None:
         """Change permission mode during conversation (only works with streaming mode).
 
         Args:
@@ -358,11 +361,28 @@ class ClaudeSDKClient:
                 - 'dontAsk': Deny anything not pre-approved by allow rules
                 - 'auto': A model classifier approves or denies each tool call
 
+        Returns:
+            ``{"mode": ...}`` with the mode now in effect, or ``None`` if Claude Code
+            did not report a ``PermissionMode``, in which case the mode in effect is
+            unknown. From Claude Code 2.1.319 on, the mode can differ from the one
+            requested: if ``auto`` is requested while a model change is still being
+            applied, and another mode is set before it finishes, the ``auto`` request
+            succeeds with that other mode. So keep the returned mode, not the
+            argument.
+
+        Raises:
+            Exception: If Claude Code refuses the mode, for example
+                ``bypassPermissions`` in a session not started with it.
+
         Example:
             ```python
             async with ClaudeSDKClient() as client:
                 # Start with default permissions
                 await client.query("Help me analyze this codebase")
+                # Read the whole reply first. While Claude is still working, a
+                # mode change applies to this prompt too.
+                async for message in client.receive_response():
+                    print(message)
 
                 # Review mode done, switch to auto-accept edits
                 await client.set_permission_mode('acceptEdits')
@@ -371,7 +391,10 @@ class ClaudeSDKClient:
         """
         if not self._query:
             raise CLIConnectionError("Not connected. Call connect() first.")
-        await self._query.set_permission_mode(mode)
+        result: (
+            SDKControlSetPermissionModeResponse | None
+        ) = await self._query.set_permission_mode(mode)
+        return result
 
     async def set_model(self, model: str | None = None) -> None:
         """Change the AI model during conversation (only works with streaming mode).
@@ -386,6 +409,10 @@ class ClaudeSDKClient:
             async with ClaudeSDKClient() as client:
                 # Start with default model
                 await client.query("Help me understand this problem")
+                # Read the whole reply first. While Claude is still working, a
+                # model change can apply to this prompt, or miss the next one.
+                async for message in client.receive_response():
+                    print(message)
 
                 # Switch to a different model for implementation
                 await client.set_model('claude-sonnet-5')

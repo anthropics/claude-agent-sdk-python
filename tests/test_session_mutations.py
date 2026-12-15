@@ -816,6 +816,33 @@ class TestForkSession:
                 assert "agentName" not in e
                 assert "slug" not in e
 
+    def test_fork_keeps_a_message_holding_line_separators(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """Only "\\n" ends a line, so a message holding U+2028 is copied."""
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid, file_path, _ = _make_transcript_session(project_dir)
+        prompt = "one\u2028two\u2029three\x85four"
+        entries = [
+            json.loads(line) for line in file_path.read_text().split("\n") if line
+        ]
+        entries[0]["message"]["content"] = prompt
+        # Claude Code writes these characters unescaped, as ensure_ascii=False does.
+        file_path.write_text(
+            "\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n",
+            encoding="utf-8",
+        )
+
+        result = fork_session(sid, directory=project_path)
+
+        fork_msgs = get_session_messages(result.session_id, directory=project_path)
+        assert len(fork_msgs) == len(entries)
+        assert fork_msgs[0].message["content"] == prompt
+
 
 # ---------------------------------------------------------------------------
 # Long-path fallback — delete_session must resolve the right project directory

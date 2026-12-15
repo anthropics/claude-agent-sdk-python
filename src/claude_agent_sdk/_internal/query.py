@@ -7,7 +7,7 @@ import os
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import anyio
 from anyio.lowlevel import checkpoint
@@ -28,6 +28,7 @@ from ..types import (
     SDKControlPermissionRequest,
     SDKControlRequest,
     SDKControlResponse,
+    SDKControlSetPermissionModeResponse,
     SDKHookCallbackRequest,
     ToolPermissionContext,
 )
@@ -1108,14 +1109,23 @@ class Query:
         self.interrupted = True
         await self._send_control_request({"subtype": "interrupt"})
 
-    async def set_permission_mode(self, mode: PermissionMode) -> None:
-        """Change permission mode."""
-        await self._send_control_request(
+    async def set_permission_mode(
+        self, mode: PermissionMode
+    ) -> SDKControlSetPermissionModeResponse | None:
+        """Change permission mode. See ``ClaudeSDKClient.set_permission_mode()``."""
+        response = await self._send_control_request(
             {
                 "subtype": "set_permission_mode",
                 "mode": mode,
             }
         )
+        current = response.get("mode")
+        # "manual" is Claude Code's alias for "default".
+        if current == "manual":
+            current = "default"
+        if current in get_args(PermissionMode):
+            return {"mode": cast(PermissionMode, current)}
+        return None
 
     async def set_model(self, model: str | None) -> None:
         """Change the AI model."""

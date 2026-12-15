@@ -807,6 +807,9 @@ class Query:
             logger.debug("Read task cancelled")
             raise  # Re-raise to properly handle cancellation
         except Exception as e:
+            if self._closed:
+                # close() stopped the CLI, which is not a crash.
+                return
             # When the CLI emits a result with is_error=True (e.g.
             # error_max_turns, error_during_execution, or an API failure) it
             # then exits non-zero on purpose, for shell-script consumers. The
@@ -1599,7 +1602,12 @@ class Query:
         (~20s worst case).
         """
         with anyio.CancelScope(shield=True):
-            await self._close_impl()
+            try:
+                await self._close_impl()
+            finally:
+                # A raw asyncio cancellation gets past the shield, and must not skip
+                # this.
+                await self.transport.close()
 
     async def _close_impl(self) -> None:
         self._closed = True
@@ -1624,7 +1632,6 @@ class Query:
         # EndOfStream after the buffer drains; the consumer calls
         # close_receive_stream() once it's done iterating (#859).
         self._message_send.close()
-        await self.transport.close()
 
     def close_receive_stream(self) -> None:
         """Close the receive side of the message stream.

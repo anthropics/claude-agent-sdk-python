@@ -826,6 +826,9 @@ class ClaudeSDKClient:
         work is lost, and a warning is logged. To let background sub-agents
         finish first, see ``ClaudeAgentOptions.wait_for_background_agents``.
 
+        Claude Code is stopped even if this call is cancelled. The cancellation
+        can then take about 10 seconds; cancelling again stops it at once.
+
         A loop still reading messages ends without an error. Messages that it
         has not read yet are dropped.
         """

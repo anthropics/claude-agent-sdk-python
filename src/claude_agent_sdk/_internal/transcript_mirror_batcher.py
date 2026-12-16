@@ -103,7 +103,7 @@ class TranscriptMirrorBatcher:
         await self._drain()
 
     async def close(self) -> None:
-        """Final flush before teardown. Never raises.
+        """Final flush before teardown. Cancellation propagates.
 
         Shielded so the final batch still reaches the store when ``close()``
         runs under a cancelled scope (client disconnect / Ctrl+C at

@@ -3,7 +3,7 @@
 import sys
 import warnings
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 
@@ -289,6 +289,14 @@ class ToolPermissionContext:
     button labels or compact UI."""
     description: str | None = None
     """Human-readable subtitle for the permission UI."""
+    auto_mode_unchecked: bool = False
+    """Auto mode's safety check did not run for this call. Show it to a person.
+    ``decision_reason`` has the sentence to show. It can be the tool's own reason
+    for asking, so also say that nothing checked the call.
+
+    An allow covers this call only, so the CLI drops any ``updated_permissions``
+    returned with it. See
+    :attr:`ClaudeAgentOptions.ask_when_auto_mode_cannot_check`."""
 
 
 # Match TypeScript's PermissionResult structure
@@ -310,6 +318,7 @@ class PermissionResultDeny:
 
     behavior: Literal["deny"] = "deny"
     message: str = ""
+    """Why the call was denied. If blank, the SDK sends a sentence naming the tool."""
     interrupt: bool = False
 
 
@@ -1148,12 +1157,27 @@ class SdkPluginConfig(TypedDict):
 
 
 # Sandbox configuration types
+class SandboxTlsTerminateConfig(TypedDict, total=False):
+    """TLS termination settings for the sandbox's network proxy.
+
+    Attributes:
+        caCertPath: Path to the CA certificate. Omit both paths to have the
+            sandbox generate a certificate for the session.
+        caKeyPath: Path to the CA private key.
+    """
+
+    caCertPath: str
+    caKeyPath: str
+
+
 class SandboxNetworkConfig(TypedDict, total=False):
     """Network configuration for sandbox.
 
     Attributes:
         allowedDomains: Domain names that sandboxed processes can access.
         deniedDomains: Domains that are always blocked, even if matched by allowedDomains.
+        strictAllowlist: When true, hosts not in allowedDomains are denied instead
+            of prompting. Applies to sandboxed commands only.
         allowManagedDomainsOnly: When true in managed settings, only managed-settings allowedDomains are respected.
         allowUnixSockets: Unix socket paths accessible in sandbox (e.g., SSH agents).
         allowAllUnixSockets: Allow all Unix sockets (less secure).
@@ -1161,10 +1185,13 @@ class SandboxNetworkConfig(TypedDict, total=False):
         allowMachLookup: macOS only: XPC/Mach service names to allow (supports trailing wildcard).
         httpProxyPort: HTTP proxy port if bringing your own proxy.
         socksProxyPort: SOCKS5 proxy port if bringing your own proxy.
+        tlsTerminate: Experimental. Lets the sandbox's proxy see HTTPS request
+            bodies, using the given CA certificate and key.
     """
 
     allowedDomains: list[str]
     deniedDomains: list[str]
+    strictAllowlist: bool
     allowManagedDomainsOnly: bool
     allowUnixSockets: list[str]
     allowAllUnixSockets: bool
@@ -1172,6 +1199,155 @@ class SandboxNetworkConfig(TypedDict, total=False):
     allowMachLookup: list[str]
     httpProxyPort: int
     socksProxyPort: int
+    tlsTerminate: SandboxTlsTerminateConfig
+
+
+class SandboxFilesystemConfig(TypedDict, total=False):
+    """Filesystem access for sandboxed commands.
+
+    Attributes:
+        allowWrite: Extra paths sandboxed commands may write. Combined with
+            paths from Edit allow rules.
+        denyWrite: Paths sandboxed commands may not write. Combined with paths
+            from Edit deny rules.
+        denyRead: Paths sandboxed commands may not read. Combined with paths
+            from Read deny rules.
+        allowRead: Paths inside denyRead that may be read again.
+        allowManagedReadPathsOnly: When true in managed settings, only
+            managed-settings allowRead paths are used.
+        disabled: macOS and Linux only: turn off filesystem isolation while
+            keeping network isolation, which also drops denyRead,
+            credentials.files deny entries, and mask entries that Claude Code
+            denies because it can't mask them. Default: False
+    """
+
+    allowWrite: list[str]
+    denyWrite: list[str]
+    denyRead: list[str]
+    allowRead: list[str]
+    allowManagedReadPathsOnly: bool
+    disabled: bool
+
+
+class SandboxCredentialFileEntry(TypedDict, total=False):
+    """A credential file or directory to protect from sandboxed commands.
+
+    Attributes:
+        path: Path to the file or directory.
+        mode: "deny" blocks reads; "mask" shows sandboxed commands a
+            placeholder that the proxy swaps for the real value on the way out.
+            On macOS and Windows, "mask" works like "deny".
+        extract: Regex whose first group marks each value to mask, instead
+            of masking the whole file. "mask" only.
+        onExtractNoMatch: What to do when nothing matches: "warn" (default)
+            leaves the file readable as it is, "deny" blocks reading it, and
+            "error" stops at sandbox setup. "mask" only.
+        decode: Set to "jwt" to mask JSON Web Tokens. "mask" only.
+        maskClaims: Token claims to mask instead of the whole token. Requires
+            decode. "mask" only.
+        maskDuplicates: Also mask copies of each value found elsewhere in the
+            file. "mask" only.
+        injectHosts: Hosts the real value is sent to. "mask" only.
+    """
+
+    path: Required[str]
+    mode: Required[Literal["deny", "mask"]]
+    extract: str
+    onExtractNoMatch: Literal["warn", "deny", "error"]
+    decode: Literal["jwt"]
+    maskClaims: list[str]
+    maskDuplicates: bool
+    injectHosts: list[str]
+
+
+class SandboxCredentialEnvVarEntry(TypedDict, total=False):
+    """An environment variable to protect from sandboxed commands.
+
+    Attributes:
+        name: Variable name.
+        mode: "deny" unsets the variable; "mask" shows sandboxed commands a
+            placeholder that the proxy swaps for the real value on the way out.
+        extract: Regex whose first group marks each value to mask, instead
+            of masking the whole value. "mask" only.
+        onExtractNoMatch: What to do when nothing matches: "warn" (default)
+            leaves the variable unmasked, "deny" unsets it, and "error" stops
+            at sandbox setup. With decode, only "warn" is accepted. "mask" only.
+        decode: Set to "jwt" to mask a JSON Web Token. Cannot be combined with
+            extract. "mask" only.
+        maskClaims: Token claims to mask instead of the whole token. Requires
+            decode. "mask" only.
+        injectHosts: Hosts the real value is sent to. "mask" only.
+    """
+
+    name: Required[str]
+    mode: Required[Literal["deny", "mask"]]
+    extract: str
+    onExtractNoMatch: Literal["warn", "deny", "error"]
+    decode: Literal["jwt"]
+    maskClaims: list[str]
+    injectHosts: list[str]
+
+
+class SandboxAwsPair(TypedDict, total=False):
+    """Masked environment variables that together hold one AWS credential.
+
+    Attributes:
+        accessKeyIdVar: Variable holding the access key ID.
+        secretAccessKeyVar: Variable holding the secret access key.
+        sessionTokenVar: Variable holding the session token, if any.
+    """
+
+    accessKeyIdVar: Required[str]
+    secretAccessKeyVar: Required[str]
+    sessionTokenVar: str
+
+
+class SandboxSigv4Config(TypedDict, total=False):
+    """How to handle AWS requests the proxy cannot re-sign.
+
+    "deny" refuses the request; "passthrough" forwards it without re-signing.
+
+    Attributes:
+        streaming: Streaming uploads with per-chunk signatures. Default: "deny"
+        presigned: Presigned URLs. Default: "deny"
+        sigv4a: SigV4A asymmetric signatures. Default: "deny"
+    """
+
+    streaming: Literal["deny", "passthrough"]
+    presigned: Literal["deny", "passthrough"]
+    sigv4a: Literal["deny", "passthrough"]
+
+
+class SandboxCredentialsConfig(TypedDict, total=False):
+    """Credentials to hide from sandboxed commands.
+
+    Attributes:
+        files: Credential files or directories to protect.
+        envVars: Environment variables to protect.
+        allowPlaintextInject: Allow the real value to be sent over plain HTTP.
+            Default: False
+        awsPairs: Masked variables that form one AWS credential, for variable
+            names other than the standard AWS ones.
+        sigv4: How to handle AWS requests the proxy cannot re-sign.
+    """
+
+    files: list[SandboxCredentialFileEntry]
+    envVars: list[SandboxCredentialEnvVarEntry]
+    allowPlaintextInject: bool
+    awsPairs: list[SandboxAwsPair]
+    sigv4: SandboxSigv4Config
+
+
+class SandboxRipgrepConfig(TypedDict, total=False):
+    """A custom ripgrep command.
+
+    Attributes:
+        command: The ripgrep executable to run.
+        args: Arguments to pass to it.
+    """
+
+    command: Required[str]
+    args: list[str]
 
 
 SandboxIgnoreViolations: TypeAlias = dict[str, list[str]]
@@ -1192,30 +1368,40 @@ This only affects which violations are reported, not what the sandbox blocks.
 class SandboxSettings(TypedDict, total=False):
     """Sandbox settings configuration.
 
-    This controls how Claude Code sandboxes bash commands for filesystem
-    and network isolation.
+    This controls the sandbox Claude Code runs Bash commands in: whether it is
+    on, and what sandboxed commands may read, write and reach. These settings
+    apply to sandboxed commands only. Claude Code's own tools, such as Read,
+    Edit and WebFetch, follow permission rules, and Read and Edit rules also
+    add to the sandbox's filesystem lists.
 
-    **Important:** Tool-level filesystem and network restrictions are configured
-    via permission rules, not via these sandbox settings:
-    - Filesystem read restrictions: Use Read deny rules
-    - Filesystem write restrictions: Use Edit allow/deny rules
-    - Network restrictions for tools: Use WebFetch allow/deny rules
-
-    The ``network`` entry below is different: it configures the sandbox's own
-    network isolation for sandboxed bash commands.
+    When ``ClaudeAgentOptions.settings`` also has a ``sandbox`` block, the
+    two are combined; see ``ClaudeAgentOptions.sandbox``.
 
     Attributes:
         enabled: Enable bash sandboxing (macOS/Linux only). Default: False
+        failIfUnavailable: Exit with an error at startup when enabled is true
+            but the sandbox cannot start. When False, commands run unsandboxed
+            with a warning instead. Default: False
         autoAllowBashIfSandboxed: Auto-approve bash commands when sandboxed. Default: True
         excludedCommands: Commands that should run outside the sandbox (e.g., ["git", "docker"])
         allowUnsandboxedCommands: Allow commands to bypass sandbox via dangerouslyDisableSandbox.
             When False, all commands must run sandboxed (or be in excludedCommands). Default: True
         network: Network configuration for sandbox.
+        filesystem: Filesystem access for sandboxed commands.
+        credentials: Credential files and environment variables to hide from
+            sandboxed commands.
         ignoreViolations: Violations to leave unreported, as a map of command
             pattern (``"*"`` for every command) to substrings of the violation
             text. See ``SandboxIgnoreViolations``.
         enableWeakerNestedSandbox: Enable weaker sandbox for unprivileged Docker environments
             (Linux only). Reduces security. Default: False
+        enableWeakerNetworkIsolation: macOS only: allow access to the trustd
+            service, which some tools need to check TLS certificates through
+            a custom proxy. Reduces security. Default: False
+        allowAppleEvents: macOS only: allow sandboxed commands to send Apple
+            Events, which lets them launch other applications outside the
+            sandbox. Default: False
+        ripgrep: A custom ripgrep command.
 
     Example:
         ```python
@@ -1226,18 +1412,25 @@ class SandboxSettings(TypedDict, total=False):
             "network": {
                 "allowUnixSockets": ["/var/run/docker.sock"],
                 "allowLocalBinding": True
-            }
+            },
+            "filesystem": {"denyRead": ["~/.ssh"]},
         }
         ```
     """
 
     enabled: bool
+    failIfUnavailable: bool
     autoAllowBashIfSandboxed: bool
     excludedCommands: list[str]
     allowUnsandboxedCommands: bool
     network: SandboxNetworkConfig
+    filesystem: SandboxFilesystemConfig
+    credentials: SandboxCredentialsConfig
     ignoreViolations: SandboxIgnoreViolations
     enableWeakerNestedSandbox: bool
+    enableWeakerNetworkIsolation: bool
+    allowAppleEvents: bool
+    ripgrep: SandboxRipgrepConfig
 
 
 # Content block types
@@ -1811,11 +2004,12 @@ class ResultMessage:
     message taken in while it was running.
 
     Covers only messages sent as dicts with a top-level ``uuid`` string; prompts
-    passed as a plain string have none. Use a new uuid for every message, as the
-    CLI can skip one whose uuid it has already seen. ``None`` when the turn took
-    in no such message, or on older CLIs. Set on error results too, so check
-    ``terminal_reason`` and ``is_error`` before treating the message as
-    answered. Mirrors the TypeScript SDK's
+    passed as a plain string have none, unless
+    :attr:`ClaudeAgentOptions.wait_for_background_agents` is on. Use a new uuid
+    for every message, as the CLI can skip one whose uuid it has already seen.
+    ``None`` when the turn took in no such message, or on older CLIs. Set on
+    error results too, so check ``terminal_reason`` and ``is_error`` before
+    treating the message as answered. Mirrors the TypeScript SDK's
     ``SDKResultMessage.user_message_uuid``."""
     user_message_uuids: list[str] | None = None
     """``uuid`` of every user message this turn took in, in order: those that
@@ -1910,11 +2104,11 @@ class ConversationResetMessage:
     Attributes:
         new_conversation_id: Opaque identifier for the fresh conversation, for
             UIs to key an empty transcript on (and discard any cached session
-            title). This is *not* the ``session_id`` of subsequent messages —
-            read that from the next message.
+            title). This is *not* the new ``session_id``: read that from the next
+            :class:`ResultMessage`.
         uuid: Unique ID of this message.
-        session_id: ID of the session that was reset (the outgoing session;
-            messages after the reset carry a new ``session_id``).
+        session_id: ID of the session that was reset. Messages that arrive right
+            after this one can still carry it.
     """
 
     new_conversation_id: str
@@ -2387,32 +2581,6 @@ def _warn_if_can_use_tool_shadowed(options: "ClaudeAgentOptions") -> None:
         warnings.warn(message, CanUseToolShadowedWarning, stacklevel=2)
 
 
-def _configure_can_use_tool(options: "ClaudeAgentOptions") -> "ClaudeAgentOptions":
-    """Validate ``can_use_tool`` and route permission prompts over stdio.
-
-    Shared by ``query()`` and ``ClaudeSDKClient.connect()`` so both entry
-    points enforce the same rules. Returns ``options`` unchanged when no
-    callback is set; otherwise checks it is not combined with
-    ``permission_prompt_tool_name``, emits the shadowing advisory, and returns
-    a copy with ``permission_prompt_tool_name="stdio"`` so the CLI sends
-    permission requests over the control protocol.
-
-    Raises:
-        ValueError: If both ``can_use_tool`` and ``permission_prompt_tool_name``
-            are set.
-    """
-    if not options.can_use_tool:
-        return options
-    # canUseTool and permission_prompt_tool_name are mutually exclusive
-    if options.permission_prompt_tool_name:
-        raise ValueError(
-            "can_use_tool callback cannot be used with permission_prompt_tool_name. "
-            "Please use one or the other."
-        )
-    _warn_if_can_use_tool_shadowed(options)
-    return replace(options, permission_prompt_tool_name="stdio")
-
-
 def _hooks_to_internal_format(
     hooks: "dict[HookEvent, list[HookMatcher]]",
 ) -> dict[str, list[dict[str, Any]]]:
@@ -2444,8 +2612,7 @@ class ClaudeAgentOptions:
     - ``[]`` (empty list) — Disable all built-in tools.
     - ``{"type": "preset", "preset": "claude_code"}`` — Use all default Claude Code tools.
 
-    To restrict which tools the model may call without being prompted, use
-    ``allowed_tools`` instead.
+    To skip the permission prompt for some tools, use ``allowed_tools``.
     """
 
     allowed_tools: list[str] = field(default_factory=list)
@@ -2572,7 +2739,8 @@ class ClaudeAgentOptions:
     """Path to an additional settings JSON file to load, or an inline JSON string.
 
     Without ``sandbox``, the value is passed as-is to the ``--settings`` CLI
-    flag. When ``sandbox`` is also set, the settings are merged with the sandbox
+    flag (a relative path that begins with "-" is passed as "./<path>", the
+    same file). When ``sandbox`` is also set, the settings are merged with the sandbox
     settings and passed as one JSON string: an inline string is parsed
     directly, and a path is read from disk, relative to ``cwd`` when ``cwd`` is
     set. Settings that cannot be loaded raise ``CLIConnectionError``.
@@ -2715,6 +2883,39 @@ class ClaudeAgentOptions:
     an older CLI with this option on. The option is read when the session starts.
     """
 
+    wait_for_background_agents: bool = False
+    """Make ``ClaudeSDKClient.receive_response()`` wait for background sub-agents.
+
+    By default ``receive_response()`` stops at the first ``ResultMessage``.
+    A sub-agent Claude started in the background can still be running then.
+    When it finishes, Claude runs a turn of its own to handle the result, and
+    that turn's messages wait for the next read. If the app calls
+    ``disconnect()`` while the sub-agent is still running, the sub-agent is
+    stopped and its work is lost.
+
+    When true, ``receive_response()`` keeps yielding messages, including
+    those later turns' ``ResultMessage`` objects, until Claude reports that
+    it is idle. The wait ends early if you send another prompt after the
+    answer to yours has arrived. It has no time limit while a background
+    sub-agent or workflow that the SDK saw start is still running. Anything
+    else that keeps Claude busy between turns ends the wait once
+    ``CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`` passes with no new turn
+    starting: milliseconds, read from ``env`` and then the process
+    environment, 10 minutes by default, ``0`` for no limit. That clock stops
+    while Claude waits for your ``can_use_tool`` callback to answer a
+    permission request.
+
+    This does not wait for a background shell command (``Bash`` with
+    ``run_in_background``): Claude Code does not count one as keeping it
+    busy. It needs Claude Code 2.1.284 or later (the bundled version
+    qualifies), and has no effect if ``CLAUDE_CODE_BG_TASKS_REPORT_RUNNING=0``
+    or ``CLAUDE_CODE_SDK_READS_SESSION_STATE=0`` is set; ``receive_response()``
+    then stops at the first result as before. To match results to prompts,
+    every prompt is sent with a ``uuid`` (a non-empty string ``uuid`` you set
+    is kept). ``query()`` ignores this option. The option is read when the
+    session starts.
+    """
+
     fork_session: bool = False
     """When true, resumed sessions fork to a new session ID rather than
     continuing the previous session. Use with ``resume``."""
@@ -2801,11 +3002,31 @@ class ClaudeAgentOptions:
     sandbox: SandboxSettings | None = None
     """Sandbox settings for command execution isolation.
 
-    When enabled, commands execute in a sandboxed environment that restricts
-    filesystem and network access. Tool-level filesystem and network
-    restrictions are configured via permission rules (Read/Edit for
-    filesystem, WebFetch for network); the ``network`` key here configures
-    the sandbox's own network isolation. See :class:`SandboxSettings`.
+    When enabled, Bash commands run in a sandbox that limits what they can
+    read, write and reach; the ``filesystem``, ``network`` and
+    ``credentials`` keys set those limits. Claude Code's own tools, such as
+    Read, Edit and WebFetch, follow permission rules instead. See
+    :class:`SandboxSettings`.
+
+    When ``settings`` also has a ``sandbox`` block, this option is merged
+    over it key by key: a key set here replaces the value from ``settings``,
+    and keys left out or set to ``None`` keep it. The lists
+    ``filesystem.denyRead``, ``filesystem.denyWrite``,
+    ``network.deniedDomains``, ``credentials.files`` and
+    ``credentials.envVars`` are combined instead, and ``ripgrep`` and
+    ``network.tlsTerminate`` are replaced whole. Some values from
+    ``settings`` are dropped when this option would otherwise lose its
+    effect: ``filesystem.disabled: true``, when this option sets
+    ``filesystem`` or any ``credentials.files`` entry but not
+    ``filesystem.disabled``; and ``network.httpProxyPort`` or
+    ``network.socksProxyPort``, when this option sets
+    ``network.allowedDomains`` (even an empty list), a non-empty
+    ``network.deniedDomains`` or ``network.strictAllowlist: true``, but
+    not that port.
+
+    With this option set, ``extra_args["settings"]`` is used in place of
+    ``settings`` when ``settings`` is unset, and is never sent as a second
+    ``--settings`` flag, which would replace the merged value.
 
     See https://docs.anthropic.com/en/docs/claude-code/settings#sandbox-settings.
     """
@@ -2922,6 +3143,24 @@ class ClaudeAgentOptions:
     a CLI other than the bundled one, whose version is unknown until it starts.
     """
 
+    ask_when_auto_mode_cannot_check: bool = False
+    """Ask ``can_use_tool`` about tool calls that auto mode cannot check.
+
+    Where auto mode's safety check isn't available, such as behind a gateway
+    that drops it, the CLI refuses the calls that need it. When true, it sends
+    them to ``can_use_tool`` instead, with
+    ``ToolPermissionContext.auto_mode_unchecked`` set.
+
+    Turn this on only if a person answers ``can_use_tool``: a callback that
+    allows everything would run those calls with no check. Calls stay refused
+    when the check fails or times out, and under auto mode deny rules. Has no
+    effect without ``can_use_tool``. Matches the TypeScript SDK's
+    ``askWhenAutoModeCannotCheck``.
+
+    Requires Claude Code 2.1.339 or later; older versions ignore the field and
+    keep refusing the calls.
+    """
+
 
 # SDK Control Protocol
 class SDKControlInterruptRequest(TypedDict):
@@ -2938,6 +3177,7 @@ class SDKControlPermissionRequest(TypedDict):
     title: NotRequired[str]
     display_name: NotRequired[str]
     description: NotRequired[str]
+    auto_mode_unchecked: NotRequired[bool]
     tool_use_id: str
     agent_id: NotRequired[str]
 
@@ -2950,10 +3190,17 @@ class SDKControlInitializeRequest(TypedDict):
     systemPromptSnapshot: NotRequired[bool]
     skills: NotRequired[list[str]]
     forwardSubagentText: NotRequired[bool]
+    askWhenAutoModeCannotCheck: NotRequired[bool]
 
 
 class SDKControlSetPermissionModeRequest(TypedDict):
     subtype: Literal["set_permission_mode"]
+    mode: PermissionMode
+
+
+class SDKControlSetPermissionModeResponse(TypedDict):
+    """What ``ClaudeSDKClient.set_permission_mode()`` returns."""
+
     mode: PermissionMode
 
 

@@ -1301,6 +1301,40 @@ class TestReceiveLoopFramePeeling:
 
         anyio.run(run)
 
+    def test_cancel_disconnect_while_reader_finishes_last_flush(self) -> None:
+        async def run() -> None:
+            transport = _ScriptedTransport([])
+            client = ClaudeSDKClient(transport=transport)
+            writing, resume = asyncio.Event(), asyncio.Event()
+
+            async def flush() -> None:
+                writing.set()
+                await resume.wait()
+
+            with anyio.fail_after(3):
+                await client.connect()
+                query = client._query
+                assert query is not None and query._read_task is not None
+                reader = query._read_task
+                query._transcript_mirror_batcher = Mock(close=AsyncMock(), flush=flush)
+                messages = client.receive_messages()
+                pending = asyncio.create_task(anext(messages))
+                closing = asyncio.create_task(client.disconnect())
+                try:
+                    await writing.wait()
+                    closing.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await closing
+                    assert transport.closed
+                finally:
+                    resume.set()
+                await reader.wait()
+                assert query._message_send.statistics().open_send_streams == 0
+                with pytest.raises(StopAsyncIteration):
+                    await pending
+
+        anyio.run(run)
+
     def test_disconnect_cleans_up_after_mirror_cancellation(
         self, tmp_path: Path
     ) -> None:
@@ -1341,8 +1375,12 @@ class TestReceiveLoopFramePeeling:
                 messages = client.receive_messages()
                 assert isinstance(await anext(messages), AssistantMessage)
                 try:
-                    with pytest.raises(asyncio.CancelledError):
-                        await client.disconnect()
+                    with patch.object(
+                        transport, "close", wraps=transport.close
+                    ) as close:
+                        with pytest.raises(asyncio.CancelledError):
+                            await client.disconnect()
+                        close.assert_awaited_once()
                     assert transport.closed
                     assert calls == 1
                     with pytest.raises(CLIConnectionError, match="Not connected"):

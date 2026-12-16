@@ -253,7 +253,9 @@ class TestToolPermissionCallbacks:
             },
         }
 
-        with caplog.at_level("WARNING", logger="claude_agent_sdk._internal.query"):
+        with caplog.at_level(
+            "WARNING", logger="claude_agent_sdk._internal.permissions"
+        ):
             await query._handle_control_request(request)
 
         assert len(transport.written_messages) == 1
@@ -299,6 +301,89 @@ class TestToolPermissionCallbacks:
         response = transport.written_messages[0]
         assert '"behavior": "deny"' in response
         assert '"message": "Security policy violation"' in response
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("result", "expected"),
+        [
+            pytest.param(
+                PermissionResultDeny(),
+                {
+                    "behavior": "deny",
+                    "message": "Permission to use DangerousTool has been denied.",
+                },
+                id="no-message",
+            ),
+            pytest.param(
+                PermissionResultDeny(message=""),
+                {
+                    "behavior": "deny",
+                    "message": "Permission to use DangerousTool has been denied.",
+                },
+                id="empty-message",
+            ),
+            pytest.param(
+                PermissionResultDeny(message=" \n"),
+                {
+                    "behavior": "deny",
+                    "message": "Permission to use DangerousTool has been denied.",
+                },
+                id="whitespace-message",
+            ),
+            pytest.param(
+                PermissionResultDeny(message="Not on this branch"),
+                {"behavior": "deny", "message": "Not on this branch"},
+                id="own-message",
+            ),
+            pytest.param(
+                PermissionResultDeny(interrupt=True),
+                {
+                    "behavior": "deny",
+                    "message": "Permission to use DangerousTool has been denied.",
+                    "interrupt": True,
+                },
+                id="interrupt-no-message",
+            ),
+            pytest.param(
+                PermissionResultDeny(message="Stop here", interrupt=True),
+                {"behavior": "deny", "message": "Stop here", "interrupt": True},
+                id="interrupt-own-message",
+            ),
+        ],
+    )
+    async def test_permission_callback_deny_never_sends_empty_message(
+        self, result: PermissionResultDeny, expected: dict[str, Any]
+    ):
+        async def deny_callback(
+            tool_name: str, input_data: dict, context: ToolPermissionContext
+        ) -> PermissionResultDeny:
+            return result
+
+        transport = MockTransport()
+        query = Query(
+            transport=transport,
+            is_streaming_mode=True,
+            can_use_tool=deny_callback,
+            hooks=None,
+        )
+
+        request = {
+            "type": "control_request",
+            "request_id": "test-deny-message",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "DangerousTool",
+                "input": {"command": "rm -rf /"},
+                "permission_suggestions": [],
+            },
+        }
+
+        await query._handle_control_request(request)
+
+        assert len(transport.written_messages) == 1
+        sent = json.loads(transport.written_messages[0])
+        assert sent["response"]["subtype"] == "success"
+        assert sent["response"]["response"] == expected
 
     @pytest.mark.anyio
     async def test_permission_callback_input_modification(self):
@@ -465,6 +550,55 @@ class TestToolPermissionCallbacks:
         assert received_context.title == "Claude wants to run a Bash command"
         assert received_context.display_name == "Bash"
         assert received_context.description == "rm -rf /tmp/x"
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("wire_fields", "expected"),
+        [
+            ({"auto_mode_unchecked": True}, True),
+            ({}, False),
+            ({"auto_mode_unchecked": None}, False),
+            ({"auto_mode_unchecked": "true"}, False),
+        ],
+    )
+    async def test_permission_callback_receives_auto_mode_unchecked(
+        self, wire_fields: dict, expected: bool
+    ):
+        """auto_mode_unchecked reaches the context, and is False unless the CLI
+        sends true."""
+        received_context = None
+
+        async def capture_callback(
+            tool_name: str, input_data: dict, context: ToolPermissionContext
+        ) -> PermissionResultAllow:
+            nonlocal received_context
+            received_context = context
+            return PermissionResultAllow()
+
+        query = Query(
+            transport=MockTransport(),
+            is_streaming_mode=True,
+            can_use_tool=capture_callback,
+            hooks=None,
+        )
+
+        await query._handle_control_request(
+            {
+                "type": "control_request",
+                "request_id": "test-unchecked",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": {"command": "ls"},
+                    "permission_suggestions": [],
+                    "tool_use_id": "toolu_01GHI789",
+                    **wire_fields,
+                },
+            }
+        )
+
+        assert received_context is not None
+        assert received_context.auto_mode_unchecked is expected
 
     @pytest.mark.anyio
     async def test_callback_exception_handling(self):

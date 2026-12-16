@@ -598,7 +598,9 @@ def _parse_fork_transcript(
     transcript: list[dict[str, Any]] = []
     content_replacements: list[Any] = []
 
-    for line in content.decode("utf-8", errors="replace").splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which can
+    # stand unescaped inside a message.
+    for line in content.decode("utf-8", errors="replace").split("\n"):
         line = line.strip()
         if not line:
             continue

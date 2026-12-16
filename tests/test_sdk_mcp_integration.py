@@ -15,7 +15,7 @@ import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from itertools import count
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import AsyncMock, Mock
 
 import anyio
@@ -2195,3 +2195,157 @@ class TestTypedDictMcpIntegration:
             first = await client.list_tools("srv")
             second = await client.list_tools("srv")
         assert first == second
+
+
+# Module-level recursive TypedDicts so get_type_hints() can resolve forward refs.
+class _TreeNode(TypedDict):
+    name: str
+    children: list["_TreeNode"]
+
+
+class _LinkedNode(TypedDict, total=False):
+    value: int
+    next: "_LinkedNode | None"
+
+
+class _MutualA(TypedDict, total=False):
+    label: str
+    b: "_MutualB | None"
+
+
+class _MutualB(TypedDict, total=False):
+    count: int
+    a: "_MutualA | None"
+
+
+class TestRecursiveTypedDictSchema:
+    """Regression tests for recursive TypedDict input schemas (#1448)."""
+
+    def test_self_referencing_typeddict_emits_defs_and_validates(self) -> None:
+        import jsonschema
+
+        schema = typeddict_to_json_schema(_TreeNode)
+        assert schema["type"] == "object"
+        assert schema["properties"]["name"] == {"type": "string"}
+        assert schema["properties"]["children"] == {
+            "type": "array",
+            "items": {"$ref": "#/$defs/_TreeNode"},
+        }
+        assert schema["required"] == ["children", "name"]
+        assert "_TreeNode" in schema["$defs"]
+
+        jsonschema.validate(
+            instance={
+                "name": "root",
+                "children": [
+                    {"name": "child", "children": []},
+                ],
+            },
+            schema=schema,
+        )
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(
+                instance={
+                    "name": "root",
+                    "children": [{"name": 123, "children": []}],
+                },
+                schema=schema,
+            )
+
+    def test_optional_self_referencing_typeddict(self) -> None:
+        import jsonschema
+
+        schema = typeddict_to_json_schema(_LinkedNode)
+        assert schema["properties"]["next"] == {"$ref": "#/$defs/_LinkedNode"}
+        assert "_LinkedNode" in schema["$defs"]
+        jsonschema.validate(
+            instance={"value": 1, "next": {"value": 2, "next": {"value": 3}}},
+            schema=schema,
+        )
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(
+                instance={"value": 1, "next": {"value": "bad"}},
+                schema=schema,
+            )
+
+    def test_mutually_recursive_typeddicts(self) -> None:
+        import jsonschema
+
+        schema = typeddict_to_json_schema(_MutualA)
+        assert "_MutualA" in schema["$defs"]
+        assert schema["properties"]["b"]["properties"]["a"] == {
+            "$ref": "#/$defs/_MutualA"
+        }
+
+        jsonschema.validate(
+            instance={
+                "label": "a1",
+                "b": {"count": 1, "a": {"label": "a2", "b": {"count": 2}}},
+            },
+            schema=schema,
+        )
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(
+                instance={
+                    "label": "a1",
+                    "b": {"count": 1, "a": {"label": 999}},
+                },
+                schema=schema,
+            )
+
+    def test_non_recursive_shared_typeddict_omits_defs(self) -> None:
+        class Point(TypedDict):
+            x: int
+            y: int
+
+        class Segment(TypedDict):
+            start: Point
+            end: Point
+
+        schema = typeddict_to_json_schema(Segment)
+        assert "$defs" not in schema
+        assert schema["properties"]["start"]["properties"]["x"] == {"type": "integer"}
+        assert schema["properties"]["end"]["properties"]["y"] == {"type": "integer"}
+
+    @pytest.mark.anyio
+    async def test_recursive_typeddict_in_mcp_server_and_dict_schema(self) -> None:
+        @tool("walk", "Walk a tree", _TreeNode)
+        async def walk(args: dict[str, Any]) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": args["name"]}]}
+
+        @tool("wrap", "Wrap a tree", {"tree": _TreeNode})
+        async def wrap(args: dict[str, Any]) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": args["tree"]["name"]}]}
+
+        config = create_sdk_mcp_server(name="trees", tools=[walk, wrap])
+        async with connected(config) as client:
+            listed = {t["name"]: t for t in await client.list_tools("srv")}
+            assert "_TreeNode" in listed["walk"]["inputSchema"]["$defs"]
+            assert "_TreeNode" in listed["wrap"]["inputSchema"]["$defs"]
+
+            ok = await client.call_tool(
+                "srv",
+                "walk",
+                {"name": "root", "children": [{"name": "leaf", "children": []}]},
+            )
+            assert texts(ok) == ["root"]
+
+            wrapped_ok = await client.call_tool(
+                "srv",
+                "wrap",
+                {
+                    "tree": {
+                        "name": "root",
+                        "children": [{"name": "leaf", "children": []}],
+                    }
+                },
+            )
+            assert texts(wrapped_ok) == ["root"]
+
+            bad = await client.call_tool(
+                "srv",
+                "walk",
+                {"name": "root", "children": [{"name": 42, "children": []}]},
+            )
+            assert bad.get("isError") is True
+            assert "Input validation error" in texts(bad)[0]

@@ -743,6 +743,70 @@ class TestDeleteSessionViaStore:
 
 
 class TestForkSessionViaStore:
+    async def test_prompt_named_tool_result_is_plain_text(self) -> None:
+        store = InMemorySessionStore()
+        sid = str(uuid_mod.uuid4())
+        user = _user("tool_result", str(uuid_mod.uuid4()), None, sid)
+        await store.append(
+            {"project_key": PROJECT_KEY, "session_id": sid},
+            [user],  # type: ignore[list-item]
+        )
+        result = await fork_session_via_store(store, sid, directory=DIR)
+        forked = store.get_entries(
+            {"project_key": PROJECT_KEY, "session_id": result.session_id}
+        )
+        assert forked[-1]["customTitle"] == "tool_result (fork)"
+
+    async def test_isolates_nested_content_without_json(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = InMemorySessionStore()
+        sid = str(uuid_mod.uuid4())
+        await _seed_chain(store, sid, n=1)
+        source = store.get_entries({"project_key": PROJECT_KEY, "session_id": sid})
+
+        # Neither the transform nor the in-memory store needs JSON serialization.
+        monkeypatch.setattr("claude_agent_sdk._internal.session_mutations.json", None)
+        result = await fork_session_via_store(store, sid, directory=DIR)
+        forked = store.get_entries(
+            {"project_key": PROJECT_KEY, "session_id": result.session_id}
+        )
+        forked[1]["message"]["content"][0]["text"] = "changed"
+        assert source[1]["message"]["content"][0]["text"] == "reply 0"
+
+    async def test_deep_json_tool_input(self) -> None:
+        # A JSON tree accepted by the store can exceed deepcopy's recursion limit.
+        store = InMemorySessionStore()
+        sid = str(uuid_mod.uuid4())
+        uid = str(uuid_mod.uuid4())
+        root = _user("Inspect the tree", uid, None, sid)
+        reply = _assistant("", str(uuid_mod.uuid4()), uid, sid)
+        tree: Any = {"value": "leaf"}
+        for _ in range(520):
+            tree = [tree]
+        reply["message"]["content"] = [
+            {
+                "type": "tool_use",
+                "name": "inspect",
+                "id": "tool_1",
+                "input": {"tree": tree},
+            }
+        ]
+        await store.append(
+            {"project_key": PROJECT_KEY, "session_id": sid},
+            [root, reply],  # type: ignore[list-item]
+        )
+        result = await fork_session_via_store(store, sid, directory=DIR)
+        forked = store.get_entries(
+            {"project_key": PROJECT_KEY, "session_id": result.session_id}
+        )
+        copied = forked[1]["message"]["content"][0]["input"]["tree"]
+        for _ in range(520):
+            assert copied is not tree
+            copied, tree = copied[0], tree[0]
+        copied["value"] = "changed"
+        assert tree["value"] == "leaf"
+
     async def test_round_trips_with_new_uuids(self) -> None:
         store = InMemorySessionStore()
         sid = str(uuid_mod.uuid4())

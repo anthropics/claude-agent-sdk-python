@@ -94,6 +94,213 @@ options = ClaudeAgentOptions(
 
 Requires Claude Code CLI 2.1.257 or later. Before 2.1.265, a session with an `append` or custom prompt recorded it only when `snapshot` was True. See [Modifying system prompts](https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts#change-the-prompt-of-an-existing-session) for details.
 
+## Subscription-only credentials (OAuth token)
+
+A personal agent can bill a Claude subscription instead of an API key by
+setting `CLAUDE_CODE_OAUTH_TOKEN` to a token from `claude setup-token`. That
+token needs a Pro, Max, Ultra, Team, or Enterprise plan. Setting it is not
+enough to select it: Claude Code resolves credentials in a fixed order, and an
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `apiKeyHelper` credential, saved
+Console key, profile, or cloud-provider selection outranks the OAuth token. In
+non-interactive runs an `ANTHROPIC_API_KEY` is always used when present, even
+if the token is set.
+
+This section shows a supported route that removes the fallbacks, then verifies
+before the first model request that the selected route is the subscription
+OAuth one.
+
+> This route is for an agent that runs on the operator's own subscription.
+> Anthropic does not allow third-party products to offer claude.ai login, and
+> the Agent SDK quickstart directs products and services to API-key auth.
+
+### Remove every credential that outranks the token
+
+`ClaudeAgentOptions.env` is merged over `os.environ`, so it can override a
+variable but cannot remove one. Remove the fallbacks from the process before
+the CLI starts, keep the OAuth token in the child environment, and point
+`CLAUDE_CONFIG_DIR` at an empty directory so no saved `/login` credential or
+`apiKeyHelper` is found. `setting_sources=[]` skips the user, project, and
+local settings files as well.
+
+```python
+import os
+import tempfile
+
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+
+
+# Credentials that outrank CLAUDE_CODE_OAUTH_TOKEN, plus provider selectors.
+DISALLOWED_ENV = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+)
+
+
+class CredentialRouteError(RuntimeError):
+    """The session is not on the subscription OAuth route."""
+
+
+def subscription_options(token: str) -> ClaudeAgentOptions:
+    for name in DISALLOWED_ENV:
+        os.environ.pop(name, None)
+    return ClaudeAgentOptions(
+        env={
+            "CLAUDE_CODE_OAUTH_TOKEN": token,
+            # Empty directory: no saved login, settings, or apiKeyHelper.
+            "CLAUDE_CONFIG_DIR": tempfile.mkdtemp(prefix="claude-subscription-"),
+        },
+        setting_sources=[],
+    )
+```
+
+If the process hosts other sessions, start it with a pre-cleaned environment
+instead of mutating `os.environ`, and do not pass `--bare` (via
+`extra_args`): bare mode does not read `CLAUDE_CODE_OAUTH_TOKEN`.
+
+### Verify the route before inference
+
+`connect()` starts the CLI and sends only the control-protocol `initialize`
+request; it sends no prompt. `get_server_info()` returns that response
+unchanged, including an `account` object on current CLIs. Check it before you
+send anything, and raise instead of prompting when a value is missing or
+unrecognized:
+
+```python
+def require_subscription_route(server_info: dict | None) -> dict:
+    """Fail closed unless the CLI reports claude.ai OAuth, first party."""
+    account = (server_info or {}).get("account")
+    if not isinstance(account, dict):
+        raise CredentialRouteError("CLI reported no account metadata")
+    provider = account.get("apiProvider")
+    if provider not in (None, "firstParty"):
+        raise CredentialRouteError(f"API provider is {provider!r}")
+    if account.get("apiKeySource") not in (None, "none"):
+        raise CredentialRouteError(
+            f"API key credential in use: {account['apiKeySource']!r}"
+        )
+    if account.get("tokenSource") != "CLAUDE_CODE_OAUTH_TOKEN":
+        raise CredentialRouteError(
+            "token source is "
+            f"{account.get('tokenSource')!r}, not 'CLAUDE_CODE_OAUTH_TOKEN'"
+        )
+    return account  # subscriptionType may be absent; do not require it
+
+
+async def run(token: str, prompt: str) -> None:
+    async with ClaudeSDKClient(subscription_options(token)) as client:
+        require_subscription_route(await client.get_server_info())
+        # No prompt has been sent yet; only now is the route trusted.
+        await client.query(prompt)
+        async for message in client.receive_response():
+            if isinstance(message, ResultMessage) and message.is_error:
+                raise CredentialRouteError(message.result or "request failed")
+```
+
+What each observation establishes:
+
+| Observation | Reported values | What it establishes |
+| --- | --- | --- |
+| `account["tokenSource"]` | `"CLAUDE_CODE_OAUTH_TOKEN"` for this route, `"none"` when no token credential is in use, `"ANTHROPIC_AUTH_TOKEN"` for a bearer token, `"apiKeyHelper"` for a helper; absent in a saved-login test and for a cloud provider | Only `"CLAUDE_CODE_OAUTH_TOKEN"` names the explicit env-token route. Any other value, or a missing one, must fail closed. |
+| `account["apiKeySource"]` | absent when no API key is in use; `"ANTHROPIC_API_KEY"`, `"apiKeyHelper"`, or `"/login managed key"` when one is. The CLI docs also list `"none"`, which these tests did not observe. | Any key source disproves the route. Absent is the normal OAuth case but is also unknown, so the `tokenSource` check carries the decision. With both the token and an API key set, both fields are populated and the key outranks the token. |
+| `account["apiProvider"]` | `"firstParty"` or `"bedrock"` (both observed); other cloud and gateway values per the CLI docs, or absent on older CLIs | claude.ai OAuth billing applies only on `"firstParty"`. A cloud provider omits `tokenSource` and `apiKeySource` entirely, so this is a second gate. |
+| `account["subscriptionType"]` | a plan name such as `"Claude Max"` (observed for a saved login), or absent | Informational only. A `setup-token` env token carries only `user:inference`, so no plan is reported; do not require it. |
+| `SystemMessage.data["apiKeySource"]` (`subtype == "init"`) | the four values documented on `SystemInitData`; `"none"` was observed for this route | A per-turn session observation, not proof of OAuth: `"none"` also covers bearer tokens, profiles, and cloud providers. |
+
+These values were measured against Claude Code 2.1.332. The SDK types
+`tokenSource` and `apiProvider` as open strings, so re-check them on the CLI
+version you pin instead of treating the table as a permanent guarantee.
+
+### What a rejected token looks like
+
+With the environment scrubbed and `CLAUDE_CONFIG_DIR` empty, a rejected token
+cannot silently continue on another credential: there is no second credential
+to use. Measured on 2.1.332 with fabricated invalid tokens, the turn ends after
+one request:
+
+- `receive_response()` yields a `ResultMessage` with `is_error=True` and
+  `api_error_status=401`; `result` describes the failure, for example
+  `"Failed to authenticate. API Error: 401 OAuth access token is invalid."`.
+- No exception is raised and no assistant text is produced.
+- `subtype` is still `"success"`, so check `is_error` rather than `subtype`.
+- The `system/init` message for that session reported
+  `apiKeySource: "none"`.
+
+This shows the isolated route fails instead of producing a successful result.
+It does not show whether the CLI would retry with another credential if one
+were present, which is why the environment and config-directory isolation
+matter. A genuinely expired or revoked token could not be minted here; the
+server rejects an invalid one with the same 401 class.
+
+These are configuration observations the CLI computes when it starts, not
+validated credentials. An expired or revoked token still reports the same
+`tokenSource`, and no request has been made, so the field says which
+credential was selected, not that it works. A result's estimated cost is also
+not evidence of the billing route. Missing metadata is unknown, never safe:
+fail closed in that case too. For example, to cross-check the init frame on
+every turn:
+
+```python
+from claude_agent_sdk import SystemMessage
+
+if isinstance(message, SystemMessage) and message.subtype == "init":
+    if message.data.get("apiKeySource") not in (None, "none"):
+        raise CredentialRouteError("session switched to an API key")
+```
+
+### Make the CLI refuse fallbacks
+
+The check above gates your first request. `forceLoginMethod` passed through
+`ClaudeAgentOptions.settings` is not an enforcement layer: measured on CLI
+2.1.332, a session with `forceLoginMethod: "claudeai"` still started and
+reported `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `apiKeyHelper`
+sources. The OAuth-token route also started unchanged under the same setting.
+
+To have the CLI itself refuse a fallback, including one caused by a credential
+that expires later, deploy managed settings (an administrator-controlled
+source) with:
+
+```json
+{
+  "forceLoginMethod": "claudeai",
+  "allowedProviders": ["anthropic"]
+}
+```
+
+Per the CLI documentation, managed `forceLoginMethod` blocks
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `apiKeyHelper`, and a saved
+Console API key at startup, and restricts the session to a claude.ai account
+credential; it applies to the Agent SDK on Claude Code v2.1.212 or later. It
+does not block a cloud provider: measured on 2.1.332, a Bedrock session started
+with the setting present and reported `apiProvider: "bedrock"`. Managed
+`allowedProviders` blocks Bedrock, Vertex, Foundry, Claude Platform on AWS,
+Mantle, gateways, and custom endpoints, and requires Claude Code v2.1.285 or
+later.
+
+Managed settings could not be deployed in this environment, so the blocking
+behavior above is taken from the CLI documentation rather than measured here.
+What was measured is that the flag-layer `--settings` value does not enforce
+it.
+
+### Version requirements
+
+- `get_server_info()` returns the initialize response as the CLI sends it, so
+  `account` is available whenever the CLI reports it. It was present on Claude
+  Code 2.1.332, including with no credential at all; confirm it on the CLI you
+  pin. The SDK does not type the object, so read it with `.get()` and fail
+  closed when it is missing.
+- `forceLoginMethod` applies to Agent SDK sessions on Claude Code 2.1.212+.
+- `allowedProviders` requires Claude Code 2.1.285+.
+- Do not combine this route with `--bare`: bare mode does not read
+  `CLAUDE_CODE_OAUTH_TOKEN`.
+
 ## ClaudeSDKClient
 
 `ClaudeSDKClient` supports bidirectional, interactive conversations with Claude

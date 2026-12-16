@@ -598,6 +598,52 @@ class TestSubprocessCLITransport:
 
         anyio.run(_test)
 
+    @pytest.mark.skipif(os.name == "nt", reason="relies on a #! line")
+    @pytest.mark.parametrize(
+        ("exists", "message"),
+        [(True, "exists at .* but failed to launch"), (False, "not found at")],
+    )
+    def test_connect_says_whether_the_cli_file_exists(self, tmp_path, exists, message):
+        cli = tmp_path / "claude"
+        if exists:
+            cli.write_text("#!/no/such/interpreter\n")
+            cli.chmod(0o755)
+
+        async def _test():
+            transport = SubprocessCLITransport(
+                prompt="test", options=ClaudeAgentOptions(cli_path=cli)
+            )
+            with pytest.raises(CLINotFoundError, match=message):
+                await transport.connect()
+
+        anyio.run(_test)
+
+    def test_connect_passes_on_why_windows_could_not_launch_the_cli(self, tmp_path):
+        """Windows also raises FileNotFoundError for a command line that is too long."""
+        cli = tmp_path / "claude.exe"
+        cli.touch()
+
+        async def _test():
+            transport = SubprocessCLITransport(
+                prompt="test", options=ClaudeAgentOptions(cli_path=cli)
+            )
+            with (
+                patch(
+                    "claude_agent_sdk._internal.transport.subprocess_cli.platform.system",
+                    return_value="Windows",
+                ),
+                patch(
+                    "anyio.open_process",
+                    side_effect=FileNotFoundError(2, "The filename is too long"),
+                ),
+                pytest.raises(
+                    CLINotFoundError, match="failed to launch.*filename is too long"
+                ),
+            ):
+                await transport.connect()
+
+        anyio.run(_test)
+
     def test_build_command_with_settings_file(self):
         """Test building CLI command with settings as file path."""
         transport = SubprocessCLITransport(

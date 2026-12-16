@@ -864,8 +864,6 @@ class TestParityWithLiteParse:
         )
 
         assert incremental is not None and batch is not None
-        # file_size is a byte count only meaningful for the JSONL path.
-        batch.file_size = None
         assert incremental == batch
 
     def test_parity_first_prompt_only(self) -> None:
@@ -881,5 +879,4 @@ class TestParityWithLiteParse:
             sid, _jsonl_to_lite(jsonl, folded["mtime"]), "/w"
         )
         assert incremental is not None and batch is not None
-        batch.file_size = None
         assert incremental == batch

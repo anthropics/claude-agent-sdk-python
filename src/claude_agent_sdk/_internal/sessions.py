@@ -414,7 +414,7 @@ class _LiteSessionFile:
 
     __slots__ = ("mtime", "size", "head", "tail")
 
-    def __init__(self, mtime: int, size: int, head: str, tail: str) -> None:
+    def __init__(self, mtime: int, size: int | None, head: str, tail: str) -> None:
         self.mtime = mtime
         self.size = size
         self.head = head
@@ -1803,11 +1803,10 @@ def _entries_to_jsonl(entries: list[Any]) -> str:
 
 
 def _jsonl_to_lite(jsonl: str, mtime: int) -> _LiteSessionFile:
-    """Build the head/tail/size lite shape from an in-memory JSONL string.
+    """Read byte-equivalent head/tail windows from a store's in-memory JSONL.
 
-    Matches ``_read_session_lite``'s byte semantics so the store path exposes
-    the same slice to ``_parse_session_info_from_lite`` as the disk path
-    would for the same transcript.
+    The serialized buffer has no on-disk file size; report it as ``None``,
+    just like the store's incremental summary path.
     """
     buf = jsonl.encode("utf-8")
     size = len(buf)
@@ -1817,7 +1816,7 @@ def _jsonl_to_lite(jsonl: str, mtime: int) -> _LiteSessionFile:
         if size > LITE_READ_BUF_SIZE
         else head
     )
-    return _LiteSessionFile(mtime=mtime, size=size, head=head, tail=tail)
+    return _LiteSessionFile(mtime=mtime, size=None, head=head, tail=tail)
 
 
 def _mtime_from_jsonl_tail(jsonl: str) -> int:

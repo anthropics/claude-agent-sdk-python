@@ -189,6 +189,7 @@ class TestListSessionsFromStore:
         page = await list_sessions_from_store(store, directory=DIR, limit=5)
         assert len(page) == 5
         assert {s.session_id for s in page} == set(valid_sids)
+        assert all(s.file_size is None for s in page)
 
         page2 = await list_sessions_from_store(store, directory=DIR, limit=5, offset=2)
         assert len(page2) == 3
@@ -303,6 +304,7 @@ class TestGetSessionInfoFromStore:
         assert info is not None
         assert info.session_id == sid
         assert info.summary == "prompt 0"
+        assert info.file_size is None
         # created_at parsed from first entry's timestamp.
         assert info.created_at is not None
 

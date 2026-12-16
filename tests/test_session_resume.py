@@ -356,6 +356,7 @@ class TestHappyPath:
             "apiKeyHelper": "/bin/print-key",
             "enabledPlugins": {"p@m": True},
             "extraKnownMarketplaces": {"m": {"source": "github", "repo": "o/r"}},
+            "additionalMarketplaces": {"n": {"source": "github", "repo": "o/s"}},
             "env": {"CLAUDE_CONFIG_DIR": "/elsewhere", "KEEP": "1"},
             "permissions": {"allow": ["Bash(ls)"]},
         }

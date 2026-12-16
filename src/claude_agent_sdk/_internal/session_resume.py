@@ -409,7 +409,11 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
 # User-settings keys that only misbehave under the redirected CLAUDE_CONFIG_DIR:
 # plugin declarations reconcile against the always-empty tmp_base/plugins cache
 # and would network-install each declared marketplace on every resume.
-_RESUME_SETTINGS_STRIPPED_KEYS = ("enabledPlugins", "extraKnownMarketplaces")
+_RESUME_SETTINGS_STRIPPED_KEYS = (
+    "enabledPlugins",
+    "extraKnownMarketplaces",
+    "additionalMarketplaces",  # the CLI's alias of extraKnownMarketplaces
+)
 
 
 def _strip_settings_for_resume(content: bytes) -> bytes:

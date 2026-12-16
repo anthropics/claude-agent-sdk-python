@@ -9,6 +9,7 @@ import anyio
 
 from . import Transport
 from ._errors import CLIConnectionError
+from ._internal.permissions import configure_can_use_tool
 
 if TYPE_CHECKING:
     from ._internal.query import Query
@@ -21,7 +22,6 @@ from .types import (
     PermissionMode,
     ResultMessage,
     SDKControlSetPermissionModeResponse,
-    _configure_can_use_tool,
     _hooks_to_internal_format,
     _serialize_agents,
 )
@@ -164,7 +164,7 @@ class ClaudeSDKClient:
         from ._internal.transport.subprocess_cli import SubprocessCLITransport
 
         # Validate and configure permission settings (matching TypeScript SDK logic)
-        options = _configure_can_use_tool(self.options)
+        options = configure_can_use_tool(self.options)
 
         if self._materialized is not None:
             options = apply_materialized_options(options, self._materialized)
@@ -820,6 +820,9 @@ class ClaudeSDKClient:
         writing a reply, or waiting on background work), it is stopped, that
         work is lost, and a warning is logged. To let background sub-agents
         finish first, see ``ClaudeAgentOptions.wait_for_background_agents``.
+
+        Claude Code is stopped even if this call is cancelled. The cancellation
+        can then take about 10 seconds; cancelling again stops it at once.
 
         A loop still reading messages ends without an error. Messages that it
         has not read yet are dropped.

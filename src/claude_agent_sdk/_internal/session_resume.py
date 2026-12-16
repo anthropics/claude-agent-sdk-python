@@ -442,22 +442,31 @@ def _strip_settings_for_resume(content: bytes) -> bytes:
 
 
 def _write_redacted_credentials(creds_json: str | None, dst: Path) -> None:
-    """Write ``creds_json`` with ``claudeAiOauth.refreshToken`` removed.
+    """Write ``creds_json`` with refresh tokens and chat history grants removed.
 
     This copy is for CLIs that predate ``CLAUDE_SECURESTORAGE_CONFIG_DIR``. If
     one refreshed, the single-use refresh token would be consumed server-side
     and the new tokens written to a location the parent never reads back —
     leaving the parent's stored creds revoked. With no ``refreshToken``, the
-    subprocess's refresh check short-circuits.
+    subprocess's refresh check short-circuits. ``claudeAiOauth`` and
+    ``hybridOauth`` both carry a refresh token; ``chatHistoryOauth`` is
+    dropped entirely, matching the TypeScript SDK's resume path.
     """
     if creds_json is None:
         return
     out = creds_json
     try:
         data = json.loads(creds_json)
-        oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
-        if isinstance(oauth, dict) and "refreshToken" in oauth:
-            del oauth["refreshToken"]
+        changed = False
+        for key in ("claudeAiOauth", "hybridOauth"):
+            oauth = data.get(key) if isinstance(data, dict) else None
+            if isinstance(oauth, dict) and "refreshToken" in oauth:
+                del oauth["refreshToken"]
+                changed = True
+        if isinstance(data, dict) and "chatHistoryOauth" in data:
+            del data["chatHistoryOauth"]
+            changed = True
+        if changed:
             out = json.dumps(data)
     except (json.JSONDecodeError, ValueError):
         # Unparseable — write through; subprocess will fail to parse it too.

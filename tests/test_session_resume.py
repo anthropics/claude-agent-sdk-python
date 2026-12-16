@@ -188,6 +188,44 @@ class TestHappyPath:
         await m.cleanup()
 
     @pytest.mark.anyio
+    async def test_hybrid_and_chat_history_oauth_redacted(
+        self, cwd: Path, project_key: str, isolated_home: Path
+    ) -> None:
+        # claudeAiOauth and hybridOauth both carry a refreshToken; only
+        # claudeAiOauth's was stripped before this fix. chatHistoryOauth
+        # should be dropped entirely, matching the TypeScript SDK.
+        config = isolated_home / ".claude"
+        config.mkdir()
+        (config / ".credentials.json").write_text(
+            json.dumps(
+                {
+                    "claudeAiOauth": {"accessToken": "at-main", "refreshToken": "rt-main"},
+                    "hybridOauth": {"accessToken": "at-hybrid", "refreshToken": "rt-hybrid"},
+                    "chatHistoryOauth": {"accessToken": "at-chat", "refreshToken": "rt-chat"},
+                }
+            )
+        )
+
+        store = InMemorySessionStore()
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID},
+            [{"type": "user", "uuid": "u1"}],
+        )
+
+        opts = ClaudeAgentOptions(cwd=cwd, session_store=store, resume=SESSION_ID)
+        m = await materialize_resume_session(opts)
+        assert m is not None
+
+        creds = json.loads((m.config_dir / ".credentials.json").read_text())
+        assert creds["claudeAiOauth"]["accessToken"] == "at-main"
+        assert "refreshToken" not in creds["claudeAiOauth"]
+        assert creds["hybridOauth"]["accessToken"] == "at-hybrid"
+        assert "refreshToken" not in creds["hybridOauth"]
+        assert "chatHistoryOauth" not in creds
+
+        await m.cleanup()
+
+    @pytest.mark.anyio
     async def test_credentials_from_caller_config_dir_env(
         self, cwd: Path, project_key: str, tmp_path: Path
     ) -> None:

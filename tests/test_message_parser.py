@@ -1,5 +1,7 @@
 """Tests for message parser error handling."""
 
+import typing
+
 import pytest
 
 from claude_agent_sdk._errors import MessageParseError
@@ -261,6 +263,34 @@ class TestMessageParser:
         assert isinstance(message, UserMessage)
         assert message.content == "Simple string content"
         assert message.tool_use_result == tool_result_data
+
+    def test_parse_user_message_with_error_string_tool_use_result(self):
+        """A failed or denied tool call carries a plain error string.
+
+        The CLI sends e.g. ``"Error: <deny message>"`` for a permission
+        denial; the annotation must admit ``str`` so type checkers make
+        callers narrow before treating the value as a dict.
+        """
+        data = {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_01",
+                        "content": "<tool_use_error>Denied</tool_use_error>",
+                        "is_error": True,
+                    }
+                ]
+            },
+            "tool_use_result": "Error: Denied",
+        }
+        message = parse_message(data)
+        assert isinstance(message, UserMessage)
+        assert message.tool_use_result == "Error: Denied"
+
+        hint = typing.get_type_hints(UserMessage)["tool_use_result"]
+        assert str in typing.get_args(hint)
 
     def test_parse_valid_assistant_message(self):
         """Test parsing a valid assistant message."""

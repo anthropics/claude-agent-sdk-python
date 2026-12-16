@@ -843,6 +843,58 @@ class TestForkSession:
         assert len(fork_msgs) == len(entries)
         assert fork_msgs[0].message["content"] == prompt
 
+    @pytest.mark.parametrize(
+        ("up_to", "remapped"),
+        [(None, True), ("after", True), ("summary", False), ("boundary", False)],
+    )
+    def test_fork_remaps_messages_kept_by_compaction(
+        self, claude_config_dir: Path, up_to: str | None, remapped: bool
+    ):
+        """The kept lists use the fork's UUIDs once the fork goes past the summary."""
+        project_dir = _make_project_dir(claude_config_dir, "/proj")
+        sid, file_path, uuids = _make_transcript_session(project_dir, num_turns=1)
+        ids = {name: str(uuid.uuid4()) for name in ("boundary", "summary", "after")}
+
+        def metadata(kept: str, anchor: str) -> dict[str, object]:
+            return {
+                "trigger": "manual",
+                "preservedMessages": {
+                    "anchorUuid": anchor,
+                    "uuids": [kept],
+                    "allUuids": [kept],
+                },
+                "preservedSegment": {
+                    "headUuid": kept,
+                    "anchorUuid": anchor,
+                    "tailUuid": kept,
+                },
+            }
+
+        source_metadata = metadata(uuids[-1], ids["summary"])
+        added = [
+            {
+                "type": "system",
+                "subtype": "compact_boundary",
+                "uuid": ids["boundary"],
+                "parentUuid": None,
+                "compactMetadata": source_metadata,
+            },
+            {"type": "user", "uuid": ids["summary"], "parentUuid": ids["boundary"]},
+            {"type": "user", "uuid": ids["after"], "parentUuid": ids["summary"]},
+        ]
+        with file_path.open("a", encoding="utf-8") as f:
+            f.writelines(json.dumps(entry) + "\n" for entry in added)
+
+        result = fork_session(sid, up_to_message_id=ids[up_to] if up_to else None)
+
+        fork_path = project_dir / f"{result.session_id}.jsonl"
+        forked = [json.loads(line) for line in fork_path.read_text().splitlines()]
+        if remapped:
+            expected = metadata(forked[1]["uuid"], forked[3]["uuid"])
+        else:
+            expected = source_metadata
+        assert forked[2]["compactMetadata"] == expected
+
 
 # ---------------------------------------------------------------------------
 # Long-path fallback — delete_session must resolve the right project directory

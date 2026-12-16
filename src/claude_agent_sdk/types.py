@@ -1620,7 +1620,10 @@ class UserMessage:
     content: str | list[ContentBlock]
     uuid: str | None = None
     parent_tool_use_id: str | None = None
-    tool_use_result: dict[str, Any] | None = None
+    tool_use_result: Any = None
+    """The tool's own result, passed through as the CLI sent it. Often a dict
+    for built-in tools, but it can be a list (MCP tools) or a string (failed or
+    denied calls), so check its type before reading keys."""
     origin: MessageOrigin | None = None
     """Provenance of this message — see :class:`MessageOrigin`. ``None`` when
     the CLI did not attribute it. Populated on injected turns (task

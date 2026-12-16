@@ -1,5 +1,6 @@
 """Subprocess transport implementation using Claude Code CLI."""
 
+import asyncio
 import atexit
 import json
 import logging
@@ -215,6 +216,51 @@ def _kill_active_children() -> None:
 
 
 atexit.register(_kill_active_children)
+
+
+def _warn_stopping(process: Process) -> None:
+    """Say that the CLI is being stopped, since nothing else reports it."""
+    logger.warning(
+        "Claude Code (pid %s) was still running %s seconds "
+        "after its input was closed, so the SDK stopped "
+        "it. Any unfinished work was lost, such as a reply "
+        "in progress, a sub-agent or a background shell "
+        "command. To let background sub-agents finish, "
+        "read query() to the end, or set "
+        "ClaudeAgentOptions(wait_for_background_agents="
+        "True) and read ClaudeSDKClient.receive_response() "
+        "to the end before disconnecting.",
+        process.pid,
+        _EXIT_GRACE_SECONDS,
+    )
+
+
+async def _stop_after_cancel(process: Process) -> None:
+    """Stop the CLI once its close() was cancelled.
+
+    Like close(), this gives the CLI time to finish first. If it is cancelled
+    again, it stops the CLI at once.
+    """
+    stop = process.terminate
+    try:
+        if process.stdin is not None:
+            with suppress(Exception):
+                await process.stdin.aclose()
+        with anyio.move_on_after(_EXIT_GRACE_SECONDS, shield=True):
+            await process.wait()
+        if process.returncode is None:
+            _warn_stopping(process)
+            with suppress(ProcessLookupError):
+                process.terminate()
+            stop = process.kill
+            with anyio.move_on_after(5, shield=True):
+                await process.wait()
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                stop()
+        else:
+            _ACTIVE_CHILDREN.discard(process)
 
 
 # Parentheses and commas are delimiters to the --allowedTools tokenizer;
@@ -1176,6 +1222,17 @@ class SubprocessCLITransport(Transport):
             emit(framer.flush())
 
     async def close(self) -> None:
+        """Close the transport, and stop the CLI even if this is cancelled."""
+        process = self._process
+        try:
+            await self._close()
+        except asyncio.CancelledError:
+            # A raw asyncio cancellation gets past the shield in _close().
+            if process is not None and process.returncode is None:
+                await _stop_after_cancel(process)
+            raise
+
+    async def _close(self) -> None:
         """Close the transport and clean up resources.
 
         The whole body runs inside a shielded cancel scope. Cleanup is
@@ -1195,13 +1252,8 @@ class SubprocessCLITransport(Transport):
         Caveat: an anyio shield only defers cancellation that *originates from
         an anyio cancel scope*. A raw asyncio cancellation (`asyncio.wait_for` /
         `asyncio.timeout` firing, a bare `task.cancel()`, loop shutdown) is
-        still delivered at the next await in here, and the escalation below only
-        catches `TimeoutError` — so it would be skipped. That is a pre-existing
-        limitation of the shield on the asyncio backend rather than something
-        this scope introduces, and it is still strictly better than before: the
-        `finally` keeps a still-running child in `_ACTIVE_CHILDREN` for the
-        atexit reaper instead of dropping it. Making the escalation robust to a
-        foreign `CancelledError` is a follow-up.
+        still delivered at the next await in here, and skips the escalation below.
+        `close()` then stops the CLI.
         """
         if not self._process:
             self._ready = False
@@ -1253,19 +1305,7 @@ class SubprocessCLITransport(Transport):
                         # if it has already exited: wait() can also time out on
                         # a pipe that a child process still holds open.
                         if self._process.returncode is None:
-                            logger.warning(
-                                "Claude Code (pid %s) was still running %s seconds "
-                                "after its input was closed, so the SDK stopped "
-                                "it. Any unfinished work was lost, such as a reply "
-                                "in progress, a sub-agent or a background shell "
-                                "command. To let background sub-agents finish, "
-                                "read query() to the end, or set "
-                                "ClaudeAgentOptions(wait_for_background_agents="
-                                "True) and read ClaudeSDKClient.receive_response() "
-                                "to the end before disconnecting.",
-                                self._process.pid,
-                                _EXIT_GRACE_SECONDS,
-                            )
+                            _warn_stopping(self._process)
                         with suppress(ProcessLookupError):
                             self._process.terminate()
                         try:

@@ -6,10 +6,11 @@ cleanup awaits are cancellable, the terminate/kill escalation is skipped and the
 child is left running -- an orphan that surfaces as `[claude] <defunct>` once
 nothing is left to wait() on it.
 
-Every test here runs under both asyncio and trio (``anyio_backend`` in
-conftest.py): the leak reproduces on both.
+The tests run under both asyncio and trio (``anyio_backend`` in conftest.py): the
+leak reproduces on both. Those for asyncio's own cancellation run under asyncio.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -118,6 +119,107 @@ async def test_close_under_cancellation_still_reaps_child(tmp_path: Path) -> Non
     assert process.returncode is not None
     assert _process_state(pid) == "gone"
     assert process not in _ACTIVE_CHILDREN
+
+
+@pytest.fixture
+def busy_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ClaudeAgentOptions:
+    """A CLI that goes on working after its input ends, and a short grace period."""
+    monkeypatch.setattr(
+        "claude_agent_sdk._internal.transport.subprocess_cli._EXIT_GRACE_SECONDS", 0.5
+    )
+    script = _write_fake_cli(tmp_path)
+    script.write_text(FAKE_CLI + "import time; time.sleep(60)\n")
+    return ClaudeAgentOptions(cli_path=str(script))
+
+
+# The shield doesn't stop these cancellations: they don't come from an anyio scope.
+@posix_only
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_raw_asyncio_cancel_still_stops_the_cli(
+    busy_cli: ClaudeAgentOptions, cancels: int, restore_active_children: None
+) -> None:
+    client = ClaudeSDKClient(busy_cli)
+    await client.connect()
+    transport = client._transport
+    assert isinstance(transport, SubprocessCLITransport)
+    process = transport._process
+    assert process is not None
+
+    closing = asyncio.create_task(client.disconnect())
+    for _ in range(cancels):
+        await asyncio.sleep(0.2)
+        closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    with anyio.fail_after(5):
+        await process.wait()
+    assert _process_state(process.pid) == "gone"
+
+
+@posix_only
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_cancel_before_the_transport_closes_still_stops_the_cli(
+    busy_cli: ClaudeAgentOptions,
+) -> None:
+    client = ClaudeSDKClient(busy_cli)
+    await client.connect()
+    transport = client._transport
+    assert isinstance(transport, SubprocessCLITransport)
+    process = transport._process
+    assert process is not None and client._query is not None
+
+    async def read() -> None:
+        async for _ in client.receive_messages():
+            pass
+
+    reading = asyncio.create_task(read())
+    await asyncio.sleep(0)
+    client._query._transcript_mirror_batcher = MagicMock(
+        close=AsyncMock(side_effect=asyncio.CancelledError), flush=AsyncMock()
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await client.disconnect()
+
+    assert _process_state(process.pid) == "gone"
+    with anyio.fail_after(5):
+        await reading  # ends without an error
+
+
+@posix_only
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_cancel_during_the_last_store_write(
+    busy_cli: ClaudeAgentOptions,
+) -> None:
+    """The write still finishes, and then the message loop ends."""
+    client = ClaudeSDKClient(busy_cli)
+    await client.connect()
+    assert client._query is not None
+
+    async def read() -> None:
+        async for _ in client.receive_messages():
+            pass
+
+    writing, written = asyncio.Event(), asyncio.Event()
+
+    async def flush() -> None:
+        writing.set()
+        await asyncio.sleep(0.2)
+        written.set()
+
+    reading = asyncio.create_task(read())
+    await asyncio.sleep(0)
+    client._query._transcript_mirror_batcher = MagicMock(close=AsyncMock(), flush=flush)
+    closing = asyncio.create_task(client.disconnect())
+    await writing.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    with anyio.fail_after(5):
+        await reading
+    assert written.is_set()
 
 
 @posix_only

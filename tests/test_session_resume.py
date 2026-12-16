@@ -1616,6 +1616,23 @@ def test_secure_storage_dir_points_at_caller_config_dir(
     assert env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") == expected
 
 
+@pytest.mark.parametrize("name_in_options", [True, False])
+def test_project_dir_name_is_blanked(
+    name_in_options: bool,
+    isolated_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "CLAUDE_CODE_PROJECT_DIR_NAME"
+    monkeypatch.delenv(name, raising=False)
+    if not name_in_options:
+        monkeypatch.setenv(name, "pinned")
+    options = ClaudeAgentOptions(env={name: "pinned"} if name_in_options else {})
+    materialized = MaterializedResume(tmp_path, SESSION_ID, AsyncMock())
+
+    assert apply_materialized_options(options, materialized).env[name] == ""
+
+
 # ---------------------------------------------------------------------------
 # MaterializedResume shape
 # ---------------------------------------------------------------------------

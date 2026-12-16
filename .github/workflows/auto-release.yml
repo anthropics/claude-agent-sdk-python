@@ -32,6 +32,7 @@ jobs:
         id: version
         run: |
           CURRENT=$(python -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('src/claude_agent_sdk/_version.py').read()).group(1))")
+          python scripts/update_version.py --check "$CURRENT"
           IFS='.' read -ra PARTS <<< "$CURRENT"
           NEXT="${PARTS[0]}.${PARTS[1]}.$((PARTS[2] + 1))"
           echo "version=$NEXT" >> $GITHUB_OUTPUT

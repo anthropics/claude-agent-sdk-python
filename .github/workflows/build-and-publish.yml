@@ -14,13 +14,34 @@ on:
         default: ''
 
 jobs:
+  # Every other job waits on this one, so an invalid version stops the run before
+  # anything is built.
+  check-version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python scripts/update_version.py --check "$VERSION"
+
   build-wheels:
+    needs: check-version
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -33,7 +54,9 @@ jobs:
         shell: bash
 
       - name: Build wheel with bundled CLI
-        run: python scripts/build_wheel.py --version "${{ inputs.version }}" --skip-sdist --clean --recompress zopfli --no-isolation
+        env:
+          SDK_VERSION: ${{ inputs.version }}
+        run: python scripts/build_wheel.py --version "$SDK_VERSION" --skip-sdist --clean --recompress zopfli --no-isolation
         shell: bash
 
       - uses: actions/upload-artifact@v4

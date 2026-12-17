@@ -13,6 +13,7 @@ import re
 import subprocess
 import time
 import unicodedata
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -273,52 +274,46 @@ def _unescape_json_string(raw: str) -> str:
         return raw
 
 
-def _extract_json_string_field(text: str, key: str) -> str | None:
-    """Extracts a simple JSON string field value without full parsing.
+def _iter_json_string_fields(text: str, key: str) -> Iterator[str]:
+    """Yields each "key":"value" or "key": "value" match in document order.
 
-    Looks for "key":"value" or "key": "value" patterns. Returns the first
-    match, or None if not found.
+    Both spacings are matched in a single scan so that position, not the
+    spacing pattern, decides which value comes first. A value whose closing
+    quote is missing (a truncated line) is skipped.
     """
-    patterns = [f'"{key}":"', f'"{key}": "']
-    for pattern in patterns:
-        idx = text.find(pattern)
-        if idx < 0:
-            continue
-
-        value_start = idx + len(pattern)
+    pattern = re.compile(f'"{re.escape(key)}": ?"')
+    search_from = 0
+    while True:
+        match = pattern.search(text, search_from)
+        if match is None:
+            return
+        value_start = match.end()
         i = value_start
         while i < len(text):
             if text[i] == "\\":
                 i += 2
                 continue
             if text[i] == '"':
-                return _unescape_json_string(text[value_start:i])
+                yield _unescape_json_string(text[value_start:i])
+                break
             i += 1
-    return None
+        search_from = i + 1
+
+
+def _extract_json_string_field(text: str, key: str) -> str | None:
+    """Extracts a simple JSON string field value without full parsing.
+
+    Looks for "key":"value" or "key": "value" patterns. Returns the first
+    match, or None if not found.
+    """
+    return next(_iter_json_string_fields(text, key), None)
 
 
 def _extract_last_json_string_field(text: str, key: str) -> str | None:
     """Like _extract_json_string_field but finds the LAST occurrence."""
-    patterns = [f'"{key}":"', f'"{key}": "']
     last_value: str | None = None
-    for pattern in patterns:
-        search_from = 0
-        while True:
-            idx = text.find(pattern, search_from)
-            if idx < 0:
-                break
-
-            value_start = idx + len(pattern)
-            i = value_start
-            while i < len(text):
-                if text[i] == "\\":
-                    i += 2
-                    continue
-                if text[i] == '"':
-                    last_value = _unescape_json_string(text[value_start:i])
-                    break
-                i += 1
-            search_from = i + 1
+    for value in _iter_json_string_fields(text, key):
+        last_value = value
     return last_value
 
 

@@ -162,7 +162,7 @@ async def materialize_resume_session(
     project_key = project_key_for_directory(options.cwd)
 
     # Resolve the session ID — explicit resume wins; otherwise pick the
-    # most-recently-modified non-sidechain session from the store. Empty
+    # most recently modified resumable session from the store. Empty
     # list_sessions() → fresh session (matches CLI --continue with no history).
     if options.resume is not None:
         # session_id is used as a path component below; reject anything that
@@ -280,14 +280,13 @@ async def _load_candidate(
 async def _resolve_continue_candidate(
     store: SessionStore, project_key: str, timeout_s: float
 ) -> tuple[str, list[Any]] | None:
-    """Pick the most-recently-modified non-sidechain session.
+    """Pick the newest main session, skipping those with only titles and tags.
 
     Sidechain transcripts are mirrored as ordinary top-level keys and often
     have the highest mtime (their append lands after the main session's in
     the same flush). Walk newest→oldest, loading each candidate (the load is
     needed anyway) and skipping sidechains so ``--continue`` resumes the
-    user's conversation, not a subagent's. Matches the CLI's own
-    ``--continue`` filter and ``list_sessions_from_store()``.
+    user's conversation, not a subagent's.
     """
     sessions = await _with_timeout(
         store.list_sessions(project_key),
@@ -302,6 +301,13 @@ async def _resolve_continue_candidate(
             continue
         loaded = await _load_candidate(store, project_key, sid, timeout_s)
         if loaded is None:
+            continue
+        # Renaming or tagging a session can create a store entry before
+        # any messages exist. There is nothing for the CLI to resume yet.
+        if all(
+            isinstance(entry, dict) and entry.get("type") in ("custom-title", "tag")
+            for entry in loaded[1]
+        ):
             continue
         first = loaded[1][0]
         if isinstance(first, dict) and first.get("isSidechain") is True:

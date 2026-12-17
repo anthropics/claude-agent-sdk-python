@@ -21,6 +21,8 @@ from claude_agent_sdk import (
     CLIConnectionError,
     InMemorySessionStore,
     query,
+    rename_session_via_store,
+    tag_session_via_store,
 )
 from claude_agent_sdk._internal.session_resume import (
     MaterializedResume,
@@ -457,6 +459,30 @@ class TestHappyPath:
         assert m is not None
         assert m.resume_session_id == SESSION_ID_2
         await m.cleanup()
+
+    @pytest.mark.anyio
+    async def test_continue_skips_metadata_only_session(
+        self, cwd: Path, project_key: str, isolated_home: Path
+    ) -> None:
+        store = InMemorySessionStore()
+        await rename_session_via_store(store, SESSION_ID, "Chat", directory=str(cwd))
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID},
+            [{"type": "user", "uuid": "first"}],
+        )
+        await tag_session_via_store(store, SESSION_ID, "work", directory=str(cwd))
+        await rename_session_via_store(store, SESSION_ID_2, "Draft", directory=str(cwd))
+        await tag_session_via_store(store, SESSION_ID_2, "later", directory=str(cwd))
+
+        opts = ClaudeAgentOptions(
+            cwd=cwd, session_store=store, continue_conversation=True
+        )
+        m = await materialize_resume_session(opts)
+        assert m is not None
+        try:
+            assert m.resume_session_id == SESSION_ID
+        finally:
+            await m.cleanup()
 
     @pytest.mark.anyio
     async def test_continue_skips_sidechain_sessions(
@@ -1110,14 +1136,22 @@ class TestClientIntegration:
             await client.disconnect()
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("contents", ["empty", "only_sidechains"])
+    @pytest.mark.parametrize(
+        "contents", ["empty", "only_sidechains", "only_tags", "only_title"]
+    )
     async def test_connect_continue_with_nothing_in_store_starts_fresh(
         self, cwd: Path, project_key: str, isolated_home: Path, contents: str
     ) -> None:
         """A store with no session to continue must not fall back to --continue,
         which would pick up a local transcript the store never had."""
         store = InMemorySessionStore()
-        if contents == "only_sidechains":
+        if contents == "only_title":
+            await rename_session_via_store(
+                store, SESSION_ID, "Draft", directory=str(cwd)
+            )
+        elif contents == "only_tags":
+            await tag_session_via_store(store, SESSION_ID, "later", directory=str(cwd))
+        elif contents == "only_sidechains":
             await store.append(
                 {"project_key": project_key, "session_id": str(uuid.uuid4())},
                 [{"type": "user", "isSidechain": True}],

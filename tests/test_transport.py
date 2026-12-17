@@ -326,6 +326,16 @@ class TestSubprocessCLITransport:
         assert flag_value(cmd, "--permission-mode") == "acceptEdits"
         assert flag_value(cmd, "--max-turns") == "5"
 
+    def test_build_command_with_zero_max_turns(self):
+        """Test that max_turns=0 is forwarded to the CLI."""
+        transport = SubprocessCLITransport(
+            prompt="test",
+            options=make_options(max_turns=0),
+        )
+
+        cmd = transport._build_command()
+        assert flag_value(cmd, "--max-turns") == "0"
+
     def test_build_command_with_dont_ask_permission_mode(self):
         """Test building CLI command with dontAsk permission mode."""
         transport = SubprocessCLITransport(

@@ -821,7 +821,7 @@ class SubprocessCLITransport(Transport):
                 _flag_with_value("--allowedTools", ",".join(effective_allowed_tools))
             )
 
-        if self._options.max_turns:
+        if self._options.max_turns is not None:
             cmd.append(_flag_with_value("--max-turns", str(self._options.max_turns)))
 
         if self._options.max_budget_usd is not None:

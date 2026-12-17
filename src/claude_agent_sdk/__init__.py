@@ -4,6 +4,7 @@ import logging
 import sys
 import types as builtin_types
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -470,7 +471,8 @@ def _build_input_schema(tool_def: SdkMcpTool[Any]) -> dict[str, Any]:
             and "properties" in tool_def.input_schema
             and isinstance(tool_def.input_schema["type"], str)
         ):
-            return tool_def.input_schema
+            # Keep tools/list and tools/call in sync if the caller reuses the schema.
+            return deepcopy(tool_def.input_schema)
         properties = {
             param_name: _python_type_to_json_schema(param_type)
             for param_name, param_type in tool_def.input_schema.items()

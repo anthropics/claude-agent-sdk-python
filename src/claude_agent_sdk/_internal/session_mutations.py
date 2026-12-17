@@ -728,7 +728,7 @@ def _try_append(path: Path, data: str) -> bool:
     fallback is needed.
     """
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+        fd = os.open(path, os.O_RDWR | os.O_APPEND)
     except OSError as e:
         if e.errno in (errno.ENOENT, errno.ENOTDIR):
             return False
@@ -737,7 +737,13 @@ def _try_append(path: Path, data: str) -> bool:
         stat = os.fstat(fd)
         if stat.st_size == 0:
             return False
-        os.write(fd, data.encode("utf-8"))
+        payload = data.encode("utf-8")
+        # Make sure the appended entry starts on its own line when the
+        # transcript has no trailing newline. O_APPEND keeps the write at EOF.
+        os.lseek(fd, stat.st_size - 1, os.SEEK_SET)
+        if os.read(fd, 1) != b"\n":
+            payload = b"\n" + payload
+        os.write(fd, payload)
         return True
     finally:
         os.close(fd)

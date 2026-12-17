@@ -1507,7 +1507,10 @@ def _build_subagent_chain(entries: list[_TranscriptEntry]) -> list[_TranscriptEn
 
     Subagent transcripts are simpler than main sessions — no compaction,
     no sidechains, no preserved segments. Find the last user/assistant
-    entry and walk ``parentUuid`` links back to the root.
+    entry and walk ``parentUuid`` links back to the root. A turn that ran
+    tools in parallel still forks the chain the same way it does for main
+    sessions, so the walk is followed by the same
+    ``_recover_orphaned_parallel_tool_results`` recovery step.
     """
     if not entries:
         return []
@@ -1539,7 +1542,7 @@ def _build_subagent_chain(entries: list[_TranscriptEntry]) -> list[_TranscriptEn
         current = by_uuid.get(parent) if parent else None
 
     chain.reverse()
-    return chain
+    return _recover_orphaned_parallel_tool_results(by_uuid, chain, seen)
 
 
 def list_subagents(

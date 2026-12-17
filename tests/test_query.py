@@ -2736,6 +2736,13 @@ class TestMalformedFrames:
             {"type": "control_response", "response": "oops"},
             {"type": "control_response", "response": {"request_id": ["x"]}},
             "not-a-dict",
+            {},
+            {"type": None},
+            {"type": "system"},
+            {**_TASK_STARTED, "task_id": ["x"]},
+            {**_TASK_STARTED, "task_type": ["local_agent"]},
+            {**_TASK_NOTIFICATION, "task_id": ["x"]},
+            {**_TASK_UPDATED_TERMINAL, "patch": {"status": ["completed"]}},
         ],
     )
     async def test_malformed_dropped_frames_keep_read_loop_alive(
@@ -2750,44 +2757,26 @@ class TestMalformedFrames:
             await q.close()
 
         assert received == [self._MARKER]
+        assert not q._inflight_tasks
         assert any(r.levelno == logging.WARNING for r in caplog.records)
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize(
-        "frame",
-        [
-            {
-                "type": "system",
-                "subtype": "task_started",
-                "task_type": "local_agent",
-                "task_id": ["x"],
-            },
-            {
-                "type": "system",
-                "subtype": "task_started",
-                "task_type": ["local_agent"],
-                "task_id": "task-1",
-            },
-            {
-                "type": "system",
-                "subtype": "task_updated",
-                "task_id": "task-1",
-                "patch": {"status": ["completed"]},
-            },
-        ],
-    )
-    async def test_malformed_system_task_frames_keep_read_loop_alive(
-        self, frame: dict[str, Any]
-    ) -> None:
-        transport = _make_mock_transport([frame, self._MARKER])
-        q = Query(transport=transport, is_streaming_mode=True)
+    async def test_malformed_task_does_not_reach_message_parser(self) -> None:
+        # The truncated task_started from #1515 would also fail parsing
+        # in query() if the reader only skipped updating its task set.
+        frame = {
+            "type": "system",
+            "subtype": "task_started",
+            "task_type": "local_agent",
+            "task_id": ["x"],
+        }
+        transport = _make_mock_transport([frame, *_ASSISTANT_AND_RESULT])
+        with patch.object(Query, "initialize", return_value={}):
+            messages = [m async for m in query(prompt="hello", transport=transport)]
 
-        await q.start()
-        received = [msg async for msg in q.receive_messages()]
-        await q.close()
-
-        assert self._MARKER in received
-        assert q._inflight_tasks == set()
+        assert len(messages) == 2
+        assert isinstance(messages[0], AssistantMessage)
+        assert isinstance(messages[1], ResultMessage)
 
     @pytest.mark.anyio
     async def test_control_cancel_request_with_unhashable_id_and_inflight(
@@ -2832,11 +2821,7 @@ class TestMalformedFrames:
     ) -> None:
         transport = _make_mock_transport([frame, self._MARKER])
         q = Query(transport=transport, is_streaming_mode=True)
-        batcher = TranscriptMirrorBatcher(
-            store=AsyncMock(),
-            projects_dir="/tmp",
-            on_error=AsyncMock(),
-        )
+        batcher = Mock(spec=TranscriptMirrorBatcher)
         q.set_transcript_mirror_batcher(batcher)
 
         with caplog.at_level(logging.WARNING):
@@ -2845,7 +2830,7 @@ class TestMalformedFrames:
             await q.close()
 
         assert received == [self._MARKER]
-        assert batcher._pending == []
+        batcher.enqueue.assert_not_called()
         assert any(r.levelno == logging.WARNING for r in caplog.records)
 
     @pytest.mark.anyio

@@ -430,6 +430,9 @@ class Query:
                     continue
 
                 msg_type = message.get("type")
+                if not isinstance(msg_type, str) or not msg_type:
+                    logger.warning("Dropping frame with missing or invalid type")
+                    continue
 
                 # Route control messages
                 if msg_type == "control_response":
@@ -443,8 +446,7 @@ class Query:
                     request_id = response.get("request_id")
                     if not isinstance(request_id, str) or not request_id:
                         logger.warning(
-                            "Dropping control_response with invalid request_id: %r",
-                            request_id,
+                            "Dropping control_response with invalid request_id"
                         )
                         continue
                     if request_id in self.pending_control_responses:
@@ -463,8 +465,7 @@ class Query:
                     req_id = message.get("request_id")
                     if not isinstance(req_id, str) or not req_id:
                         logger.warning(
-                            "Dropping control_request with invalid request_id: %r",
-                            req_id,
+                            "Dropping control_request with invalid request_id"
                         )
                         continue
                     # Cast message to SDKControlRequest for type safety
@@ -479,10 +480,9 @@ class Query:
                         inflight = self._inflight_requests.pop(cancel_id, None)
                         if inflight:
                             inflight.cancel()
-                    elif cancel_id is not None:
+                    else:
                         logger.warning(
-                            "Dropping control_cancel_request with invalid request_id: %r",
-                            cancel_id,
+                            "Dropping control_cancel_request with invalid request_id"
                         )
                     continue
 
@@ -497,11 +497,7 @@ class Query:
                             or not file_path
                             or not isinstance(entries, list)
                         ):
-                            logger.warning(
-                                "Dropping malformed transcript_mirror frame (filePath=%r, entries=%s)",
-                                file_path,
-                                type(entries).__name__,
-                            )
+                            logger.warning("Dropping malformed transcript_mirror frame")
                             continue
                         self._transcript_mirror_batcher.enqueue(file_path, entries)
                     continue
@@ -510,7 +506,9 @@ class Query:
                 # ended" apart from "the run is done" (see #1088).
                 if msg_type == "system":
                     had_tasks_in_flight = bool(self._inflight_tasks)
-                    self._track_task_lifecycle(message)
+                    if not self._track_task_lifecycle(message):
+                        logger.warning("Dropping malformed system frame")
+                        continue
                     if had_tasks_in_flight and not self._inflight_tasks:
                         # The ceiling left the last tracked agent alone; the
                         # wait between turns starts over now that it settled.
@@ -653,10 +651,7 @@ class Query:
             raw_request.get("request_id") if isinstance(raw_request, dict) else None
         )
         if not isinstance(request_id, str) or not request_id:
-            logger.warning(
-                "Dropping control_request with invalid request_id: %r",
-                request_id,
-            )
+            logger.warning("Dropping control_request with invalid request_id")
             return
 
         try:
@@ -956,8 +951,11 @@ class Query:
             }
         )
 
-    def _track_task_lifecycle(self, message: dict[str, Any]) -> None:
+    def _track_task_lifecycle(self, message: dict[str, Any]) -> bool:
         """Track in-flight tasks from ``system`` task lifecycle frames.
+
+        Return False for a malformed frame so the reader also keeps it
+        out of the message parser.
 
         ``task_started`` marks a task in flight; ``task_notification`` or a
         ``task_updated`` patch with a terminal status clears it. Terminal
@@ -996,26 +994,30 @@ class Query:
         are the only self-consistent source here (see #1088).
         """
         subtype = message.get("subtype")
+        if not isinstance(subtype, str) or not subtype:
+            return False
+        if subtype not in ("task_started", "task_notification", "task_updated"):
+            return True
+
         task_id = message.get("task_id")
         if not isinstance(task_id, str) or not task_id:
-            if task_id is not None and not isinstance(task_id, str):
-                logger.warning(
-                    "Ignoring %s frame with non-string task_id: %s",
-                    subtype,
-                    type(task_id).__name__,
-                )
-            return
+            return False
         if subtype == "task_started":
             task_type = message.get("task_type")
-            if isinstance(task_type, str) and task_type in DEFERRING_TASK_TYPES:
+            if task_type is not None and not isinstance(task_type, str):
+                return False
+            if task_type in DEFERRING_TASK_TYPES:
                 self._inflight_tasks.add(task_id)
         elif subtype == "task_notification":
             self._inflight_tasks.discard(task_id)
         elif subtype == "task_updated":
             patch = message.get("patch")
             status = patch.get("status") if isinstance(patch, dict) else None
-            if isinstance(status, str) and status in TERMINAL_TASK_STATUSES:
+            if status is not None and not isinstance(status, str):
+                return False
+            if status in TERMINAL_TASK_STATUSES:
                 self._inflight_tasks.discard(task_id)
+        return True
 
     def _on_session_state(self, state: Any) -> None:
         """Track the CLI's ``session_state_changed`` state (#1190)."""

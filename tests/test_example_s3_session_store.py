@@ -35,6 +35,7 @@ from session_stores.s3_session_store import (  # noqa: E402
 
 from claude_agent_sdk import ClaudeAgentOptions, project_key_for_directory  # noqa: E402
 from claude_agent_sdk._internal.session_resume import (  # noqa: E402
+    _resolve_continue_candidate,
     materialize_resume_session,
 )
 from claude_agent_sdk._internal.transcript_mirror_batcher import (  # noqa: E402
@@ -207,6 +208,68 @@ async def test_append_same_ms_preserves_order(monkeypatch: pytest.MonkeyPatch) -
         {"type": "x", "i": 1},
         {"type": "x", "i": 2},
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"project_key": "other", "session_id": "same"},
+        {"project_key": "proj", "session_id": "other"},
+        {"project_key": "proj", "session_id": "same", "subpath": "subagents/agent-1"},
+    ],
+)
+async def test_append_unrelated_transcripts_do_not_advance_mtime(
+    monkeypatch: pytest.MonkeyPatch, other: SessionKey
+) -> None:
+    client = _RecordingClient()
+    store = _make_store(client)
+    monkeypatch.setattr(
+        "session_stores.s3_session_store.time.time", lambda: 1_700_000_000.0
+    )
+    for i in range(5):
+        await store.append(other, [{"type": "x", "i": i}])
+
+    key: SessionKey = {"project_key": "proj", "session_id": "same"}
+    await store.append(key, [{"type": "x"}])
+    result = await store.list_sessions("proj")
+    assert (
+        next(r["mtime"] for r in result if r["session_id"] == "same")
+        == 1_700_000_000_000
+    )
+    assert await store.load(other) == [{"type": "x", "i": i} for i in range(5)]
+
+
+@pytest.mark.anyio
+async def test_continue_picks_newer_session_after_unrelated_write_burst(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _RecordingClient()
+    older_worker = _make_store(client)
+    newer_worker = _make_store(client)
+    older_sid, newer_sid = str(uuid_mod.uuid4()), str(uuid_mod.uuid4())
+    monkeypatch.setattr(
+        "session_stores.s3_session_store.time.time", lambda: 1_700_000_000.0
+    )
+    for i in range(5):
+        await older_worker.append(
+            {"project_key": "other", "session_id": "busy"}, [{"type": "x", "i": i}]
+        )
+    await older_worker.append(
+        {"project_key": "proj", "session_id": older_sid},
+        [{"type": "user", "text": "older"}],
+    )
+    monkeypatch.setattr(
+        "session_stores.s3_session_store.time.time", lambda: 1_700_000_000.002
+    )
+    newer_entries = [{"type": "user", "text": "newer"}]
+    await newer_worker.append(
+        {"project_key": "proj", "session_id": newer_sid}, newer_entries
+    )
+    assert await _resolve_continue_candidate(older_worker, "proj", 5.0) == (
+        newer_sid,
+        newer_entries,
+    )
 
 
 @pytest.mark.anyio

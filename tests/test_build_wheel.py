@@ -265,6 +265,53 @@ def _describe(path: Path) -> list[tuple[object, ...]]:
         ]
 
 
+@pytest.mark.parametrize("bundled", [False, True])
+def test_build_wheel_only_processes_current_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundled: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    older_wheel = dist / "pkg-0.9-py3-none-any.whl"
+    _make_wheel(older_wheel)
+    original_bytes = older_wheel.read_bytes()
+    new_name = "pkg-1.0-py3-none-any.whl"
+
+    if bundled:
+        bundled_cli = tmp_path / "src" / "claude_agent_sdk" / "_bundled" / "claude"
+        bundled_cli.parent.mkdir(parents=True)
+        bundled_cli.touch()
+
+    def write_built_wheel(command: list[str], description: str) -> None:
+        outdir = (
+            Path(command[command.index("--outdir") + 1])
+            if "--outdir" in command
+            else dist
+        )
+        _make_wheel(outdir / new_name)
+
+    def retag(wheel: Path, platform_tag: str) -> Path:
+        return wheel.rename(
+            wheel.with_name(wheel.name.replace("-any", f"-{platform_tag}"))
+        )
+
+    with (
+        patch.object(build_wheel, "run_command", side_effect=write_built_wheel),
+        patch.object(build_wheel, "get_platform_tag", return_value="test_platform"),
+        patch.object(build_wheel, "retag_wheel", side_effect=retag),
+        patch.object(
+            build_wheel, "recompress_wheel", wraps=build_wheel.recompress_wheel
+        ) as recompress,
+    ):
+        build_wheel.build_wheel(recompress="zlib")
+
+    if bundled:
+        new_name = new_name.replace("-any", "-test_platform")
+    assert sorted(path.name for path in dist.iterdir()) == [older_wheel.name, new_name]
+    assert older_wheel.read_bytes() == original_bytes
+    assert [call.args[0].name for call in recompress.call_args_list] == [new_name]
+
+
 class TestRecompressWheel:
     """recompress_wheel() may change only how well the members are compressed."""
 

@@ -1821,24 +1821,30 @@ def _jsonl_to_lite(jsonl: str, mtime: int) -> _LiteSessionFile:
 
 
 def _mtime_from_jsonl_tail(jsonl: str) -> int:
-    """Best-effort mtime: parse the last entry's ``timestamp`` field.
+    """Best-effort mtime: the ``timestamp`` of the last entry that has one.
 
-    Falls back to the current wall-clock time when absent or unparseable.
+    Metadata entries (``custom-title``, ``tag``, ``ai-title``, ...) carry no
+    ``timestamp`` and usually come last, so they are skipped. Falls back to
+    the current wall-clock time only when no entry has a parseable one.
     """
-    trimmed = jsonl.rstrip()
-    last_line = trimmed[trimmed.rfind("\n") + 1 :]
-    try:
-        obj = json.loads(last_line)
-    except (json.JSONDecodeError, ValueError):
-        obj = None
-    if isinstance(obj, dict):
+    # Split on "\n" only: str.splitlines() also breaks on U+2028/U+2029,
+    # which JSON allows unescaped inside strings.
+    for line in reversed(jsonl.split("\n")):
+        if '"timestamp"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
         ts = obj.get("timestamp")
         if isinstance(ts, str):
             try:
                 norm = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
                 return int(datetime.fromisoformat(norm).timestamp() * 1000)
             except ValueError:
-                pass
+                continue
     return int(time.time() * 1000)
 
 

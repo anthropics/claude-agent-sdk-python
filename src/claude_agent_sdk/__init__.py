@@ -465,11 +465,11 @@ def _typeddict_to_json_schema(td_class: type) -> dict[str, Any]:
 def _build_input_schema(tool_def: SdkMcpTool[Any]) -> dict[str, Any]:
     """Turn a tool's declared input_schema into the JSON Schema sent on the wire."""
     if isinstance(tool_def.input_schema, dict):
-        if (
-            "type" in tool_def.input_schema
-            and "properties" in tool_def.input_schema
-            and isinstance(tool_def.input_schema["type"], str)
-        ):
+        # A JSON Schema dict specifies a string "type" (e.g. "object") and may
+        # omit "properties" (e.g. additionalProperties, patternProperties,
+        # oneOf/anyOf/allOf, or bare {"type": "object"}). A {param: py_type}
+        # shorthand has Python type annotations as values, never a str.
+        if isinstance(tool_def.input_schema.get("type"), str):
             return tool_def.input_schema
         properties = {
             param_name: _python_type_to_json_schema(param_type)

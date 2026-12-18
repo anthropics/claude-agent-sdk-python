@@ -2185,6 +2185,169 @@ class TestTypedDictMcpIntegration:
         assert listed["inputSchema"] == json_schema
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("json_schema", "valid_args", "invalid_args"),
+        [
+            pytest.param(
+                {"type": "object", "additionalProperties": {"type": "integer"}},
+                {"a": 1, "b": 2},
+                {"a": "not-an-int"},
+                id="additionalProperties",
+            ),
+            pytest.param(
+                {
+                    "type": "object",
+                    "oneOf": [
+                        {"properties": {"id": {"type": "integer"}}, "required": ["id"]},
+                        {
+                            "properties": {"name": {"type": "string"}},
+                            "required": ["name"],
+                        },
+                    ],
+                },
+                {"id": 42},
+                {},
+                id="type-object-with-oneOf",
+            ),
+            pytest.param(
+                {
+                    "type": "object",
+                    "patternProperties": {"^x-": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+                {"x-env": "prod"},
+                {"other": "val"},
+                id="patternProperties",
+            ),
+            pytest.param(
+                {
+                    "type": "object",
+                    "anyOf": [
+                        {
+                            "properties": {"a": {"type": "string"}},
+                            "required": ["a"],
+                        },
+                        {
+                            "properties": {"b": {"type": "integer"}},
+                            "required": ["b"],
+                        },
+                    ],
+                },
+                {"b": 7},
+                {"c": True},
+                id="type-object-with-anyOf",
+            ),
+            pytest.param(
+                {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "additionalProperties": False,
+                },
+                {},
+                {"extra": 1},
+                id="dollar-schema-without-properties",
+            ),
+        ],
+    )
+    async def test_json_schema_without_properties_passthrough_and_validation(
+        self,
+        json_schema: dict[str, Any],
+        valid_args: dict[str, Any],
+        invalid_args: dict[str, Any],
+    ) -> None:
+        @tool("flexible", "Flexible schema tool", json_schema)
+        async def flexible(args: dict[str, Any]) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": json.dumps(args)}]}
+
+        config = create_sdk_mcp_server(name="schema-no-props", tools=[flexible])
+        async with connected(config) as client:
+            [listed] = await client.list_tools("srv")
+            ok = await client.call_tool("srv", "flexible", valid_args)
+            bad = await client.call_tool("srv", "flexible", invalid_args)
+
+        assert listed["inputSchema"] == json_schema
+        assert not ok.get("isError")
+        assert json.loads(texts(ok)[0]) == valid_args
+        assert bad["isError"] is True
+        assert texts(bad)[0].startswith("Input validation error: ")
+
+    @pytest.mark.anyio
+    async def test_json_schema_bare_object_passthrough(self) -> None:
+        json_schema = {"type": "object"}
+
+        @tool("any_obj", "Accepts any object", json_schema)
+        async def any_obj(args: dict[str, Any]) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": json.dumps(args)}]}
+
+        config = create_sdk_mcp_server(name="bare-object", tools=[any_obj])
+        async with connected(config) as client:
+            [listed] = await client.list_tools("srv")
+            ok = await client.call_tool("srv", "any_obj", {"anything": [1, 2]})
+
+        assert listed["inputSchema"] == json_schema
+        assert not ok.get("isError")
+        assert json.loads(texts(ok)[0]) == {"anything": [1, 2]}
+
+    @pytest.mark.anyio
+    async def test_shorthand_dict_with_schema_keyword_param_names(self) -> None:
+        """A {param: python_type} shorthand whose parameter names collide with
+        JSON Schema keywords must still convert as a shorthand mapping."""
+
+        @tool(
+            "filter_items",
+            "Filter items",
+            {
+                "type": str,
+                "properties": dict,
+                "oneOf": list[str],
+                "additionalProperties": bool,
+            },
+        )
+        async def filter_items(args: dict[str, Any]) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": args["type"]}]}
+
+        config = create_sdk_mcp_server(name="keyword-params", tools=[filter_items])
+        async with connected(config) as client:
+            [listed] = await client.list_tools("srv")
+            ok = await client.call_tool(
+                "srv",
+                "filter_items",
+                {
+                    "type": "widget",
+                    "properties": {"color": "blue"},
+                    "oneOf": ["a", "b"],
+                    "additionalProperties": True,
+                },
+            )
+
+        assert listed["inputSchema"] == {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string"},
+                "properties": {"type": "object"},
+                "oneOf": {"type": "array", "items": {"type": "string"}},
+                "additionalProperties": {"type": "boolean"},
+            },
+            "required": ["type", "properties", "oneOf", "additionalProperties"],
+        }
+        assert texts(ok) == ["widget"]
+
+    @pytest.mark.anyio
+    async def test_empty_dict_schema_still_builds_empty_object(self) -> None:
+        @tool("ping_tool", "No parameters", {})
+        async def ping_tool(args: dict[str, Any]) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": "pong"}]}
+
+        config = create_sdk_mcp_server(name="empty-dict", tools=[ping_tool])
+        async with connected(config) as client:
+            [listed] = await client.list_tools("srv")
+        assert listed["inputSchema"] == {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        }
+
+    @pytest.mark.anyio
     async def test_tool_list_is_stable(self) -> None:
         @tool("cached", "Test caching", {"x": str})
         async def cached(args: dict[str, Any]) -> dict[str, Any]:

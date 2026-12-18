@@ -39,7 +39,7 @@ python -m pytest e2e-tests/ -v -m e2e
 ### Run a specific test:
 
 ```bash
-python -m pytest e2e-tests/test_mcp_calculator.py::test_basic_addition -v
+python -m pytest e2e-tests/test_sdk_mcp_tools.py::test_sdk_mcp_tool_execution -v
 ```
 
 ## Cost Considerations
@@ -52,30 +52,16 @@ python -m pytest e2e-tests/test_mcp_calculator.py::test_basic_addition -v
 
 ## Test Coverage
 
-### MCP Calculator Tests (`test_mcp_calculator.py`)
+### SDK MCP tool tests (`test_sdk_mcp_tools.py`)
 
-Tests the MCP (Model Context Protocol) integration with calculator tools:
-
-- **test_basic_addition**: Verifies the add tool executes correctly
-- **test_division**: Tests division with decimal results
-- **test_square_root**: Validates square root calculations
-- **test_power**: Tests exponentiation
-- **test_multi_step_calculation**: Verifies multiple tools can be used in sequence
-- **test_tool_permissions_enforced**: Ensures permission system works correctly
-
-Each test validates:
-1. Tools are actually called (ToolUseBlock present in response)
-2. Correct tool inputs are provided
-3. Expected results are returned
-4. Permission system is enforced
+- `test_sdk_mcp_tool_execution`
+- `test_sdk_mcp_permission_enforcement`
+- `test_sdk_mcp_multiple_tools`
+- `test_sdk_mcp_without_permissions`
 
 ## CI/CD Integration
 
-These tests run automatically on:
-- Pushes to `main` branch (via GitHub Actions)
-- Manual workflow dispatch
-
-The workflow uses `ANTHROPIC_API_KEY` from GitHub Secrets.
+After the unit tests pass, the end-to-end jobs run on pushes to `main` and on pull requests from branches in this repository. They skip pull requests from forks. CI authenticates through workload identity federation.
 
 ## Troubleshooting
 

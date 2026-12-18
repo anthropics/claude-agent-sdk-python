@@ -322,6 +322,38 @@ def _extract_last_json_string_field(text: str, key: str) -> str | None:
     return last_value
 
 
+def _top_level_string_field(text: str, key: str, *, last: bool) -> str | None:
+    """Returns a string value stored under ``key`` at the top level of a JSONL entry.
+
+    Scans lines first-to-last (``last=False``) or last-to-first (``last=True``)
+    and returns the first hit. A complete line is parsed and only its top-level
+    keys count, so a key with the same name inside ``message`` content (for
+    example a tool_use input with a ``summary`` or ``customTitle`` field) is
+    ignored. A line that does not parse, such as one cut by the head/tail read
+    window, falls back to the raw text scan for that line only.
+    """
+    needle = f'"{key}"'
+    lines = text.split("\n")
+    for line in reversed(lines) if last else lines:
+        if needle not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            scan = (
+                _extract_last_json_string_field if last else _extract_json_string_field
+            )
+            value = scan(line, key)
+            if value is not None:
+                return value
+            continue
+        if isinstance(entry, dict):
+            value = entry.get(key)
+            if isinstance(value, str):
+                return value
+    return None
+
+
 # ---------------------------------------------------------------------------
 # First prompt extraction from head chunk
 # ---------------------------------------------------------------------------
@@ -512,18 +544,18 @@ def _parse_session_info_from_lite(
     # User-set title (customTitle) wins over AI-generated title (aiTitle).
     # Head fallback covers short sessions where the title entry may not be in tail.
     custom_title = (
-        _extract_last_json_string_field(tail, "customTitle")
-        or _extract_last_json_string_field(head, "customTitle")
-        or _extract_last_json_string_field(tail, "aiTitle")
-        or _extract_last_json_string_field(head, "aiTitle")
+        _top_level_string_field(tail, "customTitle", last=True)
+        or _top_level_string_field(head, "customTitle", last=True)
+        or _top_level_string_field(tail, "aiTitle", last=True)
+        or _top_level_string_field(head, "aiTitle", last=True)
         or None
     )
     first_prompt = _extract_first_prompt_from_head(head) or None
     # lastPrompt tail entry shows what the user was most recently doing.
     summary = (
         custom_title
-        or _extract_last_json_string_field(tail, "lastPrompt")
-        or _extract_last_json_string_field(tail, "summary")
+        or _top_level_string_field(tail, "lastPrompt", last=True)
+        or _top_level_string_field(tail, "summary", last=True)
         or first_prompt
     )
 
@@ -532,11 +564,13 @@ def _parse_session_info_from_lite(
         return None
 
     git_branch = (
-        _extract_last_json_string_field(tail, "gitBranch")
-        or _extract_json_string_field(head, "gitBranch")
+        _top_level_string_field(tail, "gitBranch", last=True)
+        or _top_level_string_field(head, "gitBranch", last=False)
         or None
     )
-    session_cwd = _extract_json_string_field(head, "cwd") or project_path or None
+    session_cwd = (
+        _top_level_string_field(head, "cwd", last=False) or project_path or None
+    )
     # Scope tag extraction to {"type":"tag"} lines — a bare tail scan for
     # "tag" would match tool_use inputs (git tag, Docker tags, cloud resource
     # tags).
@@ -555,7 +589,7 @@ def _parse_session_info_from_lite(
     # with no timestamp field; the first user/assistant record that follows
     # does carry one.
     created_at: int | None = None
-    first_timestamp = _extract_json_string_field(head, "timestamp")
+    first_timestamp = _top_level_string_field(head, "timestamp", last=False)
     if first_timestamp:
         try:
             # Python 3.10's fromisoformat doesn't support trailing 'Z'

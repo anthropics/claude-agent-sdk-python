@@ -147,6 +147,50 @@ def test_initialize_omits_hook_on_failure_when_unset():
     assert "onFailure" not in sent["hooks"]["PreToolUse"][0]
 
 
+def test_dict_hook_matcher_registers_its_callbacks():
+    """A matcher given as a plain dict keeps its matcher, callbacks and
+    on_failure instead of being read as an empty matcher."""
+    hooks = {
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [_noop_hook],
+                "timeout": 5,
+                "on_failure": "block",
+            }
+        ]
+    }
+    sent = _capture_initialize_request(
+        reply={"hook_on_failure_supported": True},
+        hooks=_hooks_to_internal_format(hooks),
+    )
+    matcher = sent["hooks"]["PreToolUse"][0]
+    assert matcher["matcher"] == "Bash"
+    assert matcher["timeout"] == 5
+    assert matcher["onFailure"] == "block"
+    assert len(matcher["hookCallbackIds"]) == 1
+
+
+def test_dict_hook_matcher_unknown_field_raises():
+    """A misspelled field in a dict matcher fails loudly rather than
+    silently dropping the setting it was meant to carry."""
+    hooks = {"PreToolUse": [{"hooks": [_noop_hook], "on_failur": "block"}]}
+    with pytest.raises(TypeError, match="unknown field"):
+        _hooks_to_internal_format(hooks)
+
+
+def test_non_matcher_hook_entry_raises():
+    """An entry that is neither HookMatcher nor dict is not an empty matcher."""
+    with pytest.raises(TypeError, match="must be HookMatcher or dict"):
+        _hooks_to_internal_format({"PreToolUse": [object()]})
+
+
+def test_dict_hook_matcher_hooks_must_be_a_list():
+    hooks = {"PreToolUse": [{"matcher": "Bash", "hooks": _noop_hook}]}
+    with pytest.raises(TypeError, match="must be a list"):
+        _hooks_to_internal_format(hooks)
+
+
 def test_initialize_sends_forward_subagent_text_when_enabled():
     """forwardSubagentText is sent as an initialize capability, not a CLI flag."""
     sent = _capture_initialize_request(forward_subagent_text=True)

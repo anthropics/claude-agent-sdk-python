@@ -125,9 +125,10 @@ async def _append_jsonl_file_in_batches(
     batch_size: int,
 ) -> None:
     """Stream-read a JSONL file line-by-line, parsing each line and flushing to
-    ``store.append()`` in batches of ``batch_size`` entries (or
-    ``MAX_PENDING_BYTES`` of line text, whichever comes first). Skips blank
-    lines."""
+    ``store.append()`` in batches of ``batch_size`` entries or
+    ``MAX_PENDING_BYTES`` of UTF-8 line bytes, whichever comes first. A
+    single line larger than the byte limit goes in a batch of its own.
+    Skips blank lines."""
     batch: list[SessionStoreEntry] = []
     nbytes = 0
     with file_path.open(encoding="utf-8") as f:
@@ -135,8 +136,18 @@ async def _append_jsonl_file_in_batches(
             line = line.rstrip("\n")
             if not line:
                 continue
+            # Bytes, not characters: a line of multibyte text is larger on
+            # the wire than len(line) says, and the limit is in bytes.
+            line_bytes = len(line.encode("utf-8"))
+            # Flush before adding a line that would take the batch over the
+            # byte limit, so a batch stays within it. An empty batch still
+            # takes the line, however large, rather than dropping it.
+            if batch and nbytes + line_bytes > MAX_PENDING_BYTES:
+                await store.append(key, batch)
+                batch = []
+                nbytes = 0
             batch.append(json.loads(line))
-            nbytes += len(line)
+            nbytes += line_bytes
             if len(batch) >= batch_size or nbytes >= MAX_PENDING_BYTES:
                 await store.append(key, batch)
                 batch = []

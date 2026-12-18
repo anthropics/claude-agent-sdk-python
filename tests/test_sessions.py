@@ -20,6 +20,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk._internal.sessions import (
     _build_conversation_chain,
+    _build_subagent_chain,
     _extract_first_prompt_from_head,
     _extract_json_string_field,
     _extract_last_json_string_field,
@@ -2418,6 +2419,56 @@ def _make_cli_project_dir(
     project_dir = config_dir / "projects" / name
     project_dir.mkdir(parents=True, exist_ok=True)
     return project_dir
+
+
+class TestBuildSubagentChain:
+    """Tests for _build_subagent_chain() with parallel tool calls."""
+
+    @pytest.mark.parametrize(
+        "result_order",
+        [[0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1]],
+    )
+    def test_parallel_tool_calls_keep_every_call_and_result(
+        self, result_order: list[int]
+    ):
+        """A subagent turn with parallel tool calls keeps all calls and results.
+
+        The CLI writes a subagent's parallel calls the same forked way it does
+        for a main session, so the parentUuid walk alone drops the calls and
+        results that are off the branch the next turn continued from.
+        """
+        sid = "sid-1"
+        calls, results = _parallel_tool_turn(sid, "prompt", 3, result_order)
+        entries = [
+            _make_transcript_entry("user", "prompt", None, sid, content="read them"),
+            *calls,
+            *results,
+            _make_transcript_entry(
+                "assistant", "answer", results[-1]["uuid"], sid, content="done"
+            ),
+        ]
+
+        chain = _build_subagent_chain(entries)
+
+        assert [e["uuid"] for e in chain][0] == "prompt"
+        assert [e["uuid"] for e in chain][-1] == "answer"
+        assert len(chain) == 8
+        assert [e["type"] for e in chain[1:7]] == ["assistant"] * 3 + ["user"] * 3
+        assert {e["uuid"] for e in chain[1:4]} == {"call-0", "call-1", "call-2"}
+        assert {e["uuid"] for e in chain[4:7]} == {
+            "result-0",
+            "result-1",
+            "result-2",
+        }
+
+    def test_linear_chain_is_unchanged(self):
+        """A subagent transcript without parallel calls is returned as is."""
+        sid = "sid-1"
+        entries = [
+            _make_transcript_entry("user", "u1", None, sid, content="hi"),
+            _make_transcript_entry("assistant", "a1", "u1", sid, content="hello"),
+        ]
+        assert [e["uuid"] for e in _build_subagent_chain(entries)] == ["u1", "a1"]
 
 
 class TestLongPathFallback:

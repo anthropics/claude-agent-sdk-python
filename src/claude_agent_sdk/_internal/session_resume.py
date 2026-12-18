@@ -58,6 +58,8 @@ _KEYCHAIN_SERVICE_NAME = "Claude Code-credentials"
 # CLAUDE_CONFIG_DIR.
 _SECURE_STORAGE_DIR_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
 
+_PROJECT_DIR_NAME_ENV = "CLAUDE_CODE_PROJECT_DIR_NAME"
+
 
 @dataclass
 class MaterializedResume:
@@ -87,7 +89,8 @@ def apply_materialized_options(
     session id, and clears ``continue_conversation`` (already resolved to a
     concrete session id during materialization). Also sets
     ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` (unless the caller did) so the CLI
-    still finds its login in the OS credential store.
+    still finds its login in the OS credential store, and blanks
+    ``CLAUDE_CODE_PROJECT_DIR_NAME`` so a fork keeps the session's project key.
     """
     env = {**options.env, "CLAUDE_CONFIG_DIR": str(materialized.config_dir)}
     if _SECURE_STORAGE_DIR_ENV not in options.env:
@@ -98,6 +101,10 @@ def apply_materialized_options(
         elif _SECURE_STORAGE_DIR_ENV not in os.environ:
             # "" selects the default entry, used when CLAUDE_CONFIG_DIR is unset.
             env[_SECURE_STORAGE_DIR_ENV] = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    # The session was loaded by its directory's key. With this name set, the CLI
+    # would save a fork under the name instead, where resume never looks.
+    if _PROJECT_DIR_NAME_ENV in env or _PROJECT_DIR_NAME_ENV in os.environ:
+        env[_PROJECT_DIR_NAME_ENV] = ""
     return replace(
         options,
         env=env,
@@ -402,7 +409,11 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
 # User-settings keys that only misbehave under the redirected CLAUDE_CONFIG_DIR:
 # plugin declarations reconcile against the always-empty tmp_base/plugins cache
 # and would network-install each declared marketplace on every resume.
-_RESUME_SETTINGS_STRIPPED_KEYS = ("enabledPlugins", "extraKnownMarketplaces")
+_RESUME_SETTINGS_STRIPPED_KEYS = (
+    "enabledPlugins",
+    "extraKnownMarketplaces",
+    "additionalMarketplaces",  # the CLI's alias of extraKnownMarketplaces
+)
 
 
 def _strip_settings_for_resume(content: bytes) -> bytes:

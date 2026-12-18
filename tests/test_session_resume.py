@@ -356,6 +356,7 @@ class TestHappyPath:
             "apiKeyHelper": "/bin/print-key",
             "enabledPlugins": {"p@m": True},
             "extraKnownMarketplaces": {"m": {"source": "github", "repo": "o/r"}},
+            "additionalMarketplaces": {"n": {"source": "github", "repo": "o/s"}},
             "env": {"CLAUDE_CONFIG_DIR": "/elsewhere", "KEEP": "1"},
             "permissions": {"allow": ["Bash(ls)"]},
         }
@@ -1614,6 +1615,23 @@ def test_secure_storage_dir_points_at_caller_config_dir(
 
     assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
     assert env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") == expected
+
+
+@pytest.mark.parametrize("name_in_options", [True, False])
+def test_project_dir_name_is_blanked(
+    name_in_options: bool,
+    isolated_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "CLAUDE_CODE_PROJECT_DIR_NAME"
+    monkeypatch.delenv(name, raising=False)
+    if not name_in_options:
+        monkeypatch.setenv(name, "pinned")
+    options = ClaudeAgentOptions(env={name: "pinned"} if name_in_options else {})
+    materialized = MaterializedResume(tmp_path, SESSION_ID, AsyncMock())
+
+    assert apply_materialized_options(options, materialized).env[name] == ""
 
 
 # ---------------------------------------------------------------------------

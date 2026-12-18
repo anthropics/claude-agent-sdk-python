@@ -1168,7 +1168,24 @@ class SubprocessCLITransport(Transport):
                 )
                 self._exit_error = error
                 raise error from e
-            error = CLINotFoundError(f"Claude Code not found at: {self._cli_path}")
+            cli_path = Path(self._cli_path)
+            if cli_path.is_absolute() and cli_path.is_file():
+                if platform.system() == "Windows":
+                    # Windows also raises this for a command line that is too
+                    # long (WinError 206), so let its own message say why.
+                    reason = str(e)
+                else:
+                    reason = (
+                        "This usually means a file it needs is missing, such as the "
+                        "loader of a binary built for another libc (musl or glibc) "
+                        "or a script's interpreter."
+                    )
+                error = CLINotFoundError(
+                    f"Claude Code exists at {self._cli_path} but failed to launch. "
+                    f"{reason}"
+                )
+            else:
+                error = CLINotFoundError(f"Claude Code not found at: {self._cli_path}")
             self._exit_error = error
             raise error from e
         except Exception as e:

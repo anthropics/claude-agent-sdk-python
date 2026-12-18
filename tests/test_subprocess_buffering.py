@@ -474,6 +474,19 @@ class TestSubprocessBuffering:
             self._collect([line], max_buffer_size=limit)
 
         assert f"maximum buffer size of {limit} bytes" in str(exc_info.value)
+        assert "set max_buffer_size to raise it" in str(exc_info.value)
+
+    def test_default_limit_accepts_a_large_tool_result(self) -> None:
+        """A Read of an image or PDF holds the file's base64 twice, so a large
+        screenshot can make a line of more than 1 MiB. The default must accept it."""
+        content = "y" * (2 * 1024 * 1024)
+        line = json.dumps({"type": "user", "data": content}) + "\n"
+        chunks = [line[i : i + 65536] for i in range(0, len(line), 65536)]
+
+        messages = self._collect(chunks)
+
+        assert len(messages) == 1
+        assert messages[0]["data"] == content
 
     def test_malformed_complete_line_raises(self) -> None:
         """A complete line that looks like JSON but doesn't parse is corrupt —

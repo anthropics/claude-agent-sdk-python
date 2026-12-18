@@ -40,7 +40,9 @@ from . import Transport
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MAX_BUFFER_SIZE = 1024 * 1024  # 1MB buffer limit
+# Longest stdout line the SDK accepts, in characters. A longer line ends the
+# session, even a complete one.
+_DEFAULT_MAX_BUFFER_SIZE = 128 * 1024 * 1024
 MINIMUM_CLAUDE_CODE_VERSION = "2.0.0"
 # First Claude Code version that honors `client_composed` on user messages,
 # which `ClaudeAgentOptions.verbatim_prompts` relies on.
@@ -1384,7 +1386,8 @@ class SubprocessCLITransport(Transport):
             """Bound a single message, whether it is complete yet or not."""
             if length > self._max_buffer_size:
                 raise SDKJSONDecodeError(
-                    f"JSON message exceeded maximum buffer size of {self._max_buffer_size} bytes",
+                    f"JSON message exceeded maximum buffer size of {self._max_buffer_size} bytes; "
+                    "set max_buffer_size to raise it",
                     ValueError(
                         f"Buffer size {length} exceeds limit {self._max_buffer_size}"
                     ),

@@ -9,6 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import uuid
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -19,11 +25,13 @@ import pytest
 from claude_agent_sdk import (
     TESTED_CLAUDE_CODE_VERSIONS,
     ClaudeAgentOptions,
+    ClaudeCodeVersionError,
     HookMatcher,
     HostTool,
     InferenceBoundaryError,
     InMemorySessionStore,
     SingleInferenceError,
+    claude_code_version,
     project_key_for_directory,
     remove_orphaned_sessions,
     single_inference,
@@ -40,6 +48,9 @@ BASH = HostTool(
 )
 CONVERSATION = [{"role": "user", "content": "Go."}]
 Frames = list[dict[str, Any]]
+
+
+posix = pytest.mark.skipif(os.name == "nt", reason="signals, and ps for a start time")
 
 
 class ScriptedTransport(Transport):
@@ -911,6 +922,48 @@ def test_a_finished_call_leaves_claude_code_to_exit_by_itself():
     assert transport._process.returncode == 0
 
 
+def test_the_host_knows_the_process_before_the_handshake(tmp_path, monkeypatch):
+    # A resumed turn sends its request without waiting for the handshake, so a
+    # host stopped (or killed) during it must already know what to stop.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr(
+        session_records, "process_started", lambda pid: "Sat Dec 19 10:00:00 2026"
+    )
+    seen: list[int] = []
+    known: list[Any] = []
+
+    class Handshake(Running):
+        async def write(self, data: str) -> None:
+            if not known:
+                notes = (tmp_path / "records").glob("*.runtime")
+                known.append((list(seen), [json.loads(n.read_text()) for n in notes]))
+            await super().write(data)
+
+    transport = Handshake(reply(text("Hi")) + [result()])
+    running(
+        transport,
+        on_process=seen.append,
+        options=ClaudeAgentOptions(cwd=str(tmp_path)),
+        session_on_disk=True,
+        session_records=tmp_path / "records",
+    )
+    assert known == [([4242], [{"pid": 4242, "started": "Sat Dec 19 10:00:00 2026"}])]
+    assert seen == [4242] and list((tmp_path / "records").iterdir()) == []
+
+
+def test_a_call_stopped_during_the_handshake_has_stopped_claude_code():
+    class Silent(Running):
+        async def _read(self) -> AsyncIterator[dict[str, Any]]:
+            await self.closed.wait()  # the handshake is never answered
+            return
+            yield {}
+
+    transport = Silent([], exits=False)
+    seen: list[int] = []
+    assert cancelled(transport, on_process=seen.append) == []
+    assert seen == [4242] and transport._process.returncode is not None
+
+
 def test_a_cancelled_call_asks_claude_code_to_stop():
     transport = Running(UNENDING)
     assert cancelled(transport) == []
@@ -973,6 +1026,140 @@ def test_the_handshake_says_which_credential_and_which_version():
     assert seen == [ACCOUNT] and out.account == ACCOUNT
     assert out.claude_code_version == "2.1.353"
     assert out.claude_code_version in TESTED_CLAUDE_CODE_VERSIONS
+
+
+# --- which version: only the ones the host accepts ---------------------------
+
+
+def executable(root: Path, body: str, name: str = "claude") -> Path:
+    """Something that stands where the Claude Code executable would."""
+    script = root / name
+    script.write_text(f"#!{sys.executable}\nimport os, sys, time\n{body}\n")
+    script.chmod(0o755)
+    return script
+
+
+@posix
+@pytest.mark.parametrize(
+    "printed,version",
+    [
+        ("2.1.353 (Claude Code)", "2.1.353"),
+        ("  2.2.0-beta.1 (Claude Code)\n", "2.2.0-beta.1"),
+        ("3.0", "3.0"),
+        ("Claude Code 2.1.353", None),
+        ("v2", None),
+        ("", None),
+    ],
+)
+def test_the_executable_is_asked_which_version_it_is(tmp_path, printed, version):
+    cli = executable(
+        tmp_path,
+        f"open({str(tmp_path / 'asked')!r}, 'a').write(repr(sys.argv[1:]) + "
+        f"os.environ.get('MARK', '') + '\\n')\nsys.stdout.write({printed!r})",
+    )
+    assert (
+        anyio.run(claude_code_version, cli, {"MARK": " in the call's own"}) == version
+    )
+    # That flag and nothing else, in the environment the call would have.
+    assert (tmp_path / "asked").read_text() == "['--version'] in the call's own\n"
+
+
+@posix
+def test_an_executable_that_cannot_say_its_version_has_none(tmp_path):
+    assert anyio.run(claude_code_version, tmp_path / "not-there") is None
+    failing = executable(tmp_path, "sys.exit(3)", "failing")
+    assert anyio.run(claude_code_version, failing) is None
+    slow = executable(
+        tmp_path,
+        f"open({str(tmp_path / 'pid')!r}, 'w').write(str(os.getpid()))\ntime.sleep(120)",
+        "slow",
+    )
+
+    async def ask() -> str | None:
+        return await claude_code_version(slow, timeout=1.0)
+
+    assert anyio.run(ask) is None
+    # And it is not left running behind the question.
+    assert session_records.process_started(int((tmp_path / "pid").read_text())) is None
+
+
+@posix
+@pytest.mark.parametrize(
+    "printed,said",
+    [
+        ("9.9.9 (Claude Code)", "Claude Code 9.9.9 is not a version this host accepts"),
+        ("who knows", "did not say which version it is"),
+    ],
+)
+def test_a_version_the_host_does_not_accept_is_never_started(
+    tmp_path, monkeypatch, printed, said
+):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "config"))
+    cli = executable(
+        tmp_path,
+        f"open({str(tmp_path / 'started')!r}, 'a').write(repr(sys.argv[1:]) + '\\n')\n"
+        f"print({printed!r})",
+    )
+
+    async def go() -> Any:
+        return await single_inference(
+            CONVERSATION,
+            tools=[BASH],
+            options=ClaudeAgentOptions(cli_path=cli, cwd=str(tmp_path)),
+            session_on_disk=True,
+            session_records=tmp_path / "records",
+            accepted_versions=TESTED_CLAUDE_CODE_VERSIONS,
+        )
+
+    with pytest.raises(ClaudeCodeVersionError, match=said) as failure:
+        anyio.run(go)
+    assert failure.value.started is False and failure.value.status is None
+    assert failure.value.version == (None if printed == "who knows" else "9.9.9")
+    # Asked which version it is, and nothing more: no session, no record, no run.
+    assert (tmp_path / "started").read_text() == "['--version']\n"
+    assert not (tmp_path / "config").exists() and not (tmp_path / "records").exists()
+
+
+def test_a_claude_code_that_names_another_version_in_its_handshake_is_stopped():
+    transport = Running(reply(text("Hi")) + [result()], exits=False)
+    transport.info = {"account": ACCOUNT, "claude_code_version": "9.9.9"}
+    seen: list[dict[str, Any]] = []
+    with pytest.raises(ClaudeCodeVersionError, match="9.9.9") as failure:
+        running(
+            transport,
+            on_account=seen.append,
+            accepted_versions=TESTED_CLAUDE_CODE_VERSIONS,
+        )
+    # Stopped before the host is asked about the credential, and no reply is used.
+    assert failure.value.started is True and failure.value.version == "9.9.9"
+    assert seen == [] and transport._process.asked == ["kill"]
+
+
+def test_a_handshake_that_names_no_version_is_not_an_accepted_one():
+    transport = Running(reply(text("Hi")) + [result()], exits=False)
+    with pytest.raises(ClaudeCodeVersionError) as failure:
+        running(transport, accepted_versions=("2.1.353",))
+    assert failure.value.version is None and failure.value.started is True
+
+
+@pytest.mark.parametrize("accepted", [("2.1.353",), ["9.9.9", "2.1.353"], {"2.1.353"}])
+def test_an_accepted_version_answers_as_before(accepted):
+    transport = Running(reply(text("Hi")) + [result()])
+    transport.info = {"account": ACCOUNT, "claude_code_version": "2.1.353"}
+    out = running(transport, accepted_versions=accepted)
+    assert out.content == [{"type": "text", "text": "Hi"}]
+    assert out.claude_code_version == "2.1.353"
+
+
+def test_every_version_answers_when_the_host_names_none():
+    transport = Running(reply(text("Hi")) + [result()])
+    transport.info = {"claude_code_version": "9.9.9"}
+    assert running(transport).claude_code_version == "9.9.9"
+
+
+def test_one_version_is_not_a_collection_of_versions():
+    with pytest.raises(ValueError, match="collection"):
+        run(reply(text("Hi")) + [result()], accepted_versions="2.1.353")
 
 
 def test_a_credential_the_host_refuses_stops_claude_code_at_once():
@@ -1306,3 +1493,200 @@ def test_a_record_that_does_not_describe_a_session_file_removes_nothing(
 
 def test_no_records_is_nothing_to_do(tmp_path):
     assert remove_orphaned_sessions(tmp_path / "never-made") == []
+
+
+IDLE = "import time; print('ready', flush=True); time.sleep(120)"
+DEAF = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); " + IDLE
+
+
+@pytest.fixture
+def left_running(tmp_path):
+    """An orphaned session whose record names a process the call left running."""
+    started: list[subprocess.Popen[str]] = []
+
+    def start(code: str = IDLE, **noted: Any) -> tuple[Path, subprocess.Popen[str]]:
+        file = orphan(tmp_path)
+        process = subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
+        )
+        started.append(process)
+        assert process.stdout is not None and process.stdout.readline() == "ready\n"
+        [item] = (tmp_path / "records").glob("*.json")
+        note = {
+            "pid": process.pid,
+            "started": session_records.process_started(process.pid),
+            **noted,
+        }
+        item.with_suffix(".runtime").write_text(json.dumps(note))
+        return file, process
+
+    yield start
+    for process in started:
+        process.kill()
+        process.wait(10)
+
+
+@posix
+def test_a_claude_code_its_call_left_running_is_stopped_before_the_file_goes(
+    tmp_path, left_running
+):
+    file, process = left_running()
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert done == {
+        "session": str(file),
+        "removed": True,
+        "why": "its call ended without removing it",
+        "stopped": process.pid,
+    }
+    # Asked, and it left: nothing is there any more to write the file again.
+    assert process.wait(10) == -signal.SIGTERM
+    assert not file.exists() and list((tmp_path / "records").iterdir()) == []
+
+
+@posix
+def test_one_that_does_not_leave_when_asked_is_killed(tmp_path, left_running):
+    file, process = left_running(DEAF)
+    [done] = remove_orphaned_sessions(tmp_path / "records", stop_timeout=0.3)
+    assert done["removed"] and done["stopped"] == process.pid
+    assert process.wait(10) == -signal.SIGKILL and not file.exists()
+
+
+@posix
+@pytest.mark.parametrize(
+    "noted",
+    [
+        {"started": "Thu Jan  1 00:00:00 1970"},
+        {"started": None},
+        {"pid": "many"},
+        {"pid": True},
+    ],
+    ids=["another start", "no start", "no number", "not a number"],
+)
+def test_a_process_that_is_not_the_one_noted_is_never_signalled(
+    tmp_path, left_running, noted
+):
+    # Its number was given to another process since, or the note says nothing
+    # that names one process: the file goes, and nobody is stopped.
+    file, process = left_running(**noted)
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert done["removed"] and "stopped" not in done and not file.exists()
+    assert process.poll() is None
+    assert list((tmp_path / "records").iterdir()) == []
+
+
+@posix
+def test_a_claude_code_that_cannot_be_stopped_keeps_its_file_and_record(
+    tmp_path, left_running, monkeypatch
+):
+    file, process = left_running()
+    before = sorted(p.name for p in (tmp_path / "records").iterdir())
+    monkeypatch.setattr(session_records.os, "kill", lambda pid, number: None)
+    [done] = remove_orphaned_sessions(tmp_path / "records", stop_timeout=0.1)
+    # It can still write to the file: removing it now would only make a stray.
+    assert done == {
+        "session": str(file),
+        "removed": False,
+        "why": "its Claude Code is still running",
+    }
+    assert file.exists() and process.poll() is None
+    assert sorted(p.name for p in (tmp_path / "records").iterdir()) == before
+    monkeypatch.undo()
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert done["removed"] and done["stopped"] == process.pid and not file.exists()
+
+
+@posix
+def test_a_record_that_names_no_session_file_stops_nobody(tmp_path, left_running):
+    file, process = left_running()
+    [item] = (tmp_path / "records").glob("*.json")
+    item.write_text(json.dumps({"version": 99}))
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert not done["removed"] and file.exists() and process.poll() is None
+
+
+@posix
+def test_a_call_notes_its_claude_code_beside_the_record(tmp_path):
+    file = tmp_path / "config" / "projects" / "-work" / f"{uuid.uuid4()}.jsonl"
+    record = session_records.SessionRecord(tmp_path / "records", file, True, b"{}\n")
+    before = record.path.read_bytes()
+    record.runtime(os.getpid())
+    note = json.loads(record.path.with_suffix(".runtime").read_text())
+    assert note == {
+        "pid": os.getpid(),
+        "started": session_records.process_started(os.getpid()),
+    }
+    # A start time, as well as a number: the number alone is used again.
+    assert re.fullmatch(r"\w{3} \w{3} +\d+ \d\d:\d\d:\d\d \d{4}", note["started"])
+    assert record.path.read_bytes() == before
+    record.close()
+    assert list((tmp_path / "records").iterdir()) == []
+
+
+@posix
+def test_a_process_that_is_gone_has_no_start_time():
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait(30)
+    assert session_records.process_started(process.pid) is None
+    assert session_records.process_started(0) is None
+
+
+def test_the_session_file_has_its_name_only_when_it_is_complete(tmp_path, monkeypatch):
+    disk = Recorded(tmp_path, monkeypatch)
+    seen: list[tuple[str, int, bool]] = []
+    replace = Path.replace
+
+    def named(source: Path, target: Any) -> Path:
+        if str(target).endswith(".jsonl"):
+            seen.append((source.name, source.stat().st_size, Path(target).exists()))
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", named)
+    disk.run()
+    [(name, size, there)] = seen
+    assert name.endswith(".jsonl.tmp") and size == len(disk.written) and not there
+    assert not list(disk.projects.rglob("*"))
+
+
+def test_a_call_that_ends_while_writing_leaves_nothing(tmp_path, monkeypatch):
+    disk = Recorded(tmp_path, monkeypatch)
+
+    def fail(source: Path, target: Any) -> Path:
+        raise OSError("no room")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    with pytest.raises(OSError, match="no room"):
+        disk.run()
+    monkeypatch.undo()
+    assert not list(disk.projects.rglob("*")) and list(disk.records.iterdir()) == []
+
+
+@pytest.mark.parametrize("made_folder", [True, False])
+def test_half_a_session_file_of_a_killed_call_is_removed(tmp_path, made_folder):
+    file = orphan(tmp_path, made_folder=made_folder)
+    half = file.with_name(file.name + ".tmp")
+    file.rename(half)
+    half.write_bytes(half.read_bytes()[:20])
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert done == {
+        "session": str(file),
+        "removed": True,
+        "why": "its call ended while writing it",
+    }
+    assert not half.exists() and file.parent.exists() is not made_folder
+    assert list((tmp_path / "records").iterdir()) == []
+
+
+def test_a_session_file_that_is_already_there_is_never_replaced_or_removed(
+    tmp_path, monkeypatch
+):
+    disk = Recorded(tmp_path, monkeypatch)
+    taken = uuid.UUID("4d9f2a52-58a3-4f2e-9a8e-0d9d7d1c2b11")
+    monkeypatch.setattr(module.uuid, "uuid4", lambda: taken)
+    folder = disk.projects / project_key_for_directory(str(disk.work))
+    folder.mkdir(parents=True)
+    theirs = folder / f"{taken}.jsonl"
+    theirs.write_text('{"type":"user"}\n')
+    with pytest.raises(FileExistsError):
+        disk.run()
+    assert theirs.read_text() == '{"type":"user"}\n' and folder.is_dir()
+    assert list(disk.records.iterdir()) == []

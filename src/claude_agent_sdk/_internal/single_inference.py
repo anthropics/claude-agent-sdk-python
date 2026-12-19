@@ -56,6 +56,12 @@ kills it if it is still there. A process that is itself killed outright can
 tidy nothing: ``session_records`` keeps a record that
 :func:`remove_orphaned_sessions` uses to remove the session file later, and
 only that file (see :mod:`~claude_agent_sdk._internal.session_records`).
+Claude Code does not notice by itself that its host is gone while its request
+is under way (observed with 2.1.353: still running seconds later, and it wrote
+the session again after the file had been removed). So the record also names
+that process, from the moment it exists, and it is stopped before its file is
+removed. The session file is written under another name and renamed when
+complete: there is never half a session for Claude Code to list.
 
 Which credential
 ----------------
@@ -119,8 +125,10 @@ import contextlib
 import copy
 import json
 import os
+import re
+import subprocess
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -150,7 +158,7 @@ from .conversation_import import (
     ends_with_tool_results_only,
     splice_announcements,
 )
-from .session_records import SessionRecord
+from .session_records import SessionRecord, unfinished
 from .session_store import InMemorySessionStore
 from .sessions import _entries_to_jsonl, _get_projects_dir, project_key_for_directory
 from .transport import Transport
@@ -158,12 +166,14 @@ from .transport import Transport
 __all__ = [
     "BOUNDARY_ENV",
     "CONTINUATION_TEXT",
+    "ClaudeCodeVersionError",
     "DEFAULT_ENV",
     "HostTool",
     "InferenceBoundaryError",
     "SingleInference",
     "SingleInferenceError",
     "TESTED_CLAUDE_CODE_VERSIONS",
+    "claude_code_version",
     "single_inference",
 ]
 
@@ -206,7 +216,9 @@ TESTED_CLAUDE_CODE_VERSIONS: tuple[str, ...] = ("2.1.353",)
 """The Claude Code versions ``tests/test_single_inference_runtime.py`` has passed
 against. What :func:`single_inference` relies on is partly observed behavior,
 so another version is unverified until that suite has run against it; a reply's
-``claude_code_version`` says which one answered."""
+``claude_code_version`` says which one answered. A host that wants nothing sent
+by a version it has not accepted names the ones it accepts
+(``accepted_versions``): this tuple, and whatever else its user approved."""
 
 # Any reply costs more than this, so Claude Code ends the run itself after the
 # first request is answered and before it could make another.
@@ -259,6 +271,22 @@ class InferenceBoundaryError(SingleInferenceError):
     The reply, if any, is discarded: the host cannot know which request the
     blocks belong to or whether a tool already ran.
     """
+
+
+class ClaudeCodeVersionError(SingleInferenceError):
+    """The Claude Code that would answer is not a version the host accepts.
+
+    ``version`` is what it said it is, ``None`` when it did not say. ``started``
+    tells the two moments apart: ``False`` when the executable was asked before
+    anything else (no session, no process, no request), ``True`` when a Claude
+    Code that had been started said another version in its handshake. That one
+    was stopped at once, but its request may already have been on its way.
+    """
+
+    def __init__(self, message: str, *, version: str | None, started: bool = False):
+        super().__init__(message)
+        self.version = version
+        self.started = started
 
 
 @dataclass(frozen=True)
@@ -444,14 +472,24 @@ def _write_session(
     record = (
         SessionRecord(records, path, made, content) if records is not None else None
     )
+    wrote = False
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.exists():
+            raise FileExistsError(str(path))
         # A new file only the person can read: the conversation is theirs.
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # Under another name until it is complete, so that a process killed
+        # here leaves no half session for Claude Code to list.
+        descriptor = os.open(
+            unfinished(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        wrote = True
         with os.fdopen(descriptor, "wb") as file:
             file.write(content)
+        unfinished(path).replace(path)
     except BaseException:
-        _remove_session(path, made, record)
+        # A file that was already there is not this call's to remove.
+        _remove_session(path, made, record, wrote=wrote)
         raise
     return path, made, record
 
@@ -472,10 +510,15 @@ def _session_rows(path: Path) -> list[dict[str, Any]]:
 
 
 def _remove_session(
-    path: Path, made_folder: bool, record: SessionRecord | None = None
+    path: Path,
+    made_folder: bool,
+    record: SessionRecord | None = None,
+    *,
+    wrote: bool = True,
 ) -> None:
-    with contextlib.suppress(OSError):
-        path.unlink()
+    for file in (unfinished(path), path) if wrote else ():
+        with contextlib.suppress(OSError):
+            file.unlink()
     if made_folder:
         # Only when empty: anything else in it is not this call's.
         with contextlib.suppress(OSError):
@@ -559,6 +602,46 @@ class _Reply:
         return [self.blocks[i] for i in sorted(self.blocks) if i not in self.broken]
 
 
+async def claude_code_version(
+    cli_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    timeout: float = 30.0,
+) -> str | None:
+    """The version the Claude Code executable says it is.
+
+    Runs ``claude --version`` (a documented flag; it prints ``2.1.353 (Claude
+    Code)``) and returns the version at the start of what it prints, or ``None``
+    when the executable cannot be found or run, does not answer in ``timeout``
+    seconds, or prints nothing that reads as a version. No session is started
+    and nothing is sent to a model. ``cli_path`` and ``env`` are the ones of
+    the call that would follow (``options.cli_path`` and ``options.env``);
+    without a path the executable is looked for as a call would.
+    """
+    from .transport.subprocess_cli import SubprocessCLITransport
+
+    try:
+        cli = str(cli_path) if cli_path is not None else None
+        if cli is None:
+            finder = SubprocessCLITransport(prompt="", options=ClaudeAgentOptions())
+            cli = await anyio.to_thread.run_sync(finder._find_cli)
+        with anyio.fail_after(timeout):
+            # Cancelled or out of time, run_process() kills what it started.
+            said = await anyio.run_process(
+                [cli, "--version"],
+                env={**os.environ, **(env or {})},
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except (OSError, TimeoutError, ClaudeSDKError):
+        return None
+    found = re.match(
+        r"\s*(\d+(?:\.\d+)+[\w.+-]*)", said.stdout.decode("utf-8", "replace")
+    )
+    return found.group(1) if found else None
+
+
 def _process(client: Any) -> Any:
     return getattr(getattr(client, "_transport", None), "_process", None)
 
@@ -608,6 +691,7 @@ async def single_inference(
     on_process: Callable[[int], None] | None = None,
     on_account: Callable[[dict[str, Any]], None] | None = None,
     plan_usage: bool = False,
+    accepted_versions: Collection[str] | None = None,
 ) -> SingleInference:
     """Send ``messages`` to the model once and return its reply, running nothing.
 
@@ -654,14 +738,24 @@ async def single_inference(
         stop_timeout: Seconds Claude Code gets to stop by itself when the call
             is cancelled or fails on the host's side, before it is killed.
         on_process: Called with the process id of the Claude Code that was
-            started. That process has exited when this function returns or
-            raises.
+            started, as soon as it exists and before the handshake (a resumed
+            turn sends its request without waiting for it). That process has
+            exited when this function returns or raises.
         on_account: Called with the ``account`` of Claude Code's handshake:
             the credential it will use (``apiKeySource``, ``tokenSource``,
             ``apiProvider``), empty if it sent none. An exception it raises
             stops Claude Code at once and is raised from this call. The
             request may already be on its way by then; see the module
             documentation.
+        accepted_versions: The Claude Code versions the host lets answer, such
+            as :data:`TESTED_CLAUDE_CODE_VERSIONS` and what its user approved.
+            The executable is asked for its version (``--version``) before
+            anything else, and another version, or none, raises
+            :class:`ClaudeCodeVersionError` with nothing started: that has to
+            come first, because a resumed turn sends its request before the
+            handshake that also names the version. The handshake is compared
+            as well; a Claude Code that says another version there is stopped
+            at once. ``None`` (the default) accepts every version.
         plan_usage: Also ask Claude Code what it knows of the plan's limits
             (the reply's ``plan_usage``). It is asked beside the model request
             and never holds it up; see the module documentation.
@@ -684,6 +778,8 @@ async def single_inference(
         raise ValueError(
             "session_records are records of the session file: set session_on_disk"
         )
+    if isinstance(accepted_versions, str):
+        raise ValueError("accepted_versions is a collection of versions, not one")
     names = [t.name for t in tools]
     if len(set(names)) != len(names):
         raise ValueError("tool names must be unique")
@@ -760,21 +856,61 @@ async def single_inference(
     version: str | None = None
     process: Any = None
     gone = True
+    if accepted_versions is not None and transport is None:
+        # Before the session exists and before any process of the call: there
+        # is no later moment at which nothing has been sent yet.
+        installed = await claude_code_version(call_options.cli_path, call_options.env)
+        if installed not in accepted_versions:
+            raise ClaudeCodeVersionError(
+                f"Claude Code {installed} is not a version this host accepts; "
+                "it was not started."
+                if installed
+                else "The Claude Code executable did not say which version it is "
+                "(--version); it was not started.",
+                version=installed,
+            )
     try:
         if session_on_disk:
             session_file, made_folder, record = _write_session(
                 call_options.env, cwd, session_id, entries, session_records
             )
         client = ClaudeSDKClient(options=call_options, transport=transport)
+
+        def started(connected: Any) -> None:
+            # As soon as there is a process, before the handshake: a resumed
+            # turn sends its request without waiting for it, and the host may
+            # be stopped (or killed) at any moment from here on.
+            nonlocal process
+            process = getattr(connected, "_process", None)
+            if process is None:
+                return
+            if record is not None:
+                # Which Claude Code this is, for whoever tidies up after a
+                # host that was killed without warning.
+                record.runtime(process.pid)
+            if on_process is not None:
+                on_process(process.pid)
+
+        client._on_transport_connected = started
         try:
             async with client:
-                process = _process(client)
                 try:
-                    if process is not None and on_process is not None:
-                        on_process(process.pid)
                     info = await client.get_server_info() or {}
                     account.update(info.get("account") or {})
                     version = info.get("claude_code_version")
+                    if accepted_versions is not None and (
+                        version not in accepted_versions
+                    ):
+                        # Not what the executable said a moment ago, or not
+                        # said at all: no reply of it is used.
+                        _stop_now(client)
+                        raise ClaudeCodeVersionError(
+                            f"Claude Code said in its handshake that it is version "
+                            f"{version}, which this host does not accept; it was "
+                            "stopped.",
+                            version=version if isinstance(version, str) else None,
+                            started=True,
+                        )
                     if on_account is not None:
                         try:
                             on_account(dict(account))

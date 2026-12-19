@@ -16,6 +16,7 @@ needs another look before it is used with that version.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -33,12 +34,14 @@ import pytest
 from claude_agent_sdk import (
     TESTED_CLAUDE_CODE_VERSIONS,
     ClaudeAgentOptions,
+    ClaudeCodeVersionError,
     ClaudeSDKClient,
     HookMatcher,
     HostTool,
     PermissionResultAllow,
     ResultMessage,
     SingleInferenceError,
+    claude_code_version,
     create_sdk_mcp_server,
     remove_orphaned_sessions,
     single_inference,
@@ -114,6 +117,7 @@ class Runtime:
         self.root = root
         self.monkeypatch = monkeypatch
         self.gateway: Any = None
+        self.groups: list[int] = []
         (root / "work").mkdir()
 
     def serve(self, *script: Any, **kwargs: Any) -> Any:
@@ -141,6 +145,9 @@ class Runtime:
 def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     made = Runtime(tmp_path.resolve(), monkeypatch)
     yield made
+    for group in made.groups:
+        with contextlib.suppress(OSError):
+            os.killpg(group, signal.SIGKILL)
     if made.gateway is not None:
         made.gateway.close()
 
@@ -1007,6 +1014,41 @@ async def test_the_handshake_names_the_credential_and_a_recorded_version(runtime
     )
 
 
+async def test_the_executable_says_the_version_its_handshake_says(runtime):
+    gateway = runtime.serve(Reply(text("Ok.")))
+    options = runtime.options()
+    installed = await claude_code_version(options.cli_path, options.env)
+    assert installed and gateway.requests == [] and gateway.other == []
+    assert not (runtime.root / "config" / "projects").exists()
+    out = await single_inference(
+        CONVERSATION, tools=[BASH], options=options, accepted_versions=[installed]
+    )
+    # What `--version` prints is what the handshake names: the first can be
+    # asked before anything is sent, which the second cannot.
+    assert out.claude_code_version == installed and len(gateway.requests) == 1
+
+
+@pytest.mark.parametrize("on_disk", [True, False])
+async def test_a_version_the_host_does_not_accept_sends_nothing(runtime, on_disk):
+    gateway = runtime.serve(Reply(text("Never.")))
+    pids: list[int] = []
+    with pytest.raises(ClaudeCodeVersionError) as failure:
+        await single_inference(
+            CONVERSATION,
+            tools=[BASH],
+            options=runtime.options(),
+            accepted_versions=("0.0.1",),
+            session_on_disk=on_disk,
+            session_records=runtime.root / "records" if on_disk else None,
+            on_process=pids.append,
+        )
+    assert failure.value.started is False
+    assert failure.value.version in TESTED_CLAUDE_CODE_VERSIONS
+    # Nothing of a call: no request, no Claude Code process, no session, no record.
+    assert gateway.requests == [] and gateway.other == [] and pids == []
+    assert session_files(runtime) == [] and not (runtime.root / "records").exists()
+
+
 @pytest.mark.parametrize("bare", [True, False])
 async def test_asking_for_the_plans_usage_is_no_model_request(runtime, bare):
     # An API key has no plan: Claude Code says so, and asking sent nothing more
@@ -1132,8 +1174,9 @@ anyio.run(main)
 """
 
 
-def killed_host(runtime: Runtime, gateway: Any) -> Path:
-    """Run a call in another process and kill it, and Claude Code, mid-reply."""
+def killed_host(runtime: Runtime, gateway: Any, alone: bool = False) -> Path:
+    """Run a call in another process and kill it, and Claude Code, mid-reply.
+    ``alone``: that process only, which leaves its Claude Code running."""
     records = runtime.root / "records"
     host = subprocess.Popen(
         [
@@ -1152,7 +1195,12 @@ def killed_host(runtime: Runtime, gateway: Any) -> Path:
     try:
         assert gateway.streaming.wait(60)
     finally:
-        os.killpg(host.pid, signal.SIGKILL)
+        if alone:
+            os.kill(host.pid, signal.SIGKILL)
+            # Whatever the test leaves of the group is ended with the test.
+            runtime.groups.append(host.pid)
+        else:
+            os.killpg(host.pid, signal.SIGKILL)
         host.wait(10)
     [file] = session_files(runtime)
     return file
@@ -1168,7 +1216,10 @@ async def test_a_killed_hosts_session_file_is_removed_afterwards(runtime):
     theirs.parent.mkdir(parents=True)
     theirs.write_text('{"type":"user"}\n')
     # Nothing removed it: this is the file a person would find among their sessions.
-    assert file.exists() and len(list((runtime.root / "records").iterdir())) == 1
+    # The record, and beside it the note of which process its Claude Code was.
+    assert file.exists() and sorted(
+        item.suffix for item in (runtime.root / "records").iterdir()
+    ) == [".json", ".runtime"]
     beside = file.with_name("11111111-2222-4333-8444-555555555555.jsonl")
     beside.write_text('{"type":"user"}\n')
 
@@ -1180,6 +1231,36 @@ async def test_a_killed_hosts_session_file_is_removed_afterwards(runtime):
     }
     assert not file.exists() and list((runtime.root / "records").iterdir()) == []
     assert beside.read_text() == theirs.read_text() == '{"type":"user"}\n'
+
+
+@posix
+async def test_a_claude_code_that_outlived_its_host_is_stopped_before_its_file_goes(
+    runtime,
+):
+    hold = threading.Event()
+    gateway = runtime.serve(Reply(text("Slow"), hold=hold))
+    file = await anyio.to_thread.run_sync(killed_host, runtime, gateway, True)
+    [note] = (runtime.root / "records").glob("*.runtime")
+    left = json.loads(note.read_text())
+    # Nobody told it to stop: it is still at its one request. Removing the file
+    # alone would not end that: it writes the session again when the reply ends
+    # (observed with Claude Code 2.1.353), and that file would have no record.
+    await anyio.sleep(0.5)
+    assert session_records.process_started(left["pid"]) == left["started"]
+
+    [done] = remove_orphaned_sessions(runtime.root / "records")
+    assert done == {
+        "session": str(file),
+        "removed": True,
+        "why": "its call ended without removing it",
+        "stopped": left["pid"],
+    }
+    assert session_records.process_started(left["pid"]) is None
+    hold.set()
+    await anyio.sleep(2)
+    assert session_files(runtime) == [] and len(gateway.requests) == 1
+    assert list((runtime.root / "records").iterdir()) == []
+    assert not list((runtime.root / "config" / "projects").iterdir())
 
 
 @posix

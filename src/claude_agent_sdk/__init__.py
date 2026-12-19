@@ -96,6 +96,7 @@ from .types import (
     HookInput,
     HookJSONOutput,
     HookMatcher,
+    HookMatcherDict,
     McpSdkServerConfig,
     McpServerConfig,
     McpServerConnectionStatus,
@@ -790,6 +791,7 @@ __all__ = [
     "MessageDisplayHookSpecificOutput",
     "HookJSONOutput",
     "HookMatcher",
+    "HookMatcherDict",
     # Agent support
     "AgentDefinition",
     "SettingSource",

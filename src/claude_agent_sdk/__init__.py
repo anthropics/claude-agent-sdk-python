@@ -38,6 +38,11 @@ from ._errors import (
     ResultError,
 )
 from ._internal._mcp_compat import build_tool_server
+from ._internal.conversation_import import (
+    conversation_to_session_entries,
+    import_conversation_to_store,
+    validate_conversation,
+)
 from ._internal.session_import import import_session_to_store
 from ._internal.session_mutations import (
     ForkSessionResult,
@@ -63,6 +68,13 @@ from ._internal.sessions import (
     list_sessions_from_store,
     list_subagents,
     list_subagents_from_store,
+)
+from ._internal.single_inference import (
+    HostTool,
+    InferenceBoundaryError,
+    SingleInference,
+    SingleInferenceError,
+    single_inference,
 )
 from ._internal.transport import Transport
 from ._version import __version__
@@ -816,6 +828,15 @@ __all__ = [
     "MirrorErrorMessage",
     "project_key_for_directory",
     "import_session_to_store",
+    # Host-owned conversations (the host runs the loop and the tools)
+    "single_inference",
+    "SingleInference",
+    "SingleInferenceError",
+    "InferenceBoundaryError",
+    "HostTool",
+    "conversation_to_session_entries",
+    "import_conversation_to_store",
+    "validate_conversation",
     # Session listing (SessionStore-backed async variants)
     "list_sessions_from_store",
     "get_session_info_from_store",

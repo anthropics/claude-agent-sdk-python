@@ -238,6 +238,7 @@ class ClaudeSDKClient:
             verbatim_prompts=self._verbatim_prompts,
             run_end_ceiling_ms=run_end_ceiling_ms(self.options.env),
             read_until_idle=self.options.wait_for_background_agents,
+            tool_aliases=self.options.tool_aliases,
         )
 
         if self.options.session_store is not None:

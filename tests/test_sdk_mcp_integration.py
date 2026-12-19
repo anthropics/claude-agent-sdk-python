@@ -2195,3 +2195,78 @@ class TestTypedDictMcpIntegration:
             first = await client.list_tools("srv")
             second = await client.list_tools("srv")
         assert first == second
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("install", [False, True])
+async def test_throng_plan_only_exposes_the_task(tmp_path, monkeypatch, install):
+    from claude_agent_sdk.throng import create_throng_plan_tool
+
+    binary = str(tmp_path / "throng") if install else "throng"
+    responses = (
+        [
+            Mock(stdout=b""),
+            Mock(stdout=binary.encode()),
+        ]
+        if install
+        else []
+    )
+    responses.append(
+        Mock(
+            stdout=b'{"type":"progress","data":"private"}\n{"type":"result","exit_code":0,"outcome":{"text":"Check callers."}}\n'
+        )
+    )
+    run = AsyncMock(side_effect=responses)
+    monkeypatch.setattr(anyio, "run_process", run)
+    planner = create_throng_plan_tool(repo=tmp_path, install=install)
+    async with connected(create_sdk_mcp_server("srv", tools=[planner])) as client:
+        [entry] = await client.list_tools("srv")
+        assert set(entry["inputSchema"]["properties"]) == {"task"}
+        run.assert_not_called()
+        task = "--yes\nreview $HOME"
+        answer = await client.call_tool("srv", "throng_plan", {"task": task})
+    assert answer["content"][0]["text"] == "Check callers."
+    assert run.await_count == (3 if install else 1)
+    if install:
+        assert run.await_args_list[0].args[0] == [
+            "mise",
+            "--no-config",
+            "install",
+            "aqua:Mattbusel/throng@0.5.20",
+        ]
+    run.assert_awaited_with(
+        [
+            binary,
+            "--repo",
+            str(tmp_path.resolve()),
+            "--mode",
+            "plan",
+            "--json",
+            "-p",
+            "-",
+        ],
+        input=task.encode(),
+    )
+
+
+@pytest.mark.anyio
+async def test_throng_rejects_overrides_and_incomplete_answers(tmp_path, monkeypatch):
+    from claude_agent_sdk.throng import create_throng_plan_tool
+
+    run = AsyncMock(
+        return_value=Mock(
+            stdout=b'{"type":"result","exit_code":0,"outcome":{"stopped":"budget","text":"private"}}'
+        )
+    )
+    monkeypatch.setattr(anyio, "run_process", run)
+    planner = create_throng_plan_tool(repo=tmp_path)
+    assert (await planner.handler({"task": "review", "install": True}))["isError"]
+    config = tmp_path / ".mcp.json"
+    config.write_text("{}")
+    assert (await planner.handler({"task": "review"}))["isError"]
+    run.assert_not_called()
+    config.unlink()
+    answer = await planner.handler({"task": "review"})
+    assert answer["isError"] and "private" not in str(answer)
+    run.side_effect = TimeoutError()
+    assert (await planner.handler({"task": "review"}))["isError"]

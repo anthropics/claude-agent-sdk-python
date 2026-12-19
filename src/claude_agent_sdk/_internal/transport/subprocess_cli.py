@@ -1029,14 +1029,26 @@ class SubprocessCLITransport(Transport):
 
         # Extract schema from output_format structure if provided
         # Expected: {"type": "json_schema", "schema": {...}}
+        output_format = self._options.output_format
         if (
-            self._options.output_format is not None
-            and isinstance(self._options.output_format, dict)
-            and self._options.output_format.get("type") == "json_schema"
+            isinstance(output_format, dict)
+            and output_format.get("type") == "json_schema"
         ):
-            schema = self._options.output_format.get("schema")
-            if schema is not None:
-                cmd.append(_flag_with_value("--json-schema", json.dumps(schema)))
+            schema = output_format.get("schema")
+            if schema is None:
+                # Without this, the caller's structured-output request would
+                # reach neither --json-schema nor any other flag: the session
+                # would run and answer in plain text. Refuse instead, naming
+                # what was sent and what a usable value looks like.
+                raise ValueError(
+                    "output_format asks for JSON schema output but carries no "
+                    f"'schema': received {output_format!r}. Pass output_format="
+                    "{'type': 'json_schema', 'schema': {'type': 'object', "
+                    "'properties': {...}}}, or leave output_format unset. "
+                    "Otherwise the SDK sends no --json-schema and the model "
+                    "answers in plain text."
+                )
+            cmd.append(_flag_with_value("--json-schema", json.dumps(schema)))
 
         # Always use streaming mode with stdin (matching TypeScript SDK)
         # This allows agents and other large configs to be sent via initialize request

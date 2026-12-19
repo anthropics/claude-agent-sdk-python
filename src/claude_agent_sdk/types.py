@@ -3077,6 +3077,11 @@ class ClaudeAgentOptions:
     When specified, the agent returns structured data matching the schema.
     Matches the Messages API structure, e.g.
     ``{"type": "json_schema", "schema": {"type": "object", "properties": {...}}}``.
+
+    A ``"json_schema"`` value must carry a ``"schema"``: one without it
+    raises ``ValueError`` when the session starts, rather than running
+    unstructured. Other ``type`` values are left to the CLI; the SDK sends no
+    ``--json-schema`` for them.
     """
 
     enable_file_checkpointing: bool = False

@@ -1,5 +1,9 @@
 """Tests for the backend-agnostic detached task spawner."""
 
+import contextvars
+import gc
+import weakref
+
 import anyio
 import pytest
 
@@ -107,6 +111,28 @@ class TestWaiterCancellation:
     def test_cancelled_waiter_trio(self):
         self._run("trio")
 
+    @pytest.mark.anyio
+    async def test_cancelled_wait_releases_context(self) -> None:
+        release = anyio.Event()
+        handle = spawn_detached(release.wait())
+        try:
+            # Only the waiter has this context, not the detached task.
+            current = contextvars.ContextVar[anyio.Event]("current")
+            token = current.set(anyio.Event())
+            ref = weakref.ref(current.get())
+            with anyio.move_on_after(0) as scope:
+                await handle.wait()
+            current.reset(token)
+
+            assert scope.cancelled_caught
+            assert not handle.done()
+            await anyio.sleep(0)
+            gc.collect()
+            assert ref() is None
+        finally:
+            release.set()
+            await handle.wait()
+
 
 class TestDoneCallback:
     def test_done_callback_asyncio(self):
@@ -201,8 +227,6 @@ class TestContextVarPropagation:
 
     @staticmethod
     def _run(backend: str) -> str:
-        import contextvars
-
         cv: contextvars.ContextVar[str] = contextvars.ContextVar(
             "cv", default="DEFAULT"
         )

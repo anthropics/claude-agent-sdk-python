@@ -11,7 +11,6 @@ never need to re-read previously appended entries.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any, cast
 
 from ..types import (
@@ -20,7 +19,7 @@ from ..types import (
     SessionStoreEntry,
     SessionSummaryEntry,
 )
-from .sessions import _COMMAND_NAME_RE, _SKIP_FIRST_PROMPT_PATTERN
+from .sessions import _COMMAND_NAME_RE, _SKIP_FIRST_PROMPT_PATTERN, _iso_to_epoch_ms
 
 __all__ = ["fold_session_summary", "summary_entry_to_sdk_info"]
 
@@ -34,18 +33,6 @@ _LAST_WINS_FIELDS: dict[str, str] = {
     "summary": "summary_hint",
     "gitBranch": "git_branch",
 }
-
-
-def _iso_to_epoch_ms(ts: Any) -> int | None:
-    """Parse an ISO-8601 timestamp string to Unix epoch milliseconds."""
-    if not isinstance(ts, str):
-        return None
-    try:
-        # Python 3.10's fromisoformat doesn't support trailing 'Z'
-        norm = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
-        return int(datetime.fromisoformat(norm).timestamp() * 1000)
-    except ValueError:
-        return None
 
 
 def _entry_text_blocks(entry: dict[str, Any]) -> list[str]:

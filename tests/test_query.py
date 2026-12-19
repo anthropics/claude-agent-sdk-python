@@ -1210,6 +1210,30 @@ class TestRunEndCeiling:
             "open_right_after_second_result": True,
         }
 
+    def test_init_stops_the_ceiling(self):
+        """The woken turn's system/init frame starts it, even when its first
+        assistant frame comes after the ceiling."""
+        checks = {}
+
+        async def frames(end_input_calls, writes):
+            yield _session_state("running")
+            yield _make_result("uuid-r1")
+            yield {
+                "type": "system",
+                "subtype": "init",
+                "uuid": "uuid-init",
+                "session_id": "test",
+            }
+            await anyio.sleep(0.3)
+            checks["open_during_turn"] = not end_input_calls
+            yield _assistant()
+            yield _make_result("uuid-r2")
+            await _until(lambda: bool(end_input_calls))
+
+        _run_query_over(frames, env=self._FAST)
+
+        assert checks == {"open_during_turn": True}
+
     def test_subagent_messages_do_not_stop_the_ceiling(self):
         """Only main-thread activity is a new turn; a background agent's own
         messages are the very work the ceiling bounds."""

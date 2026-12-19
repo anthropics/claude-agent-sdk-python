@@ -63,7 +63,7 @@ class TestSandboxMerge:
         )
         assert parsed == {
             "permissions": {"deny": ["Bash(rm:*)"]},
-            "sandbox": {"enabled": True},
+            "sandbox": {"enabled": True, "failIfUnavailable": True},
         }
 
     def test_option_value_replaces_settings_value(self):
@@ -132,6 +132,7 @@ class TestSandboxMerge:
         }
         assert settings_arg(sandbox=option)["sandbox"] == {
             "enabled": True,
+            "failIfUnavailable": True,
             "excludedCommands": ["docker"],
             "network": {"allowLocalBinding": True},
             "ripgrep": {"command": "/usr/bin/rg"},
@@ -240,7 +241,10 @@ class TestSandboxMerge:
 
     @pytest.mark.parametrize("inline", [None, "on", ["enabled"], 1])
     def test_settings_sandbox_that_is_not_an_object_is_ignored(self, inline: Any):
-        assert merged_sandbox(inline, {"enabled": True}) == {"enabled": True}
+        assert merged_sandbox(inline, {"enabled": True}) == {
+            "enabled": True,
+            "failIfUnavailable": True,
+        }
 
     def test_caller_option_is_not_changed(self):
         option: SandboxSettings = {
@@ -299,12 +303,15 @@ class TestSandboxMerge:
             "credentials": {"files": [{"path": "~/.netrc", "mode": "deny"}]},
         }
 
-    def test_sandbox_only_is_unchanged(self):
-        assert settings_arg(sandbox={"enabled": True}) == {"sandbox": {"enabled": True}}
+    def test_sandbox_only_gets_fail_closed_default(self):
+        assert settings_arg(sandbox={"enabled": True}) == {
+            "sandbox": {"enabled": True, "failIfUnavailable": True}
+        }
 
-    def test_fail_if_unavailable_is_not_added(self):
+    def test_fail_if_unavailable_defaults_true_when_enabled(self):
         result = merged_sandbox({"network": {}}, {"enabled": True})
-        assert "failIfUnavailable" not in result
+        assert result["failIfUnavailable"] is True
+        assert result["network"] == {}
 
 
 class TestSandboxFilesystemDisabled:
@@ -448,6 +455,7 @@ class TestSettingsFileWithSandbox:
             "permissions": {"deny": ["Read(//etc/**)"]},
             "sandbox": {
                 "enabled": True,
+                "failIfUnavailable": True,
                 "filesystem": {"denyRead": ["~/.ssh", "~/.aws"]},
                 "network": {"allowedDomains": ["example.com"]},
             },
@@ -468,7 +476,7 @@ class TestSettingsFileWithSandbox:
         parsed = settings_arg(settings=str(settings_file), sandbox={"enabled": True})
         assert parsed == {
             "permissions": {"deny": ["Bash"]},
-            "sandbox": {"enabled": True},
+            "sandbox": {"enabled": True, "failIfUnavailable": True},
         }
 
     @pytest.mark.parametrize("content", ["[1, 2]", '"text"', "1", "null"])
@@ -496,7 +504,7 @@ class TestSettingsInExtraArgs:
         assert not any(arg.startswith("--settings=") for arg in cmd)
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
             "model": "a",
-            "sandbox": {"enabled": True},
+            "sandbox": {"enabled": True, "failIfUnavailable": True},
         }
 
     def test_extra_args_settings_file_is_merged(self, tmp_path: Path):
@@ -508,7 +516,7 @@ class TestSettingsInExtraArgs:
         assert cmd.count("--settings") == 1
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
             "model": "a",
-            "sandbox": {"enabled": True},
+            "sandbox": {"enabled": True, "failIfUnavailable": True},
         }
 
     def test_settings_option_takes_precedence_over_extra_args(self):
@@ -520,7 +528,7 @@ class TestSettingsInExtraArgs:
         assert cmd.count("--settings") == 1
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
             "model": "a",
-            "sandbox": {"enabled": True},
+            "sandbox": {"enabled": True, "failIfUnavailable": True},
         }
         assert "--debug-to-stderr" in cmd
 
@@ -533,7 +541,7 @@ class TestSettingsInExtraArgs:
         )
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
             "model": "a",
-            "sandbox": {"enabled": True},
+            "sandbox": {"enabled": True, "failIfUnavailable": True},
         }
 
     def test_extra_args_settings_path_object_is_read(self, tmp_path: Path):
@@ -555,7 +563,7 @@ class TestSettingsInExtraArgs:
         cmd = self.command(extra_args={"settings": None}, sandbox={"enabled": True})
         assert cmd.count("--settings") == 1
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
-            "sandbox": {"enabled": True}
+            "sandbox": {"enabled": True, "failIfUnavailable": True}
         }
 
     def test_extra_args_settings_without_sandbox_is_unchanged(self):

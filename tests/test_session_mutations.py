@@ -110,6 +110,14 @@ class TestTryAppend:
         _try_append(f, "line3\n")
         assert f.read_text() == "line1\nline2\nline3\n"
 
+    def test_append_to_file_without_trailing_newline(self, tmp_path: Path):
+        """A transcript without a trailing newline gets one before the entry."""
+        f = tmp_path / "test.jsonl"
+        f.write_text('{"type":"assistant"}')
+        result = _try_append(f, '{"type":"tag"}\n')
+        assert result is True
+        assert f.read_text() == '{"type":"assistant"}\n{"type":"tag"}\n'
+
 
 # ---------------------------------------------------------------------------
 # rename_session() tests

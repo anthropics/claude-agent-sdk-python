@@ -160,6 +160,50 @@ def test_initialize_omits_forward_subagent_text_by_default():
     )
 
 
+def test_initialize_sends_tool_aliases():
+    """toolAliases reaches initialize as given; the caller's map is not kept by reference."""
+    aliases = {"Bash": "mcp__workspace__bash"}
+    sent = _capture_initialize_request(tool_aliases=aliases)
+    assert sent["toolAliases"] == {"Bash": "mcp__workspace__bash"}
+    assert sent["toolAliases"] is not aliases
+
+
+def test_initialize_omits_tool_aliases_when_unset_or_empty():
+    assert "toolAliases" not in _capture_initialize_request()
+    assert "toolAliases" not in _capture_initialize_request(tool_aliases=None)
+    assert "toolAliases" not in _capture_initialize_request(tool_aliases={})
+
+
+def test_tool_aliases_option_reaches_initialize():
+    """query() forwards ClaudeAgentOptions.tool_aliases to the initialize request."""
+
+    async def _test():
+        mock_transport = _make_mock_transport(messages=_ASSISTANT_AND_RESULT)
+        captured: dict = {}
+
+        async def fake_send(self, request, timeout=60.0):
+            if request.get("subtype") == "initialize":
+                captured.update(request)
+            return {}
+
+        with (
+            patch(
+                "claude_agent_sdk._internal.client.SubprocessCLITransport"
+            ) as mock_cls,
+            patch.object(Query, "_send_control_request", fake_send),
+        ):
+            mock_cls.return_value = mock_transport
+            async for _ in query(
+                prompt="Hello",
+                options=ClaudeAgentOptions(tool_aliases={"Bash": "mcp__w__bash"}),
+            ):
+                pass
+
+        assert captured["toolAliases"] == {"Bash": "mcp__w__bash"}
+
+    anyio.run(_test)
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize(
     ("option", "field"),

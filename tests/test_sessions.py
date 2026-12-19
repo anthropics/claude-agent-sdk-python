@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -538,6 +540,32 @@ class TestListSessions:
         sessions = list_sessions(directory=project_path, include_worktrees=False)
         assert len(sessions) == 1
         assert sessions[0].first_prompt == "main session"
+
+    def test_include_worktrees_from_subdirectory_includes_repo_root(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """A repo subdirectory lists sessions stored for the sole worktree root."""
+        if shutil.which("git") is None:
+            pytest.skip("git is not installed")
+
+        repo = tmp_path / "repo"
+        subdir = repo / "packages" / "app"
+        subdir.mkdir(parents=True)
+        subprocess.run(
+            ["git", "init", "-q"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+        root = os.path.realpath(repo)
+        project_dir = _make_project_dir(claude_config_dir, root)
+        sid, _ = _make_session_file(project_dir, cwd=root)
+
+        sessions = list_sessions(directory=str(subdir))
+
+        assert [session.session_id for session in sessions] == [sid]
+        assert get_session_info(sid, directory=str(subdir)) is not None
 
     def test_limit_zero_returns_all(self, claude_config_dir: Path, tmp_path: Path):
         """limit=0 or negative returns all sessions (TS: limit > 0 check)."""

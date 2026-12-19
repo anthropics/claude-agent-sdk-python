@@ -664,9 +664,13 @@ def _list_sessions_for_project(
     else:
         worktree_paths = []
 
-    # No worktrees (or git not available / scanning disabled) —
-    # just scan the single project dir
-    if len(worktree_paths) <= 1:
+    # No worktrees, or the sole worktree is the requested directory itself —
+    # just scan that project dir. From a repository subdirectory git reports
+    # the worktree root instead, so that case still needs the worktree scan.
+    if all(
+        os.path.normcase(_canonicalize_path(wt)) == os.path.normcase(canonical_dir)
+        for wt in worktree_paths
+    ):
         project_dir = _find_project_dir(canonical_dir)
         if project_dir is None:
             return []

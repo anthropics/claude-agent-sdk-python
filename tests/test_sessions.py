@@ -6,6 +6,7 @@ import json
 import os
 import uuid
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -404,6 +405,63 @@ class TestListSessions:
             directory=project_path, offset=100, include_worktrees=False
         )
         assert len(page_empty) == 0
+
+    def test_page_skips_reads_only_after_enough_eligible_sessions(
+        self, claude_config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        project = str(tmp_path.resolve())
+        directory = _make_project_dir(claude_config_dir, project)
+        _, hidden = _make_session_file(directory, is_sidechain=True, mtime=120)
+        _, newest = _make_session_file(directory, mtime=100)
+        _, early = _make_session_file(directory, mtime=50)
+        winner, promoted = _make_session_file(directory, mtime=80)
+        _, tied = _make_session_file(directory, mtime=80)
+        _, older = _make_session_file(directory, mtime=79)
+        order = [hidden, newest, early, promoted, tied, older]
+        iterdir = Path.iterdir
+        monkeypatch.setattr(
+            Path, "iterdir", lambda p: iter(order) if p == directory else iterdir(p)
+        )
+
+        out_of_page_read = Mock(return_value=b"")
+        original_open = Path.open
+
+        def track_open(path, *args, **kwargs):
+            handle = original_open(path, *args, **kwargs)
+            if path in (tied, older):
+                handle.read = out_of_page_read
+            return handle
+
+        monkeypatch.setattr(Path, "open", track_open)
+        page = list_sessions(
+            directory=project, include_worktrees=False, offset=1, limit=1
+        )
+        assert [s.session_id for s in page] == [winner]
+        out_of_page_read.assert_not_called()
+
+    def test_page_observes_mtime_when_transcript_is_opened(
+        self, claude_config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        project = str(tmp_path.resolve())
+        directory = _make_project_dir(claude_config_dir, project)
+        _, first = _make_session_file(directory, mtime=100)
+        winner, later = _make_session_file(directory, mtime=50)
+        iterdir = Path.iterdir
+        monkeypatch.setattr(
+            Path,
+            "iterdir",
+            lambda p: iter((first, later)) if p == directory else iterdir(p),
+        )
+        original_open = Path.open
+
+        def open_and_touch(path, *args, **kwargs):
+            if path == later:
+                os.utime(later, (150, 150))
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_and_touch)
+        page = list_sessions(directory=project, include_worktrees=False, limit=1)
+        assert [(s.session_id, s.last_modified) for s in page] == [(winner, 150_000)]
 
     def test_filters_sidechain_sessions(self, claude_config_dir: Path, tmp_path: Path):
         """Sessions with isSidechain:true are filtered out."""

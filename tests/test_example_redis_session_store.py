@@ -15,6 +15,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -190,6 +191,25 @@ class TestLoad:
 
 
 class TestListSessions:
+    @pytest.mark.anyio
+    async def test_continue_uses_latest_append_in_same_millisecond(
+        self, store: SessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_agent_sdk._internal.session_resume import (
+            _resolve_continue_candidate,
+        )
+
+        monkeypatch.setattr(_module, "time", SimpleNamespace(time=lambda: 1700000000.0))
+        first = "11111111-1111-4111-8111-111111111111"
+        second = "22222222-2222-4222-8222-222222222222"
+        # With equal scores Redis returns the lexicographically smaller ID first.
+        for sid in (first, second, first):
+            await store.append(
+                {"project_key": "proj", "session_id": sid}, [{"type": "user"}]
+            )
+            candidate = await _resolve_continue_candidate(store, "proj", 5)
+            assert candidate is not None and candidate[0] == sid
+
     @pytest.mark.anyio
     async def test_scoped_by_project_with_mtime(self, store: SessionStore) -> None:
         await store.append({"project_key": "proj", "session_id": "a"}, [{"type": "x"}])

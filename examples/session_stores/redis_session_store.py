@@ -89,6 +89,7 @@ class RedisSessionStore(SessionStore):
 
     def __init__(self, client: redis.Redis, prefix: str = "") -> None:
         self._client = client
+        self._last_mtime = 0
         # Normalize: non-empty prefix always ends in exactly one ':'; empty
         # stays empty so keys never start with a stray separator.
         self._prefix = re.sub(r":+$", "", prefix) + ":" if prefix else ""
@@ -129,9 +130,13 @@ class RedisSessionStore(SessionStore):
             # Only main-transcript appends bump the session index — matches
             # InMemorySessionStore.list_sessions()'s "no subpath" filter and
             # the S3 adapter's main-parts-only mtime derivation.
+            # Redis breaks score ties by session ID, which can make --continue
+            # resume an older session. Like InMemorySessionStore, keep mtimes
+            # increasing for sequential appends through this instance.
+            self._last_mtime = max(int(time.time() * 1000), self._last_mtime + 1)
             pipe.zadd(
                 self._sessions_key(key["project_key"]),
-                {key["session_id"]: int(time.time() * 1000)},
+                {key["session_id"]: self._last_mtime},
             )
         await pipe.execute()
 

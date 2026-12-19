@@ -331,9 +331,9 @@ def _validate_skill_name(name: str) -> None:
         raise ValueError(
             "Invalid skill name '*': use skills=\"all\" to enable every skill."
         )
-    if name.endswith(":*") or name.endswith(" *"):
+    if "*" in name:
         raise ValueError(
-            f"Invalid skill name {name!r}: wildcard-suffix names are not"
+            f"Invalid skill name {name!r}: wildcard names are not"
             " allowed; list each skill by its exact name."
         )
     if name.startswith("/"):
@@ -342,16 +342,11 @@ def _validate_skill_name(name: str) -> None:
             " '/'. The skills option takes the canonical name, not the"
             " slash-command form."
         )
-    if "\\\\" in name:
+    if "\\" in name:
         raise ValueError(
-            f"Invalid skill name {name!r}: consecutive backslashes are not"
-            " allowed — the per-rule parser collapses them, so the rule"
-            " would name a different skill."
-        )
-    if name.endswith("\\"):
-        raise ValueError(
-            f"Invalid skill name {name!r}: names may not end with an"
-            " unpaired backslash."
+            f"Invalid skill name {name!r}: backslashes are not"
+            " allowed — the per-rule parser treats a backslash as an"
+            " escape, so the rule would name a different skill."
         )
 
 

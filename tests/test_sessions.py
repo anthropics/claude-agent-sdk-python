@@ -180,6 +180,21 @@ class TestHelpers:
         text = '{"summary":"first"}\n{"summary":"second"}\n{"summary":"third"}'
         assert _extract_last_json_string_field(text, "summary") == "third"
 
+    def test_extract_json_string_field_mixed_spacing_returns_first(self):
+        text = '{"cwd": "/older"}\n{"cwd":"/newer"}'
+        assert _extract_json_string_field(text, "cwd") == "/older"
+
+    def test_extract_last_json_string_field_mixed_spacing_returns_last(self):
+        text = '{"title":"older"}\n{"title": "newer"}'
+        assert _extract_last_json_string_field(text, "title") == "newer"
+        text = '{"title": "older"}\n{"title":"newer"}'
+        assert _extract_last_json_string_field(text, "title") == "newer"
+
+    def test_extract_json_string_field_skips_truncated_value(self):
+        text = '{"cwd": "/done"}\n{"cwd":"/cut off'
+        assert _extract_json_string_field(text, "cwd") == "/done"
+        assert _extract_last_json_string_field(text, "cwd") == "/done"
+
     def test_extract_first_prompt_simple(self):
         head = json.dumps({"type": "user", "message": {"content": "Hello!"}}) + "\n"
         assert _extract_first_prompt_from_head(head) == "Hello!"

@@ -14,17 +14,17 @@ from typing import Any
 import anyio
 import pytest
 
-from claude_agent_sdk import ClaudeAgentOptions, HookMatcher, InMemorySessionStore
-from claude_agent_sdk._internal import single_inference as module
-from claude_agent_sdk._internal.transport import Transport
-from claude_agent_sdk.experimental import (
-    BOUNDARY_ENV,
-    DEFAULT_ENV,
+from claude_agent_sdk import (
+    ClaudeAgentOptions,
+    HookMatcher,
     HostTool,
     InferenceBoundaryError,
+    InMemorySessionStore,
     SingleInferenceError,
     single_inference,
 )
+from claude_agent_sdk._internal import single_inference as module
+from claude_agent_sdk._internal.transport import Transport
 
 BASH = HostTool(
     "bash",
@@ -283,8 +283,8 @@ def test_options_the_call_owns_are_forced():
     assert built.extra_args == {"no-session-persistence": None}
     # A caller may change a default, never a boundary setting.
     assert built.env["CLAUDE_CODE_MAX_RETRIES"] == "3"
-    assert DEFAULT_ENV["CLAUDE_CODE_MAX_RETRIES"] == "0"
-    for name, value in BOUNDARY_ENV.items():
+    assert module.DEFAULT_ENV["CLAUDE_CODE_MAX_RETRIES"] == "0"
+    for name, value in module.BOUNDARY_ENV.items():
         assert built.env[name] == value
     assert built.env["CLAUDE_CODE_RESUME_PROMPT"] == module.CONTINUATION_TEXT
 

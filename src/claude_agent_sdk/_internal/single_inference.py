@@ -1,7 +1,7 @@
 """One model reply for a host application that runs its own agent loop.
 
-EXPERIMENTAL. :func:`single_inference` is for a host that owns the
-conversation, the tools and the loop, and wants Claude Code to do one thing:
+:func:`single_inference` is for a host that owns the conversation, the tools
+and the loop, and wants Claude Code to do one thing:
 send the host's conversation to the model once and hand back what the model
 said. It is the counterpart of importing a conversation into a disposable
 session and asking for one tool turn.
@@ -39,8 +39,9 @@ reservation comes only from the API side, as in the contract tests.
 What Claude Code still adds to the request is outside this module's control
 (its identity line in the system prompt, environment reminders next to the
 last user message unless ``--bare`` is used, the ``mcp__<server>__`` prefix on
-tool names, its own sampling parameters). See the experiment notes that ship
-with the host for measurements.
+tool names, its own sampling parameters). The behavior steps 2 and 5 rely on
+is observed on Claude Code 2.1.353 rather than documented;
+``tests/test_single_inference_runtime.py`` pins it against a real CLI.
 """
 
 from __future__ import annotations

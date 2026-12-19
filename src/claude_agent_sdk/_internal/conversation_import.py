@@ -1,13 +1,13 @@
 """Turn a conversation a host application owns into resumable session entries.
 
-EXPERIMENTAL, and an interoperability experiment rather than a supported
-interface. A :class:`~claude_agent_sdk.types.SessionStore` is documented as
-holding opaque entries that Claude Code wrote itself. This module *writes* such
-entries from a Messages API conversation (``[{"role": ..., "content": ...}]``)
-so that Claude Code resumes a history it never produced. The entry shape is
-Claude Code's on-disk transcript format, which is internal and may change in
-any release: every caller needs a contract test against the Claude Code version
-it ships with (see ``tests/test_single_inference_runtime.py``).
+A :class:`~claude_agent_sdk.types.SessionStore` is documented as holding
+opaque entries that Claude Code wrote itself. This module *writes* such entries
+from a Messages API conversation (``[{"role": ..., "content": ...}]``) so that
+Claude Code resumes a history it never produced. The entry shape is Claude
+Code's on-disk transcript format, which is internal to Claude Code and may
+change in any of its releases: ``tests/test_single_inference_runtime.py`` is
+the contract test that pins it, and a caller should run it against the Claude
+Code version it ships with.
 
 Only the minimal row shape is written: ``user`` and ``assistant`` rows chained
 by ``parentUuid``. Claude Code's own bookkeeping rows are left

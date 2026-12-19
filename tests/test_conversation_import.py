@@ -6,14 +6,15 @@ from datetime import datetime, timezone
 import anyio
 import pytest
 
-from claude_agent_sdk import InMemorySessionStore, project_key_for_directory
-from claude_agent_sdk._cli_version import __cli_version__
-from claude_agent_sdk._internal.conversation_import import ends_with_tool_results_only
-from claude_agent_sdk.experimental import (
+from claude_agent_sdk import (
+    InMemorySessionStore,
     conversation_to_session_entries,
     import_conversation_to_store,
+    project_key_for_directory,
     validate_conversation,
 )
+from claude_agent_sdk._cli_version import __cli_version__
+from claude_agent_sdk._internal.conversation_import import ends_with_tool_results_only
 
 SID = "0b0f3f6e-3c3b-4d0e-9c53-0f6f2f8a1101"
 CALL = {"type": "tool_use", "id": "call_1", "name": "bash", "input": {"command": "ls"}}

@@ -10,8 +10,8 @@ They are skipped unless ``CLAUDE_AGENT_SDK_TEST_CLI`` names the executable::
         python -m pytest tests/test_single_inference_runtime.py
 
 What they pin is observed behavior of one Claude Code version, not a
-documented interface. A failure after a CLI upgrade means the experimental
-interfaces need another look before they are used with that version.
+documented interface. A failure after a CLI upgrade means single_inference()
+needs another look before it is used with that version.
 """
 
 from __future__ import annotations
@@ -31,15 +31,13 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     HookMatcher,
+    HostTool,
     PermissionResultAllow,
     ResultMessage,
-    create_sdk_mcp_server,
-    tool,
-)
-from claude_agent_sdk.experimental import (
-    HostTool,
     SingleInferenceError,
+    create_sdk_mcp_server,
     single_inference,
+    tool,
 )
 
 # The suite runs with --import-mode=importlib, so a sibling helper is loaded by path.

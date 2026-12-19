@@ -23,7 +23,6 @@ from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from typing import Any
 
-import anyio
 import sniffio
 
 logger = logging.getLogger(__name__)
@@ -77,13 +76,13 @@ class _AsyncioTaskHandle(TaskHandle):
         # Awaiting the task object directly would tie the two tasks together:
         # cancelling the waiter cancels the wrapped task as well, and the
         # waiter cannot tell its own CancelledError from the wrapped task's,
-        # so it would swallow a cancellation meant for itself. Waiting on a
-        # completion event keeps the waiter independently cancellable, like
-        # the trio handle.
+        # so it would swallow a cancellation meant for itself. asyncio.wait
+        # leaves the task running and removes its completion callback (and
+        # the waiter's context) if the waiter is cancelled.
         if not self._task.done():
-            finished = anyio.Event()
-            self._task.add_done_callback(lambda _t: finished.set())
-            await finished.wait()
+            import asyncio
+
+            await asyncio.wait({self._task})
         if self._task.cancelled():
             return
         exc = self._task.exception()

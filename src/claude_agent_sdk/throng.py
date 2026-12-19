@@ -2,7 +2,11 @@
 
 import json
 import math
+import os
+import signal
 import subprocess
+import sys
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +15,32 @@ import anyio
 from . import SdkMcpTool
 
 _RELEASE = "aqua:Mattbusel/throng@0.5.20"
+
+
+async def _run(command: list[str], *, data: bytes = b"") -> bytes:
+    # A check started by Throng may outlive its parent and hold stdout open.
+    async with await anyio.open_process(
+        command, stderr=subprocess.DEVNULL, start_new_session=sys.platform != "win32"
+    ) as process:
+        try:
+            assert process.stdin and process.stdout
+            async with process.stdin:
+                if data:
+                    await process.stdin.send(data)
+            output = bytearray()
+            async for chunk in process.stdout:
+                output.extend(chunk)
+            code = await process.wait()
+        except BaseException:
+            with suppress(ProcessLookupError):
+                if sys.platform != "win32":
+                    os.killpg(process.pid, signal.SIGKILL)
+                elif process.returncode is None:
+                    process.kill()
+            raise
+    if code:
+        raise subprocess.CalledProcessError(code, command)
+    return bytes(output)
 
 
 def create_throng_plan_tool(
@@ -56,16 +86,14 @@ def create_throng_plan_tool(
                 binary = "throng"
                 if install:
                     # Resolve the executable so cancellation targets Throng directly.
-                    await anyio.run_process(
-                        ["mise", "--no-config", "install", _RELEASE]
-                    )
-                    resolved = await anyio.run_process(
+                    await _run(["mise", "--no-config", "install", _RELEASE])
+                    resolved = await _run(
                         ["mise", "--no-config", "which", "--tool", _RELEASE, "throng"]
                     )
-                    binary = resolved.stdout.decode().strip()
+                    binary = resolved.decode().strip()
                     if not Path(binary).is_absolute():
                         return result("Could not locate Throng.", error=True)
-                proc = await anyio.run_process(
+                proc = await _run(
                     [
                         binary,
                         "--repo",
@@ -76,11 +104,16 @@ def create_throng_plan_tool(
                         "-p",
                         "-",
                     ],
-                    input=task.encode(),
+                    data=task.encode(),
                 )
         except TimeoutError:
             return result("Throng timed out.", error=True)
-        except (OSError, subprocess.CalledProcessError, UnicodeError):
+        except (
+            OSError,
+            subprocess.CalledProcessError,
+            UnicodeError,
+            anyio.BrokenResourceError,
+        ):
             return result(
                 "Could not run Throng. Check installation and model settings.",
                 error=True,
@@ -88,7 +121,7 @@ def create_throng_plan_tool(
 
         # Earlier JSONL events may echo the task, tool output or repository data.
         try:
-            final = json.loads(proc.stdout.rstrip().split(b"\n")[-1])
+            final = json.loads(proc.rstrip().split(b"\n")[-1])
         except (ValueError, UnicodeError):
             final = None
         if (

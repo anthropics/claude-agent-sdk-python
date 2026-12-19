@@ -215,6 +215,7 @@ class PostgresSessionStore(SessionStore):
             SELECT session_id, MAX(mtime) AS mtime FROM {self._table}
             WHERE project_key = $1 AND subpath = ''
             GROUP BY session_id
+            ORDER BY MAX(mtime) DESC, MAX(seq) DESC
             """,
             project_key,
         )

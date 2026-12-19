@@ -2994,6 +2994,48 @@ class TestDashLeadingOptionValues:
         )
 
 
+class TestOutputFormat:
+    """A json_schema output_format without a schema is refused, not dropped."""
+
+    def test_json_schema_without_a_schema_raises(self):
+        options = make_options(output_format={"type": "json_schema"})
+        transport = SubprocessCLITransport(prompt="test", options=options)
+        with pytest.raises(ValueError) as excinfo:
+            transport._build_command()
+        message = str(excinfo.value)
+        assert "output_format" in message
+        assert "{'type': 'json_schema'}" in message
+        assert "--json-schema" in message
+
+    def test_json_schema_with_an_explicit_null_schema_raises(self):
+        options = make_options(output_format={"type": "json_schema", "schema": None})
+        transport = SubprocessCLITransport(prompt="test", options=options)
+        with pytest.raises(ValueError, match="output_format"):
+            transport._build_command()
+
+    def test_json_schema_with_an_empty_schema_is_sent(self):
+        cmd = SubprocessCLITransport(
+            prompt="test",
+            options=make_options(output_format={"type": "json_schema", "schema": {}}),
+        )._build_command()
+        assert json.loads(flag_value(cmd, "--json-schema")) == {}
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            {"type": "text"},
+            {},
+            {"schema": {"type": "object"}},
+            ["not", "a", "dict"],
+        ],
+    )
+    def test_other_shapes_are_left_alone(self, value):
+        cmd = SubprocessCLITransport(
+            prompt="test", options=make_options(output_format=value)
+        )._build_command()
+        assert not any(arg.startswith("--json-schema") for arg in cmd)
+
+
 class TestValueTypes:
     """A value reaches the CLI as the text it would have as its own argument."""
 

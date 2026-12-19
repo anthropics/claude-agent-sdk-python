@@ -14,13 +14,34 @@ on:
         default: ''
 
 jobs:
+  # Every other job waits on this one, so an invalid version stops the run before
+  # anything is built.
+  check-version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python scripts/update_version.py --check "$VERSION"
+
   build-wheels:
+    needs: check-version
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -33,7 +54,9 @@ jobs:
         shell: bash
 
       - name: Build wheel with bundled CLI
-        run: python scripts/build_wheel.py --version "${{ inputs.version }}" --skip-sdist --clean --recompress zopfli --no-isolation
+        env:
+          SDK_VERSION: ${{ inputs.version }}
+        run: python scripts/build_wheel.py --version "$SDK_VERSION" --skip-sdist --clean --recompress zopfli --no-isolation
         shell: bash
 
       - uses: actions/upload-artifact@v4
@@ -309,7 +332,17 @@ jobs:
       - name: Push to main
         run: |
           git remote set-url origin git@github.com:anthropics/claude-agent-sdk-python.git
-          git push origin main
+          # If main moved during the run, merge the release into it. The files are
+          # already on PyPI, so stopping here would leave main and the tag behind.
+          if ! git push origin main; then
+            release=$(git rev-parse --verify refs/heads/main)
+            git fetch origin main
+            git checkout --detach FETCH_HEAD
+            git merge -m "chore: merge release v$VERSION into main" "$release"
+            git push origin HEAD:refs/heads/main
+            # The tag goes on the commit that was released.
+            git checkout main
+          fi
 
       - name: Create tag and GitHub Release
         env:

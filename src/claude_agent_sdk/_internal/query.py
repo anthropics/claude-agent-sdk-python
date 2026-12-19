@@ -7,7 +7,7 @@ import os
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import anyio
 from anyio.lowlevel import checkpoint
@@ -24,14 +24,15 @@ from ..types import (
     PermissionMode,
     PermissionResultAllow,
     PermissionResultDeny,
-    PermissionUpdate,
     SDKControlPermissionRequest,
     SDKControlRequest,
     SDKControlResponse,
+    SDKControlSetPermissionModeResponse,
     SDKHookCallbackRequest,
     ToolPermissionContext,
 )
 from ._task_compat import TaskHandle, spawn_detached
+from .permissions import answer_permission_request
 from .sdk_mcp_bridge import SdkMcpBridge
 from .transport import Transport
 
@@ -178,31 +179,6 @@ def _error_result_text(message: dict[str, Any]) -> str:
     if status is not None:
         return f"API error (HTTP {status})"
     return "unknown error"
-
-
-def _permission_updates_to_wire(
-    updates: list[PermissionUpdate],
-) -> list[dict[str, Any]] | None:
-    """Convert the permission updates of a ``can_use_tool`` allow result.
-
-    Returns ``None``, and logs a warning, if any update cannot be converted.
-    The updates are sent all together or not at all, because the one that
-    failed may be a restriction the others were meant to come with.
-    """
-    wire: list[dict[str, Any]] = []
-    for index, update in enumerate(updates):
-        try:
-            wire.append(update.to_dict())
-        except ValueError as e:
-            logger.warning(
-                "The can_use_tool callback allowed the tool call, but none of its "
-                "permission updates were applied, because updated_permissions[%d] "
-                "cannot be sent: %s",
-                index,
-                e,
-            )
-            return None
-    return wire
 
 
 def _convert_hook_output_for_cli(hook_output: dict[str, Any]) -> dict[str, Any]:
@@ -806,6 +782,9 @@ class Query:
             logger.debug("Read task cancelled")
             raise  # Re-raise to properly handle cancellation
         except Exception as e:
+            if self._closed:
+                # close() stopped the CLI, which is not a crash.
+                return
             # When the CLI emits a result with is_error=True (e.g.
             # error_max_turns, error_during_execution, or an API failure) it
             # then exits non-zero on purpose, for shell-script consumers. The
@@ -881,67 +860,9 @@ class Query:
 
             if subtype == "can_use_tool":
                 permission_request: SDKControlPermissionRequest = request_data  # type: ignore[assignment]
-                original_input = permission_request["input"]
-                # Handle tool permission request
-                if not self.can_use_tool:
-                    raise Exception("canUseTool callback is not provided")
-
-                context = ToolPermissionContext(
-                    signal=None,  # TODO: Add abort signal support
-                    suggestions=[
-                        PermissionUpdate.from_dict(s)
-                        for s in (
-                            permission_request.get("permission_suggestions") or []
-                        )
-                    ],
-                    tool_use_id=permission_request.get("tool_use_id"),
-                    agent_id=permission_request.get("agent_id"),
-                    blocked_path=permission_request.get("blocked_path"),
-                    decision_reason=permission_request.get("decision_reason"),
-                    title=permission_request.get("title"),
-                    display_name=permission_request.get("display_name"),
-                    description=permission_request.get("description"),
-                    auto_mode_unchecked=(
-                        permission_request.get("auto_mode_unchecked") is True
-                    ),
+                response_data = await answer_permission_request(
+                    self.can_use_tool, permission_request
                 )
-
-                tool_name = permission_request["tool_name"]
-                response = await self.can_use_tool(
-                    tool_name,
-                    permission_request["input"],
-                    context,
-                )
-
-                # Convert PermissionResult to expected dict format
-                if isinstance(response, PermissionResultAllow):
-                    response_data = {
-                        "behavior": "allow",
-                        "updatedInput": (
-                            response.updated_input
-                            if response.updated_input is not None
-                            else original_input
-                        ),
-                    }
-                    if response.updated_permissions is not None:
-                        updates = _permission_updates_to_wire(
-                            response.updated_permissions
-                        )
-                        if updates is not None:
-                            response_data["updatedPermissions"] = updates
-                elif isinstance(response, PermissionResultDeny):
-                    # Claude Code can put this message in an error tool result, and the
-                    # API refuses one with empty content.
-                    deny_message = response.message
-                    if not deny_message or deny_message.isspace():
-                        deny_message = f"Permission to use {tool_name} has been denied."
-                    response_data = {"behavior": "deny", "message": deny_message}
-                    if response.interrupt:
-                        response_data["interrupt"] = response.interrupt
-                else:
-                    raise TypeError(
-                        f"Tool permission callback must return PermissionResult (PermissionResultAllow or PermissionResultDeny), got {type(response)}"
-                    )
 
             elif subtype == "hook_callback":
                 hook_callback_request: SDKHookCallbackRequest = request_data  # type: ignore[assignment]
@@ -1100,14 +1021,23 @@ class Query:
         self.interrupted = True
         await self._send_control_request({"subtype": "interrupt"})
 
-    async def set_permission_mode(self, mode: PermissionMode) -> None:
-        """Change permission mode."""
-        await self._send_control_request(
+    async def set_permission_mode(
+        self, mode: PermissionMode
+    ) -> SDKControlSetPermissionModeResponse | None:
+        """Change permission mode. See ``ClaudeSDKClient.set_permission_mode()``."""
+        response = await self._send_control_request(
             {
                 "subtype": "set_permission_mode",
                 "mode": mode,
             }
         )
+        current = response.get("mode")
+        # "manual" is Claude Code's alias for "default".
+        if current == "manual":
+            current = "default"
+        if current in get_args(PermissionMode):
+            return {"mode": cast(PermissionMode, current)}
+        return None
 
     async def set_model(self, model: str | None) -> None:
         """Change the AI model."""
@@ -1589,7 +1519,12 @@ class Query:
         (~20s worst case).
         """
         with anyio.CancelScope(shield=True):
-            await self._close_impl()
+            try:
+                await self._close_impl()
+            finally:
+                # A raw asyncio cancellation gets past the shield, and must not skip
+                # this.
+                await self.transport.close()
 
     async def _close_impl(self) -> None:
         self._closed = True
@@ -1614,7 +1549,6 @@ class Query:
         # EndOfStream after the buffer drains; the consumer calls
         # close_receive_stream() once it's done iterating (#859).
         self._message_send.close()
-        await self.transport.close()
 
     def close_receive_stream(self) -> None:
         """Close the receive side of the message stream.

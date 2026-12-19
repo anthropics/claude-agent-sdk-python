@@ -16,6 +16,8 @@ out; it resumes without them.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import uuid
 from collections.abc import Mapping, Sequence
@@ -27,11 +29,22 @@ from ..types import SessionKey, SessionStore, SessionStoreEntry
 from .sessions import _validate_uuid, project_key_for_directory
 
 __all__ = [
+    "ANNOUNCEMENT_TYPES",
+    "announcement_rows",
+    "conversation_digest",
     "conversation_to_session_entries",
     "ends_with_tool_results_only",
     "import_conversation_to_store",
+    "splice_announcements",
     "validate_conversation",
 ]
+
+ANNOUNCEMENT_TYPES = ("environment", "model", "session_context", "date")
+"""The ``attachment`` rows in which Claude Code records what it has told the
+model about its surroundings (working directory and platform, the model's name,
+the signed-in account, today's date). Outside ``--bare`` it says each of them
+once per session, next to the user message that was last at the time, and says
+one again only when it changes. Observed on Claude Code 2.1.353."""
 
 # Row uuids are derived from the session id and the row's position, so the same
 # conversation always yields the same entries (a store that treats ``uuid`` as
@@ -118,6 +131,104 @@ def ends_with_tool_results_only(messages: Sequence[Mapping[str, Any]]) -> bool:
     last = _rows(messages)[-1]["content"]
     return not isinstance(last, str) and all(
         b.get("type") == "tool_result" for b in last
+    )
+
+
+def conversation_digest(messages: Sequence[Mapping[str, Any]]) -> str:
+    """Name a conversation by what the model reads of it.
+
+    Two conversations that are laid out as the same rows have the same digest;
+    cache markers, which a host moves from call to call, do not count.
+    """
+
+    def unmarked(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {k: unmarked(v) for k, v in value.items() if k != "cache_control"}
+        if isinstance(value, (list, tuple)):
+            return [unmarked(v) for v in value]
+        return value
+
+    laid_out = json.dumps(
+        unmarked(_rows(messages)),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(laid_out.encode("utf-8")).hexdigest()
+
+
+def announcement_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The rows of ``rows`` in which Claude Code recorded an announcement."""
+    return [
+        dict(row)
+        for row in rows
+        if row.get("type") == "attachment"
+        and isinstance(row.get("uuid"), str)
+        and isinstance(row.get("attachment"), Mapping)
+        and row["attachment"].get("type") in ANNOUNCEMENT_TYPES
+    ]
+
+
+def splice_announcements(
+    entries: Sequence[SessionStoreEntry],
+    messages: Sequence[Mapping[str, Any]],
+    announcements: Sequence[Mapping[str, Any]],
+    *,
+    session_id: str,
+) -> tuple[list[SessionStoreEntry], list[dict[str, Any]]]:
+    """Put announcements Claude Code made in earlier calls back where it made them.
+
+    ``entries`` are the session entries of ``messages``. Each announcement is
+    ``{"after": n, "digest": ..., "rows": [...]}``: rows Claude Code wrote when
+    the conversation was the first ``n`` of ``messages``. They go back after the
+    row of message ``n``, unchanged but for the session they belong to and
+    their place in the chain, so a resumed session finds them said already and
+    the request repeats the earlier one byte for byte.
+
+    An announcement whose conversation is not how ``messages`` starts (the
+    host edited or summarized it, or it belongs to another conversation) is
+    left out: Claude Code then announces again, next to the last message.
+
+    Returns the entries and the announcements that were used.
+    """
+    placed: dict[int, dict[str, Any]] = {}
+    for item in announcements:
+        after, rows = item.get("after"), item.get("rows")
+        if (
+            not isinstance(after, int)
+            or isinstance(after, bool)
+            or not 0 < after <= len(messages)
+            or not isinstance(rows, Sequence)
+            or isinstance(rows, (str, bytes))
+        ):
+            continue
+        kept = announcement_rows([r for r in rows if isinstance(r, Mapping)])
+        if not kept or len(kept) != len(rows):
+            continue
+        # Where a user turn ended when the rows were written, and still does.
+        if messages[after - 1]["role"] != "user" or (
+            after < len(messages) and messages[after]["role"] != "assistant"
+        ):
+            continue
+        if conversation_digest(messages[:after]) != item.get("digest"):
+            continue
+        placed[after] = {"after": after, "digest": item["digest"], "rows": kept}
+
+    out: list[dict[str, Any]] = []
+    start = 0
+    for after in sorted(placed):
+        at = len(_rows(messages[:after]))
+        out += [dict(cast(Mapping[str, Any], e)) for e in entries[start:at]]
+        out += [{**row, "sessionId": session_id} for row in placed[after]["rows"]]
+        start = at
+    out += [dict(cast(Mapping[str, Any], e)) for e in entries[start:]]
+    parent: str | None = None
+    for row in out:
+        row["parentUuid"] = parent
+        parent = row["uuid"]
+    return (
+        [cast(SessionStoreEntry, row) for row in out],
+        [placed[after] for after in sorted(placed)],
     )
 
 

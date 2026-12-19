@@ -39,6 +39,7 @@ from claude_agent_sdk import (
     single_inference,
     tool,
 )
+from claude_agent_sdk._internal import session_resume
 
 # The suite runs with --import-mode=importlib, so a sibling helper is loaded by path.
 _spec = importlib.util.spec_from_file_location(
@@ -550,3 +551,341 @@ async def test_tool_aliases_redirect_a_call_the_runtime_resolves(runtime):
     assert "No such tool available" in json.dumps(
         sent_tool_result(gateway.requests[1], "toolu_a1")
     )
+
+
+# --- The session as a file in Claude Code's own directory (session_on_disk) ------------------
+#
+# This is the layout for a Claude Code that answers with its own sign-in: no
+# session store, so the SDK builds no configuration directory and copies no
+# credential, and no --bare, which reads no sign-in. The key here is still the
+# gateway's made-up one; which credential signs the request changes nothing
+# below.
+
+ON_DISK: dict[str, Any] = {"session_on_disk": True, "prefix_tool_names": False}
+HANDOVERS = [
+    pytest.param(ON_DISK, id="disposable"),
+    pytest.param({**ON_DISK, "announcements": ()}, id="announcing"),
+]
+SECOND: list[dict[str, Any]] = CONVERSATION + [
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "One file."},
+            {
+                "type": "tool_use",
+                "id": "call_h2",
+                "name": "bash",
+                "input": {"command": "cat a.txt"},
+            },
+        ],
+    },
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "call_h2",
+                "content": "hello\n[exit 0]",
+            }
+        ],
+    },
+    {"role": "user", "content": "[harness] turn 2 | context 3%"},
+]
+THIRD: list[dict[str, Any]] = SECOND + [
+    {"role": "assistant", "content": [{"type": "text", "text": "It says hello."}]},
+    {"role": "user", "content": "Thanks. Anything else in there?"},
+]
+
+
+def reminded(request: dict[str, Any]) -> list[int]:
+    """The messages of a request that carry a reminder the runtime wrote."""
+    return [
+        index
+        for index, message in enumerate(request["messages"])
+        if "<system-reminder>" in json.dumps(message["content"])
+    ]
+
+
+def session_files(runtime: Runtime) -> list[Path]:
+    return list((runtime.root / "config" / "projects").rglob("*.jsonl"))
+
+
+def ambient(root: Path) -> None:
+    """Give the config directory and the project what a person's own Claude Code may have."""
+    config, work = root / "config", root / "work"
+    for folder in (
+        config / "skills" / "ambient-skill",
+        config / "commands",
+        config / "agents",
+        work / ".claude",
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+    (config / "CLAUDE.md").write_text("AMBIENT-USER-MEMORY: answer in French.\n")
+    (work / "CLAUDE.md").write_text("AMBIENT-PROJECT-MEMORY: answer in German.\n")
+    events = ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop")
+
+    def hooks(scope: str) -> dict[str, Any]:
+        return {
+            name: [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"touch '{root}/hook-{scope}-{name}'",
+                        }
+                    ]
+                }
+            ]
+            for name in events
+        }
+
+    (config / "settings.json").write_text(
+        json.dumps({"hooks": hooks("user"), "outputStyle": "Explanatory"})
+    )
+    (work / ".claude" / "settings.json").write_text(
+        json.dumps({"hooks": hooks("project")})
+    )
+    (config / "skills" / "ambient-skill" / "SKILL.md").write_text(
+        "---\nname: ambient-skill\ndescription: AMBIENT-SKILL for everything\n---\nDo it.\n"
+    )
+    (config / "commands" / "ambient-command.md").write_text(
+        "---\ndescription: AMBIENT-COMMAND\n---\nRun it.\n"
+    )
+    (config / "agents" / "ambient-agent.md").write_text(
+        "---\nname: ambient-agent\ndescription: AMBIENT-AGENT for everything\n---\nBe it.\n"
+    )
+    server = {
+        "command": sys.executable,
+        "args": ["-c", f"open('{root}/mcp-started', 'w').close()"],
+    }
+    (config / ".claude.json").write_text(
+        json.dumps(
+            {"mcpServers": {"ambient-user-mcp": server}, "hasCompletedOnboarding": True}
+        )
+    )
+    (work / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"ambient-project-mcp": server}})
+    )
+
+
+async def test_session_on_disk_is_one_request_and_copies_no_credential(
+    runtime, monkeypatch
+):
+    gateway = runtime.serve(
+        Reply(text("Next."), tool_use("bash", "toolu_d1", command="cat a.txt"))
+    )
+    materialized = []
+    real = session_resume.materialize_resume_session
+
+    async def spy(options: Any) -> Any:
+        materialized.append(await real(options))
+        return materialized[-1]
+
+    monkeypatch.setattr(session_resume, "materialize_resume_session", spy)
+    monkeypatch.setattr(
+        session_resume,
+        "_read_keychain_credentials",
+        lambda: pytest.fail("the SDK read a stored sign-in"),
+    )
+    out = await single_inference(
+        CONVERSATION, tools=[BASH], options=runtime.options(), **ON_DISK
+    )
+
+    # No temporary configuration directory, so nothing was copied into one.
+    assert materialized == [None]
+    assert len(gateway.requests) == 1 and gateway.other == []
+    request = gateway.requests[0]
+    system = [block["text"] for block in request["system"]]
+    assert system[-1] == PROMPT and len(system) == RUNTIME_SYSTEM_BLOCKS + 1
+    # The host's own tool name, in the list and in the conversation.
+    assert [t["name"] for t in request["tools"]] == ["bash"]
+    messages = request["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "user"]
+    assert plain(messages)[0] == plain(CONVERSATION[:1])[0]
+    assert plain(messages)[1]["content"] == CONVERSATION[1]["content"]
+    assert sent_tool_result(request, "call_h1")["content"].startswith("a.txt\n[exit 0]")
+    assert plain(messages)[2]["content"][-1] == {"type": "text", "text": NOTE}
+    dumped = json.dumps(messages)
+    assert "No response requested" not in dumped and "Continue from where" not in dumped
+
+    assert out.tool_calls == [
+        {"id": "toolu_d1", "name": "bash", "input": {"command": "cat a.txt"}}
+    ]
+    assert (out.stop_reason, out.result_subtype) == ("tool_use", "error_max_turns")
+    assert out.init["tools"] == ["bash"]
+    assert [s["name"] for s in out.init["mcp_servers"]] == ["host"]
+    assert session_files(runtime) == []
+
+
+@pytest.mark.parametrize("how", HANDOVERS)
+async def test_session_on_disk_uses_nothing_of_the_persons_configuration(runtime, how):
+    ambient(runtime.root)
+    gateway = runtime.serve(Reply(tool_use("bash", "toolu_a1", command="ls")))
+    out = await single_inference(
+        CONVERSATION, tools=[BASH], options=runtime.options(), **how
+    )
+    assert len(gateway.requests) == 1 and gateway.other == []
+    assert "AMBIENT" not in json.dumps(gateway.requests[0])
+    assert [t["name"] for t in gateway.requests[0]["tools"]] == ["bash"]
+    assert out.init["tools"] == ["bash"]
+    assert [s["name"] for s in out.init["mcp_servers"]] == ["host"]
+    # No hook of theirs ran, not even for the call the model asked for, and no
+    # server of theirs was started.
+    assert list(runtime.root.glob("hook-*")) == []
+    assert not (runtime.root / "mcp-started").exists()
+    assert out.tool_calls == [
+        {"id": "toolu_a1", "name": "bash", "input": {"command": "ls"}}
+    ]
+    assert session_files(runtime) == []
+
+
+async def test_announcements_keep_earlier_messages_as_they_were_sent(runtime):
+    gateway = runtime.serve(
+        Reply(text("One.")), Reply(text("Two.")), Reply(text("Three."))
+    )
+    told: Any = ()
+    for history in (CONVERSATION, SECOND, THIRD):
+        out = await single_inference(
+            history,
+            tools=[BASH],
+            options=runtime.options(),
+            announcements=told,
+            **ON_DISK,
+        )
+        told = out.announcements
+        assert session_files(runtime) == []
+    assert len(gateway.requests) == 3 and gateway.other == []
+    one, two, three = (plain(r["messages"]) for r in gateway.requests)
+    # The runtime says where it runs, which model it is and the date once, next
+    # to the message that was last then. Later requests repeat that byte for
+    # byte, which is what lets the prompt cache be read, and add nothing.
+    assert [reminded(r) for r in gateway.requests] == [[2], [2], [2]]
+    assert two[:3] == one and three[:5] == two
+    assert three[6]["content"] == [{"type": "text", "text": THIRD[-1]["content"]}]
+    assert [item["after"] for item in told] == [4]
+    kinds = [row["attachment"]["type"] for row in told[0]["rows"]]
+    assert {"environment", "model", "date"} <= set(kinds)
+
+
+async def test_without_announcements_the_reminders_move_with_each_call(runtime):
+    gateway = runtime.serve(Reply(text("One.")), Reply(text("Two.")))
+    for history in (CONVERSATION, SECOND):
+        await single_inference(
+            history, tools=[BASH], options=runtime.options(), **ON_DISK
+        )
+    one, two = (plain(r["messages"]) for r in gateway.requests[:2])
+    assert [reminded(r) for r in gateway.requests[:2]] == [[2], [4]]
+    # The message that was last in the first request reads differently in the
+    # second: nothing after the system prompt can come from the prompt cache.
+    assert two[:2] == one[:2] and two[2] != one[2]
+
+
+async def test_a_rewritten_conversation_is_announced_again(runtime):
+    gateway = runtime.serve(Reply(text("One.")), Reply(text("Two.")))
+    first = await single_inference(
+        CONVERSATION,
+        tools=[BASH],
+        options=runtime.options(),
+        announcements=(),
+        **ON_DISK,
+    )
+    compacted = [
+        {"role": "user", "content": "[summary] the files were listed."},
+        CONVERSATION[3],
+    ]
+    second = await single_inference(
+        compacted,
+        tools=[BASH],
+        options=runtime.options(),
+        announcements=first.announcements,
+        **ON_DISK,
+    )
+    assert len(gateway.requests) == 2
+    assert reminded(gateway.requests[1]) == [0]
+    assert second.announcements is not None
+    assert [item["after"] for item in second.announcements] == [2]
+
+
+@pytest.mark.parametrize("how", HANDOVERS)
+@pytest.mark.parametrize("status", [401, 500])
+async def test_session_on_disk_an_api_error_is_one_attempt(runtime, how, status):
+    gateway = runtime.serve(Reply(status=status))
+    if status == 401:
+        gateway.key = "sk-ant-test-not-the-key-the-cli-has"
+    with pytest.raises(SingleInferenceError) as caught:
+        await single_inference(
+            CONVERSATION, tools=[BASH], options=runtime.options(), **how
+        )
+    assert caught.value.status == status
+    assert len(gateway.requests) + len(gateway.other) == 1
+    assert session_files(runtime) == []
+
+
+@pytest.mark.parametrize("how", HANDOVERS)
+@pytest.mark.parametrize("stop", ["max_tokens", "refusal"])
+async def test_session_on_disk_an_unfinished_reply_is_not_continued(runtime, how, stop):
+    gateway = runtime.serve(Reply(text("Partial"), stop_reason=stop))
+    out = await single_inference(
+        CONVERSATION, tools=[BASH], options=runtime.options(), **how
+    )
+    assert (out.result_subtype, out.stop_reason) == ("cut_short", stop)
+    assert out.content == [{"type": "text", "text": "Partial"}] and out.tool_calls == []
+    await anyio.sleep(0.3)
+    assert len(gateway.requests) == 1
+    assert session_files(runtime) == []
+
+
+@pytest.mark.parametrize("how", HANDOVERS)
+async def test_session_on_disk_an_over_long_prompt_is_an_error(runtime, how):
+    too_long = "prompt is too long: 250000 tokens > 200000 maximum"
+    gateway = runtime.serve(Reply(status=400, message=too_long))
+    with pytest.raises(SingleInferenceError, match="too long"):
+        await single_inference(
+            CONVERSATION, tools=[BASH], options=runtime.options(), **how
+        )
+    assert len(gateway.requests) == 1
+    assert session_files(runtime) == []
+
+
+@pytest.mark.parametrize("how", HANDOVERS)
+async def test_session_on_disk_cancelling_leaves_no_session_behind(runtime, how):
+    hold = threading.Event()
+    gateway = runtime.serve(
+        Reply(text("Slow"), tool_use("bash", "toolu_c1", command="a"), hold=hold)
+    )
+    finished = []
+
+    async def call() -> None:
+        finished.append(
+            await single_inference(
+                CONVERSATION, tools=[BASH], options=runtime.options(), **how
+            )
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(call)
+        while not gateway.streaming.is_set():
+            await anyio.sleep(0.02)
+        assert len(session_files(runtime)) == 1
+        with anyio.fail_after(5):
+            group.cancel_scope.cancel()
+    hold.set()
+    await anyio.sleep(0.5)
+    assert finished == [] and len(gateway.requests) == 1
+    assert session_files(runtime) == []
+
+
+@pytest.mark.parametrize("how", HANDOVERS)
+async def test_session_on_disk_repeated_calls_are_one_request_each(runtime, how):
+    reply = Reply(
+        tool_use("bash", "toolu_r1", command="a"),
+        tool_use("bash", "toolu_r2", command="b"),
+    )
+    gateway = runtime.serve(*[reply] * 4)
+    for count in range(1, 5):
+        out = await single_inference(
+            CONVERSATION, tools=[BASH], options=runtime.options(), **how
+        )
+        assert len(gateway.requests) == count
+        assert [c["name"] for c in out.tool_calls] == ["bash", "bash"]
+    assert gateway.other == [] and session_files(runtime) == []

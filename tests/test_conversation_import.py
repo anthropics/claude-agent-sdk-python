@@ -14,7 +14,13 @@ from claude_agent_sdk import (
     validate_conversation,
 )
 from claude_agent_sdk._cli_version import __cli_version__
-from claude_agent_sdk._internal.conversation_import import ends_with_tool_results_only
+from claude_agent_sdk._internal.conversation_import import (
+    ANNOUNCEMENT_TYPES,
+    announcement_rows,
+    conversation_digest,
+    ends_with_tool_results_only,
+    splice_announcements,
+)
 
 SID = "0b0f3f6e-3c3b-4d0e-9c53-0f6f2f8a1101"
 CALL = {"type": "tool_use", "id": "call_1", "name": "bash", "input": {"command": "ls"}}
@@ -245,3 +251,143 @@ def test_import_refuses_before_touching_the_store():
         assert store.size == 0
 
     anyio.run(run)
+
+
+# --- What Claude Code told the model in earlier calls ---------------------------------------
+
+
+def told(kind: str, number: int) -> dict:
+    """A row as Claude Code writes one for something it told the model."""
+    return {
+        "type": "attachment",
+        "uuid": f"0b0f3f6e-3c3b-4d0e-9c53-0f6f2f8a12{number:02d}",
+        "parentUuid": "the-row-before-it-then",
+        "sessionId": "the-session-it-was-written-in",
+        "attachment": {"type": kind},
+        "rendered": [{"content": f"<system-reminder>{kind}</system-reminder>"}],
+    }
+
+
+LONGER = CONVERSATION + [
+    {"role": "assistant", "content": "One file."},
+    {"role": "user", "content": "Thanks."},
+]
+
+
+def announced(after: int, *rows: dict, messages=LONGER) -> dict:
+    return {
+        "after": after,
+        "digest": conversation_digest(messages[:after]),
+        "rows": list(rows),
+    }
+
+
+def test_digest_names_what_the_model_reads():
+    marked = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "List the files.",
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+        }
+    ]
+    plain_blocks = [
+        {"role": "user", "content": [{"type": "text", "text": "List the files."}]}
+    ]
+    assert conversation_digest(marked) == conversation_digest(plain_blocks)
+    assert conversation_digest(CONVERSATION) != conversation_digest(CONVERSATION[:1])
+    other = [{"role": "user", "content": "List the folders."}]
+    assert conversation_digest(other) != conversation_digest(CONVERSATION[:1])
+
+
+def test_announcements_go_back_after_the_message_they_followed():
+    first = announced(4, told("environment", 1), told("date", 2))
+    rows, used = splice_announcements(entries(LONGER), LONGER, [first], session_id=SID)
+    kinds = [r["type"] for r in rows]
+    # The fourth message is the turn's text, in the third row; the rows follow it.
+    assert kinds == [
+        "user",
+        "assistant",
+        "user",
+        "user",
+        "attachment",
+        "attachment",
+        "assistant",
+        "user",
+    ]
+    assert rows[0]["parentUuid"] is None
+    assert [r["parentUuid"] for r in rows[1:]] == [r["uuid"] for r in rows[:-1]]
+    assert {r["sessionId"] for r in rows} == {SID}
+    # Otherwise as Claude Code wrote them.
+    assert rows[4]["rendered"] == first["rows"][0]["rendered"]
+    assert rows[4]["uuid"] == first["rows"][0]["uuid"]
+    assert used == [first]
+    # The caller's rows and entries are left as they were.
+    assert first["rows"][0]["sessionId"] == "the-session-it-was-written-in"
+
+
+def test_several_announcements_keep_their_places():
+    early = announced(1, told("environment", 1))
+    late = announced(4, told("date", 2))
+    rows, used = splice_announcements(
+        entries(LONGER), LONGER, [late, early], session_id=SID
+    )
+    assert [r["type"] for r in rows] == [
+        "user",
+        "attachment",
+        "assistant",
+        "user",
+        "user",
+        "attachment",
+        "assistant",
+        "user",
+    ]
+    assert used == [early, late]
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        # Another conversation, or this one before the host edited it.
+        {**announced(4, told("date", 1)), "digest": "0" * 64},
+        announced(4, told("date", 1), messages=[{"role": "user", "content": "x"}] * 4),
+        # Not where a user turn ends.
+        announced(2, told("date", 1)),
+        announced(3, told("date", 1)),
+        # Beyond the conversation, or nowhere.
+        {**announced(4, told("date", 1)), "after": 9},
+        {**announced(4, told("date", 1)), "after": 0},
+        {**announced(4, told("date", 1)), "after": True},
+        # Rows that are not announcements are never written into a session.
+        announced(4, {**told("date", 1), "type": "user"}),
+        announced(4, {**told("prompt_snapshot", 1)}),
+        announced(4, told("date", 1), "not a row"),
+        announced(4),
+        {"after": 4},
+    ],
+)
+def test_an_announcement_that_does_not_fit_is_left_out(item):
+    rows, used = splice_announcements(entries(LONGER), LONGER, [item], session_id=SID)
+    assert used == []
+    assert [r["type"] for r in rows] == [r["type"] for r in entries(LONGER)]
+    assert [r["parentUuid"] for r in rows[1:]] == [r["uuid"] for r in rows[:-1]]
+
+
+def test_announcement_rows_are_recognised_by_kind():
+    rows = [
+        told("environment", 1),
+        told("model", 2),
+        told("session_context", 3),
+        told("date", 4),
+        told("prompt_snapshot", 5),
+        {"type": "api-request-route", "provider": "anthropic"},
+        {"type": "assistant", "uuid": "a", "message": {}},
+        {**told("date", 6), "uuid": None},
+    ]
+    assert [r["attachment"]["type"] for r in announcement_rows(rows)] == list(
+        ANNOUNCEMENT_TYPES
+    )

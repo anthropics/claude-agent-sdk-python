@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -21,9 +22,11 @@ from claude_agent_sdk import (
     InferenceBoundaryError,
     InMemorySessionStore,
     SingleInferenceError,
+    project_key_for_directory,
     single_inference,
 )
 from claude_agent_sdk._internal import single_inference as module
+from claude_agent_sdk._internal.conversation_import import conversation_digest
 from claude_agent_sdk._internal.transport import Transport
 
 BASH = HostTool(
@@ -512,3 +515,233 @@ def test_a_reply_that_did_not_finish_is_cut_short_without_calls(stop):
     assert out.content == [{"type": "text", "text": "Partial"}]
     assert out.tool_calls == [] and out.total_cost_usd is None
     assert transport.closed.is_set()
+
+
+# --- The conversation as a session file in Claude Code's own directory ----------------------
+
+
+def told(kind: str, number: int) -> dict[str, Any]:
+    """A row as Claude Code writes one for something it told the model."""
+    return {
+        "type": "attachment",
+        "uuid": f"0b0f3f6e-3c3b-4d0e-9c53-0f6f2f8a12{number:02d}",
+        "parentUuid": None,
+        "sessionId": "set-by-the-runtime",
+        "attachment": {"type": kind},
+        "rendered": [{"content": f"<system-reminder>{kind}</system-reminder>"}],
+    }
+
+
+class Disk:
+    """Claude Code's directory as a call finds and leaves it; plays the runtime's part in it."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch, *writes: Any):
+        self.projects = root / "config" / "projects"
+        self.work = root / "work"
+        self.work.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "config"))
+        self.writes = list(writes)
+        self.during: list[Path] = []
+        self.rows: list[dict[str, Any]] = []
+        self.mode = 0
+
+    def frames(self, _request: dict[str, Any]) -> Frames:
+        self.during = sorted(self.projects.rglob("*.jsonl"))
+        if self.during:
+            file = self.during[0]
+            self.mode = file.stat().st_mode & 0o777
+            self.rows = [json.loads(line) for line in file.read_text().splitlines()]
+            with file.open("a") as out:
+                for row in self.writes:
+                    out.write(row if isinstance(row, str) else json.dumps(row) + "\n")
+        return reply(text("Hi")) + [result()]
+
+    def run(self, messages=CONVERSATION, **kwargs: Any):
+        return run(
+            self.frames,
+            messages,
+            options=ClaudeAgentOptions(cwd=str(self.work)),
+            session_on_disk=True,
+            **kwargs,
+        )[0]
+
+
+def test_session_on_disk_exists_for_the_call_only(tmp_path, monkeypatch):
+    disk = Disk(tmp_path, monkeypatch)
+    out = disk.run()
+    [file] = disk.during
+    assert file.parent == disk.projects / project_key_for_directory(str(disk.work))
+    assert file.stem == out.session_id and disk.mode == 0o600
+    assert [(r["type"], r["message"]["content"]) for r in disk.rows] == [
+        ("user", "Go.")
+    ]
+    # The file is gone, and so is the folder the call made for it.
+    assert list(disk.projects.iterdir()) == []
+    assert out.announcements is None
+
+
+def test_session_on_disk_leaves_the_persons_sessions_alone(tmp_path, monkeypatch):
+    disk = Disk(tmp_path, monkeypatch)
+    folder = disk.projects / project_key_for_directory(str(disk.work))
+    folder.mkdir(parents=True)
+    (folder / "theirs.jsonl").write_text('{"type":"user"}\n')
+    disk.run()
+    assert len(disk.during) == 2
+    assert [p.name for p in folder.iterdir()] == ["theirs.jsonl"]
+    assert (folder / "theirs.jsonl").read_text() == '{"type":"user"}\n'
+
+
+def test_session_on_disk_is_removed_when_the_call_fails(tmp_path, monkeypatch):
+    disk = Disk(tmp_path, monkeypatch)
+    seen: list[Path] = []
+
+    def two_requests(_request: dict[str, Any]) -> Frames:
+        seen.extend(disk.projects.rglob("*.jsonl"))
+        return reply(text("a"), index=0) + reply(text("b"), index=1) + [result()]
+
+    with pytest.raises(InferenceBoundaryError):
+        run(
+            two_requests,
+            options=ClaudeAgentOptions(cwd=str(disk.work)),
+            session_on_disk=True,
+        )
+    assert len(seen) == 1 and list(disk.projects.iterdir()) == []
+
+
+def test_session_on_disk_hands_no_store_to_the_runtime():
+    def built(store: Any, **kwargs: Any) -> ClaudeAgentOptions:
+        return module._options(
+            ClaudeAgentOptions(),
+            [BASH],
+            "host",
+            store,
+            "0b0f3f6e-3c3b-4d0e-9c53-0f6f2f8a1101",
+            "/work",
+            [],
+            **kwargs,
+        )
+
+    on_disk = built(None)
+    # No store means the SDK builds no configuration directory and copies no credential.
+    assert on_disk.session_store is None
+    assert on_disk.resume == "0b0f3f6e-3c3b-4d0e-9c53-0f6f2f8a1101"
+    assert on_disk.extra_args == {"no-session-persistence": None}
+    # Reading back what Claude Code added needs a session it writes to.
+    assert built(None, persist=True).extra_args == {}
+    assert built(InMemorySessionStore()).env["CLAUDE_AGENT_SDK_MCP_NO_PREFIX"] == "0"
+    assert built(None, prefixed=False).env["CLAUDE_AGENT_SDK_MCP_NO_PREFIX"] == "1"
+
+
+def test_announcements_need_the_session_on_disk():
+    with pytest.raises(ValueError, match="session_on_disk"):
+        run([], announcements=())
+
+
+def test_what_the_runtime_announced_comes_back_for_the_next_call(tmp_path, monkeypatch):
+    disk = Disk(
+        tmp_path,
+        monkeypatch,
+        {"type": "api-request-route", "provider": "anthropic"},
+        told("environment", 1),
+        told("session_context", 2),
+        told("prompt_snapshot", 3),
+        {"type": "assistant", "uuid": "a", "message": {"content": []}},
+        '{"type": "attachment", "uuid": "cut off by a stopp',
+    )
+    first = disk.run(announcements=())
+    assert first.announcements == [
+        {
+            "after": 1,
+            "digest": conversation_digest(CONVERSATION),
+            "rows": [told("environment", 1), told("session_context", 2)],
+        }
+    ]
+
+    longer = CONVERSATION + [
+        {"role": "assistant", "content": "Hi"},
+        {"role": "user", "content": "And now?"},
+    ]
+    disk.writes = [told("date", 4)]
+    second = disk.run(longer, announcements=first.announcements)
+    # The earlier rows were in the file again, after the message they followed.
+    assert [r["type"] for r in disk.rows] == [
+        "user",
+        "attachment",
+        "attachment",
+        "assistant",
+        "user",
+    ]
+    assert [r.get("attachment", {}).get("type") for r in disk.rows[1:3]] == [
+        "environment",
+        "session_context",
+    ]
+    assert {r["sessionId"] for r in disk.rows} == {second.session_id}
+    assert second.announcements == first.announcements + [
+        {"after": 3, "digest": conversation_digest(longer), "rows": [told("date", 4)]}
+    ]
+
+    # A conversation the host rewrote starts over: nothing old is written into it.
+    disk.writes = []
+    rewritten = [{"role": "user", "content": "[summary] and now?"}]
+    third = disk.run(rewritten, announcements=second.announcements)
+    assert [r["type"] for r in disk.rows] == ["user"]
+    assert third.announcements == []
+    assert list(disk.projects.iterdir()) == []
+
+
+def test_tools_under_the_hosts_own_names():
+    history = [
+        {"role": "user", "content": "Go."},
+        {"role": "assistant", "content": [call("bash", "call_1", command="ls")]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "a"}
+            ],
+        },
+        {"role": "user", "content": "[note]"},
+    ]
+    seen: dict[str, Any] = {}
+    real = module.conversation_to_session_entries
+
+    def spy(messages: Any, **kwargs: Any) -> Any:
+        seen["messages"] = messages
+        return real(messages, **kwargs)
+
+    module.conversation_to_session_entries = spy  # type: ignore[assignment]
+    try:
+        out, _ = run(
+            reply(call("bash", "toolu_1", command="pwd")) + [result("error_max_turns")],
+            history,
+            prefix_tool_names=False,
+        )
+    finally:
+        module.conversation_to_session_entries = real  # type: ignore[assignment]
+    assert seen["messages"][1]["content"][0]["name"] == "bash"
+    assert out.tool_calls == [
+        {"id": "toolu_1", "name": "bash", "input": {"command": "pwd"}}
+    ]
+
+
+def test_what_the_runtime_reports_about_the_session_is_returned():
+    init = {
+        "type": "system",
+        "subtype": "init",
+        "session_id": "s",
+        "apiKeySource": "none",
+        "tools": ["mcp__host__bash"],
+    }
+    limit = {
+        "type": "rate_limit_event",
+        "uuid": "u",
+        "session_id": "s",
+        "rate_limit_info": {
+            "status": "allowed",
+            "rateLimitType": "five_hour",
+            "overageStatus": "rejected",
+        },
+    }
+    out, _ = run([init, limit] + reply(text("Hi")) + [result()])
+    assert out.init["apiKeySource"] == "none"
+    assert out.init["tools"] == ["mcp__host__bash"]
+    assert out.rate_limits == [limit["rate_limit_info"]]

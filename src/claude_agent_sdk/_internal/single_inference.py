@@ -38,10 +38,31 @@ reservation comes only from the API side, as in the contract tests.
 
 What Claude Code still adds to the request is outside this module's control
 (its identity line in the system prompt, environment reminders next to the
-last user message unless ``--bare`` is used, the ``mcp__<server>__`` prefix on
-tool names, its own sampling parameters). The behavior steps 2 and 5 rely on
-is observed on Claude Code 2.1.353 rather than documented;
-``tests/test_single_inference_runtime.py`` pins it against a real CLI.
+last user message unless ``--bare`` is used, its own sampling parameters). The
+behavior steps 2 and 5 rely on is observed on Claude Code 2.1.353 rather than
+documented; ``tests/test_single_inference_runtime.py`` pins it against a real
+CLI.
+
+Two ways to hand the conversation over
+--------------------------------------
+
+Step 1 above is the default. Store-backed resume builds a temporary
+configuration directory for Claude Code and copies the credentials there, and
+when the environment names no key or token it reads Claude Code's stored
+sign-in for that (on macOS, from the Keychain). A host that must leave a
+sign-in entirely to Claude Code passes ``session_on_disk=True`` instead: the
+conversation is written as a session file under Claude Code's own projects
+directory, resumed from there, and removed when the call ends. This SDK then
+reads and copies no credential; Claude Code runs in its own configuration
+directory and finds its sign-in the way it always does.
+
+``--bare`` reads no sign-in at all, so that route runs without it, and Claude
+Code then tells the model about its surroundings in reminders of its own (see
+:data:`~claude_agent_sdk._internal.conversation_import.ANNOUNCEMENT_TYPES`). It
+says them once per session, and every call here is a new session, so they
+would move to the newest message on each call and no two requests would share
+a prefix the prompt cache could reuse. ``announcements`` carries them from one
+call to the next to keep them where they were first said.
 """
 
 from __future__ import annotations
@@ -53,6 +74,7 @@ import os
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -66,6 +88,7 @@ from ..types import (
     HookJSONOutput,
     HookMatcher,
     PermissionResultDeny,
+    RateLimitEvent,
     ResultMessage,
     SessionKey,
     StreamEvent,
@@ -73,11 +96,14 @@ from ..types import (
     ToolUseBlock,
 )
 from .conversation_import import (
+    announcement_rows,
+    conversation_digest,
     conversation_to_session_entries,
     ends_with_tool_results_only,
+    splice_announcements,
 )
 from .session_store import InMemorySessionStore
-from .sessions import project_key_for_directory
+from .sessions import _entries_to_jsonl, _get_projects_dir, project_key_for_directory
 from .transport import Transport
 
 __all__ = [
@@ -103,6 +129,10 @@ BOUNDARY_ENV: dict[str, str] = {
     "ENABLE_TOOL_SEARCH": "false",
     # The host owns instructions and compaction.
     "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+    # And what the model is told as the conversation goes on: no notes about
+    # tasks, changed files or skills, and no token budget, which is restated
+    # next to the newest message on every call.
+    "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
     # Left on, Claude Code answers an over-long prompt by summarizing the
     # conversation in requests of its own and sending the summary instead.
     "DISABLE_AUTO_COMPACT": "1",
@@ -203,17 +233,34 @@ class SingleInference:
     model saw and the host did not write. ``None`` when the conversation ended
     with text of its own, in which case nothing was added."""
     result: ResultMessage | None = field(default=None, repr=False)
+    init: dict[str, Any] = field(default_factory=dict, repr=False)
+    """What Claude Code reported about the session when it started it:
+    ``apiKeySource`` (``"none"`` when no API key signs the requests), ``tools``,
+    ``mcp_servers``, ``claude_code_version`` and the rest of its ``init``
+    message."""
+    rate_limits: list[dict[str, Any]] = field(default_factory=list)
+    """The plan limit states Claude Code reported during the call, as it sent
+    them (``status``, ``rateLimitType``, ``resetsAt``, ``overageStatus``,
+    ``isUsingOverage``, ...). Empty when the credential has no plan limits."""
+    announcements: list[dict[str, Any]] | None = field(default=None, repr=False)
+    """What to pass as ``announcements`` on the next call of this conversation;
+    ``None`` when the call was not given any. The rows hold what Claude Code told
+    the model about its surroundings, which with a sign-in includes the
+    account's email address: keep them in memory, out of logs and transcripts."""
 
 
 def _options(
     base: ClaudeAgentOptions,
     tools: Sequence[HostTool],
     server_name: str,
-    store: InMemorySessionStore,
+    store: InMemorySessionStore | None,
     session_id: str,
     cwd: str,
     executed: list[str],
     continuation_text: str = "",
+    *,
+    prefixed: bool = True,
+    persist: bool = False,
 ) -> ClaudeAgentOptions:
     # Imported here: claude_agent_sdk/__init__ defines these and imports this package.
     from .. import SdkMcpTool, create_sdk_mcp_server
@@ -284,11 +331,59 @@ def _options(
             **DEFAULT_ENV,
             **base.env,
             **BOUNDARY_ENV,
+            # The names in the conversation and the names on offer must agree.
+            "CLAUDE_AGENT_SDK_MCP_NO_PREFIX": "0" if prefixed else "1",
             "CLAUDE_CODE_RESUME_PROMPT": continuation_text or CONTINUATION_TEXT,
         },
-        # The session is disposable: nothing is written back to the store.
-        extra_args={**base.extra_args, "no-session-persistence": None},
+        # The session is disposable: nothing is written back, unless the caller
+        # wants to read what Claude Code added to it.
+        extra_args={
+            **base.extra_args,
+            **({} if persist else {"no-session-persistence": None}),
+        },
     )
+
+
+def _write_session(
+    env: Mapping[str, str], cwd: str, session_id: str, entries: Sequence[Any]
+) -> tuple[Path, bool]:
+    """Write a session where the resuming Claude Code looks for it.
+
+    Returns the file and whether its folder had to be made.
+    """
+    folder = _get_projects_dir(dict(env)) / project_key_for_directory(cwd)
+    made = not folder.exists()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / f"{session_id}.jsonl"
+    # A new file only the person can read: the conversation is theirs.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        file.write(_entries_to_jsonl(list(entries)))
+    return path, made
+
+
+def _session_rows(path: Path) -> list[dict[str, Any]]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        # A CLI that was stopped can leave half a line behind.
+        with contextlib.suppress(ValueError):
+            row = json.loads(line)
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows
+
+
+def _remove_session(path: Path, made_folder: bool) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink()
+    if made_folder:
+        # Only when empty: anything else in it is not this call's.
+        with contextlib.suppress(OSError):
+            path.parent.rmdir()
 
 
 class _Reply:
@@ -382,6 +477,9 @@ async def single_inference(
     continuation_text: str = CONTINUATION_TEXT,
     start_timeout: float | None = 300.0,
     transport: Transport | None = None,
+    prefix_tool_names: bool = True,
+    session_on_disk: bool = False,
+    announcements: Sequence[Mapping[str, Any]] | None = None,
 ) -> SingleInference:
     """Send ``messages`` to the model once and return its reply, running nothing.
 
@@ -395,7 +493,8 @@ async def single_inference(
             and environment for the call. Options that would let Claude Code
             use tools, sessions or settings of its own are refused.
         server_name: Name of the in-process MCP server that carries the
-            declarations; tools reach the model as ``mcp__<server_name>__<name>``.
+            declarations; tools reach the model as ``mcp__<server_name>__<name>``
+            unless ``prefix_tool_names`` is off.
         on_stream_event: Called with each raw API stream event of the reply.
         continuation_text: When the conversation ends with tool results and no
             text after them, Claude Code adds a line of text there, and it
@@ -406,6 +505,20 @@ async def single_inference(
             (a Claude Code version that does not continue an imported
             conversation would otherwise wait forever). ``None`` waits forever.
         transport: A custom transport, for tests.
+        prefix_tool_names: ``False`` offers the tools under the host's own
+            names (``CLAUDE_AGENT_SDK_MCP_NO_PREFIX``), so the model reads the
+            same names in the tool list and the conversation as the host wrote.
+        session_on_disk: Hand the conversation over as a session file in Claude
+            Code's own projects directory (``CLAUDE_CONFIG_DIR`` from
+            ``options.env`` or the environment, else ``~/.claude``) and not
+            through a session store. The file exists for the length of the
+            call. This SDK then reads and copies no credential: use it when
+            Claude Code is to answer with its own sign-in.
+        announcements: The ``announcements`` of the previous call's reply for
+            this conversation, or ``()`` on its first call; ``None`` (the
+            default) does not use them. Needs ``session_on_disk``. See the
+            module documentation. With them the session file is one Claude
+            Code writes to, which is how its additions are read back.
 
     Raises:
         ValueError: The conversation or the options are not usable.
@@ -416,7 +529,11 @@ async def single_inference(
     from ..client import ClaudeSDKClient
 
     base = options or ClaudeAgentOptions()
-    prefix = f"mcp__{server_name}__"
+    prefix = f"mcp__{server_name}__" if prefix_tool_names else ""
+    if announcements is not None and not session_on_disk:
+        raise ValueError(
+            "announcements are read back from the session file: set session_on_disk"
+        )
     names = [t.name for t in tools]
     if len(set(names)) != len(names):
         raise ValueError("tool names must be unique")
@@ -444,18 +561,26 @@ async def single_inference(
 
     session_id = str(uuid.uuid4())
     cwd = os.path.realpath(str(base.cwd) if base.cwd is not None else ".")
+    sent = [outgoing(m) for m in messages]
     entries = conversation_to_session_entries(
-        [outgoing(m) for m in messages],
+        sent,
         session_id=session_id,
         cwd=cwd,
         model=base.model or "claude",
     )
-    store = InMemorySessionStore()
-    key: SessionKey = {
-        "project_key": project_key_for_directory(cwd),
-        "session_id": session_id,
-    }
-    await store.append(key, entries)
+    told: list[dict[str, Any]] | None = None
+    if announcements is not None:
+        entries, told = splice_announcements(
+            entries, sent, announcements, session_id=session_id
+        )
+    store: InMemorySessionStore | None = None
+    if not session_on_disk:
+        store = InMemorySessionStore()
+        key: SessionKey = {
+            "project_key": project_key_for_directory(cwd),
+            "session_id": session_id,
+        }
+        await store.append(key, entries)
     appended = continuation_text if ends_with_tool_results_only(messages) else None
 
     executed: list[str] = []
@@ -463,65 +588,125 @@ async def single_inference(
     result: ResultMessage | None = None
     api_error: str | None = None
     cut_short = False
-    client = ClaudeSDKClient(
-        options=_options(
-            base,
-            tools,
-            server_name,
-            store,
-            session_id,
-            cwd,
-            executed,
-            continuation_text,
-        ),
-        transport=transport,
+    init: dict[str, Any] = {}
+    rate_limits: list[dict[str, Any]] = []
+    call_options = _options(
+        base,
+        tools,
+        server_name,
+        store,
+        session_id,
+        cwd,
+        executed,
+        continuation_text,
+        prefixed=prefix_tool_names,
+        persist=told is not None,
     )
-    async with client:
-        try:
-            stream = client.receive_response().__aiter__()
-            while True:
-                try:
-                    if (
-                        reply.starts == 0
-                        and result is None
-                        and start_timeout is not None
-                    ):
-                        with anyio.fail_after(start_timeout):
-                            message = await stream.__anext__()
-                    else:
+    session_file: Path | None = None
+    made_folder = False
+    try:
+        if session_on_disk:
+            session_file, made_folder = _write_session(
+                call_options.env, cwd, session_id, entries
+            )
+        client = ClaudeSDKClient(options=call_options, transport=transport)
+        async with client:
+            cut_short, result, api_error = await _receive(
+                client, reply, init, rate_limits, on_stream_event, start_timeout
+            )
+        if told is not None and session_file is not None:
+            written = {entry.get("uuid") for entry in entries}
+            new = [
+                row
+                for row in announcement_rows(_session_rows(session_file))
+                if row["uuid"] not in written
+            ]
+            if new:
+                told.append(
+                    {
+                        "after": len(sent),
+                        "digest": conversation_digest(sent),
+                        "rows": new,
+                    }
+                )
+    finally:
+        if session_file is not None:
+            _remove_session(session_file, made_folder)
+    extra: dict[str, Any] = {
+        "init": init,
+        "rate_limits": rate_limits,
+        "announcements": told,
+    }
+    return _checked(
+        reply,
+        result,
+        api_error,
+        cut_short,
+        executed,
+        prefix,
+        offered,
+        session_id,
+        appended,
+        extra,
+    )
+
+
+async def _receive(
+    client: Any,
+    reply: _Reply,
+    init: dict[str, Any],
+    rate_limits: list[dict[str, Any]],
+    on_stream_event: Callable[[dict[str, Any]], None] | None,
+    start_timeout: float | None,
+) -> tuple[bool, ResultMessage | None, str | None]:
+    """Read one run of the CLI; return whether it was cut short, its result and any API error."""
+    result: ResultMessage | None = None
+    api_error: str | None = None
+    cut_short = False
+    try:
+        stream = client.receive_response().__aiter__()
+        while True:
+            try:
+                if reply.starts == 0 and result is None and start_timeout is not None:
+                    with anyio.fail_after(start_timeout):
                         message = await stream.__anext__()
-                except StopAsyncIteration:
+                else:
+                    message = await stream.__anext__()
+            except StopAsyncIteration:
+                break
+            except TimeoutError:
+                raise SingleInferenceError(
+                    f"Claude Code started no reply within {start_timeout:g}s"
+                ) from None
+            if isinstance(message, StreamEvent):
+                if message.parent_tool_use_id is not None:
+                    raise InferenceBoundaryError("a sub-agent produced model output")
+                reply.stream(message.event)
+                if on_stream_event is not None and reply.starts == 1:
+                    on_stream_event(message.event)
+                stop = reply.stop_reason
+                if reply.starts == 1 and stop is not None and stop not in _COMPLETE:
+                    # The reply is over for the host. Stop before Claude Code
+                    # asks the model to continue it.
+                    _stop_now(client)
+                    cut_short = True
                     break
-                except TimeoutError:
-                    raise SingleInferenceError(
-                        f"Claude Code started no reply within {start_timeout:g}s"
-                    ) from None
-                if isinstance(message, StreamEvent):
-                    if message.parent_tool_use_id is not None:
-                        raise InferenceBoundaryError(
-                            "a sub-agent produced model output"
-                        )
-                    reply.stream(message.event)
-                    if on_stream_event is not None and reply.starts == 1:
-                        on_stream_event(message.event)
-                    stop = reply.stop_reason
-                    if reply.starts == 1 and stop is not None and stop not in _COMPLETE:
-                        # The reply is over for the host. Stop before Claude Code
-                        # asks the model to continue it.
-                        _stop_now(client)
-                        cut_short = True
-                        break
-                elif isinstance(message, AssistantMessage):
-                    if message.error is not None:
-                        api_error = str(message.error)
-                    reply.parsed_calls.extend(
-                        (b.id, b.name)
-                        for b in message.content
-                        if isinstance(b, ToolUseBlock)
-                    )
-                elif isinstance(message, ResultMessage):
-                    result = message
-                elif isinstance(message, SystemMessage) and (
+            elif isinstance(message, AssistantMessage):
+                if message.error is not None:
+                    api_error = str(message.error)
+                reply.parsed_calls.extend(
+                    (b.id, b.name)
+                    for b in message.content
+                    if isinstance(b, ToolUseBlock)
+                )
+            elif isinstance(message, ResultMessage):
+                result = message
+            elif isinstance(message, RateLimitEvent):
+                rate_limits.append(dict(message.rate_limit_info.raw))
+            elif isinstance(message, SystemMessage):
+                if message.subtype == "init":
+                    init.update(message.data)
+                elif (
                     message.subtype == "compact_boundary"
                     or message.data.get("status") == "compacting"
                 ):
@@ -530,10 +715,25 @@ async def single_inference(
                     raise InferenceBoundaryError(
                         "Claude Code compacted the conversation on its own"
                     )
-        except BaseException:
-            _stop_now(client)
-            raise
+    except BaseException:
+        _stop_now(client)
+        raise
+    return cut_short, result, api_error
 
+
+def _checked(
+    reply: _Reply,
+    result: ResultMessage | None,
+    api_error: str | None,
+    cut_short: bool,
+    executed: list[str],
+    prefix: str,
+    offered: set[str],
+    session_id: str,
+    appended: str | None,
+    extra: dict[str, Any],
+) -> SingleInference:
+    """The reply for the host, or the error that says why it gets none."""
     if executed:
         raise InferenceBoundaryError(
             f"Claude Code ran a host tool itself: {executed[0]}"
@@ -555,6 +755,7 @@ async def single_inference(
             session_id=session_id,
             message_id=reply.message_id,
             appended_text=appended,
+            **extra,
         )
     if reply.broken:
         raise InferenceBoundaryError("a tool call's arguments are not a JSON object")
@@ -602,4 +803,5 @@ async def single_inference(
         message_id=reply.message_id,
         appended_text=appended,
         result=result,
+        **extra,
     )

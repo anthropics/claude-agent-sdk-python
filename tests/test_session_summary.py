@@ -8,6 +8,7 @@ Covers ``fold_session_summary``, ``summary_entry_to_sdk_info``,
 from __future__ import annotations
 
 import uuid as uuid_mod
+from datetime import datetime
 from functools import partial
 from typing import Any
 
@@ -55,6 +56,32 @@ def _user(
 
 
 class TestFoldSessionSummary:
+    @pytest.mark.parametrize("error", [OSError, OverflowError])
+    def test_timestamp_outside_platform_range(
+        self, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+    ) -> None:
+        # A naive datetime can parse but fail in the platform's mktime().
+        class LimitedDatetime(datetime):
+            def timestamp(self) -> float:
+                if self.year == 1:
+                    raise error
+                return super().timestamp()
+
+        monkeypatch.setattr(_sessions, "datetime", LimitedDatetime)
+        entry = _user("hello", ts="0001-01-01T00:00:00")
+        jsonl = _entries_to_jsonl([entry])
+        info = _parse_session_info_from_lite(
+            KEY["session_id"], _jsonl_to_lite(jsonl, 1)
+        )
+        assert info is not None and info.created_at is None
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_sessions.time, "time", lambda: 123.0)
+            assert _sessions._mtime_from_jsonl_tail(jsonl) == 123000
+
+        summary = fold_session_summary(None, KEY, [entry, _user("next")])
+        assert summary["data"]["created_at"] == 1704067200000
+
     def test_init_from_none(self) -> None:
         s = fold_session_summary(None, KEY, [])
         assert s == {"session_id": KEY["session_id"], "mtime": 0, "data": {}}

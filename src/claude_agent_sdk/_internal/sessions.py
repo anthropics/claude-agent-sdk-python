@@ -489,6 +489,19 @@ def _get_worktree_paths(cwd: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _iso_to_epoch_ms(ts: Any) -> int | None:
+    """Parse an ISO-8601 timestamp string to Unix epoch milliseconds."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        # Python 3.10's fromisoformat doesn't support trailing 'Z'
+        norm = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
+        return int(datetime.fromisoformat(norm).timestamp() * 1000)
+    except (ValueError, OSError, OverflowError):
+        # Naive timestamps can be outside the platform's mktime() range.
+        return None
+
+
 def _parse_session_info_from_lite(
     session_id: str,
     lite: _LiteSessionFile,
@@ -554,19 +567,7 @@ def _parse_session_info_from_lite(
     # the first record may be a metadata-only entry (e.g. permission-mode)
     # with no timestamp field; the first user/assistant record that follows
     # does carry one.
-    created_at: int | None = None
-    first_timestamp = _extract_json_string_field(head, "timestamp")
-    if first_timestamp:
-        try:
-            # Python 3.10's fromisoformat doesn't support trailing 'Z'
-            ts = (
-                first_timestamp.replace("Z", "+00:00")
-                if first_timestamp.endswith("Z")
-                else first_timestamp
-            )
-            created_at = int(datetime.fromisoformat(ts).timestamp() * 1000)
-        except ValueError:
-            pass
+    created_at = _iso_to_epoch_ms(_extract_json_string_field(head, "timestamp"))
 
     return SDKSessionInfo(
         session_id=session_id,
@@ -1832,13 +1833,9 @@ def _mtime_from_jsonl_tail(jsonl: str) -> int:
     except (json.JSONDecodeError, ValueError):
         obj = None
     if isinstance(obj, dict):
-        ts = obj.get("timestamp")
-        if isinstance(ts, str):
-            try:
-                norm = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
-                return int(datetime.fromisoformat(norm).timestamp() * 1000)
-            except ValueError:
-                pass
+        mtime = _iso_to_epoch_ms(obj.get("timestamp"))
+        if mtime is not None:
+            return mtime
     return int(time.time() * 1000)
 
 

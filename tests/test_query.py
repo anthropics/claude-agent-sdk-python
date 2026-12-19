@@ -9,6 +9,7 @@ closing stdin until the CLI's run is over.
 """
 
 import json
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -27,6 +28,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk._errors import CLIConnectionError, ProcessError, ResultError
 from claude_agent_sdk._internal.query import Query, run_end_ceiling_ms
+from claude_agent_sdk._internal.transcript_mirror_batcher import TranscriptMirrorBatcher
 from claude_agent_sdk.types import HookMatcher, _hooks_to_internal_format
 
 
@@ -2721,3 +2723,180 @@ class TestProcessExitAfterErrorResult:
             assert isinstance(q.pending_control_results["req_1"], ProcessError)
 
         anyio.run(_test)
+
+
+class TestMalformedFrames:
+    """Tests that malformed inbound frames do not kill the read loop."""
+
+    _MARKER: dict[str, Any] = {
+        "type": "user",
+        "message": {"role": "user", "content": "ok"},
+    }
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            {"type": "control_request"},
+            {"type": "control_request", "request_id": None},
+            {"type": "control_request", "request_id": ["x"]},
+            {"type": "control_response"},
+            {"type": "control_response", "response": "oops"},
+            {"type": "control_response", "response": {"request_id": ["x"]}},
+            "not-a-dict",
+            {},
+            {"type": None},
+            {"type": "system"},
+            {**_TASK_STARTED, "task_id": ["x"]},
+            {**_TASK_STARTED, "task_type": ["local_agent"]},
+            {**_TASK_NOTIFICATION, "task_id": ["x"]},
+            {**_TASK_UPDATED_TERMINAL, "patch": {"status": ["completed"]}},
+        ],
+    )
+    async def test_malformed_dropped_frames_keep_read_loop_alive(
+        self, frame: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        transport = _make_mock_transport([frame, self._MARKER])
+        q = Query(transport=transport, is_streaming_mode=True)
+
+        with caplog.at_level(logging.WARNING):
+            await q.start()
+            received = [msg async for msg in q.receive_messages()]
+            await q.close()
+
+        assert received == [self._MARKER]
+        assert not q._inflight_tasks
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+    @pytest.mark.anyio
+    async def test_malformed_task_does_not_reach_message_parser(self) -> None:
+        # The truncated task_started from #1515 would also fail parsing
+        # in query() if the reader only skipped updating its task set.
+        frame = {
+            "type": "system",
+            "subtype": "task_started",
+            "task_type": "local_agent",
+            "task_id": ["x"],
+        }
+        transport = _make_mock_transport([frame, *_ASSISTANT_AND_RESULT])
+        with patch.object(Query, "initialize", return_value={}):
+            messages = [m async for m in query(prompt="hello", transport=transport)]
+
+        assert len(messages) == 2
+        assert isinstance(messages[0], AssistantMessage)
+        assert isinstance(messages[1], ResultMessage)
+
+    @pytest.mark.anyio
+    async def test_control_cancel_request_with_unhashable_id_and_inflight(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        inflight_handle = Mock()
+        transport = _make_mock_transport(
+            [
+                {"type": "control_cancel_request", "request_id": ["x"]},
+                self._MARKER,
+            ]
+        )
+        q = Query(transport=transport, is_streaming_mode=True)
+        q._inflight_requests["req-1"] = inflight_handle
+
+        with caplog.at_level(logging.WARNING):
+            await q.start()
+            received = [msg async for msg in q.receive_messages()]
+            await q.close()
+
+        assert received == [self._MARKER]
+        assert "req-1" in q._inflight_requests
+        inflight_handle.cancel.assert_not_called()
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            {"type": "transcript_mirror"},
+            {"type": "transcript_mirror", "filePath": "/tmp/s.jsonl"},
+            {"type": "transcript_mirror", "filePath": 123, "entries": []},
+            {
+                "type": "transcript_mirror",
+                "filePath": "/tmp/s.jsonl",
+                "entries": "oops",
+            },
+        ],
+    )
+    async def test_malformed_transcript_mirror_keeps_read_loop_alive(
+        self, frame: dict[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        transport = _make_mock_transport([frame, self._MARKER])
+        q = Query(transport=transport, is_streaming_mode=True)
+        batcher = Mock(spec=TranscriptMirrorBatcher)
+        q.set_transcript_mirror_batcher(batcher)
+
+        with caplog.at_level(logging.WARNING):
+            await q.start()
+            received = [msg async for msg in q.receive_messages()]
+            await q.close()
+
+        assert received == [self._MARKER]
+        batcher.enqueue.assert_not_called()
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "bad_request",
+        [
+            {"type": "control_request", "request_id": "req-bad"},
+            {"type": "control_request", "request_id": "req-bad", "request": "oops"},
+            {"type": "control_request", "request_id": "req-bad", "request": {}},
+            {
+                "type": "control_request",
+                "request_id": "req-bad",
+                "request": {"subtype": 123},
+            },
+        ],
+    )
+    async def test_malformed_control_request_sends_error_response(
+        self, bad_request: dict[str, Any]
+    ) -> None:
+        written = anyio.Event()
+        writes: list[str] = []
+
+        async def _write(payload: str) -> None:
+            writes.append(payload)
+            written.set()
+
+        async def _read():
+            yield bad_request
+            with anyio.fail_after(2):
+                await written.wait()
+            yield self._MARKER
+
+        transport = _make_mock_transport([])
+        transport.write = AsyncMock(side_effect=_write)
+        transport.read_messages = _read
+
+        q = Query(transport=transport, is_streaming_mode=True)
+        await q.start()
+        received = [msg async for msg in q.receive_messages()]
+        await q.close()
+
+        assert received == [self._MARKER]
+        assert len(writes) == 1
+        resp = json.loads(writes[0])
+        assert resp["type"] == "control_response"
+        assert resp["response"]["subtype"] == "error"
+        assert resp["response"]["request_id"] == "req-bad"
+        assert resp["response"]["error"]
+
+    @pytest.mark.anyio
+    async def test_handle_control_request_direct_invalid_request_id(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        transport = _make_mock_transport([])
+        q = Query(transport=transport, is_streaming_mode=True)
+
+        with caplog.at_level(logging.WARNING):
+            await q._handle_control_request({"type": "control_request"})  # type: ignore[arg-type]
+
+        transport.write.assert_not_called()
+        assert any(r.levelno == logging.WARNING for r in caplog.records)

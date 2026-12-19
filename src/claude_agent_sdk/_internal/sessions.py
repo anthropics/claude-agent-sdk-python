@@ -1190,7 +1190,6 @@ def _recover_orphaned_parallel_tool_results(
                 results_by_assistant.setdefault(owner["uuid"], []).append(result)
 
     # Only needed to place strays, which are rare: built on first use.
-    answered_on_chain: set[str] | None = None
     file_position: dict[str, int] | None = None
 
     processed: set[str] = set()
@@ -1204,36 +1203,44 @@ def _recover_orphaned_parallel_tool_results(
         group = siblings_by_message_id.get(message_id, [assistant])
         member_uuids = {member["uuid"] for member in group}
         orphaned_siblings = [m for m in group if m["uuid"] not in seen]
-        orphaned_results: list[_TranscriptEntry] = []
+        # A retry can leave several result entries for a single call, each
+        # with a different UUID. Prefer the result the conversation followed,
+        # even when an older attempt is encountered first.
+        answered: set[str] = set()
+        direct: list[_TranscriptEntry] = []
         # Results indexed under this response whose parent is not one of its
         # entries: recovered only if they answer a still-unanswered call.
         strays: list[_TranscriptEntry] = []
         collected: set[str] = set()
         for member in group:
             for result in results_by_assistant.get(member["uuid"], ()):
-                if result["uuid"] in seen or result["uuid"] in collected:
+                if result["uuid"] in collected:
                     continue
                 collected.add(result["uuid"])
-                if result["parentUuid"] in member_uuids:
-                    orphaned_results.append(result)
+                if result["uuid"] in seen:
+                    answered.update(
+                        _content_block_ids(result, "tool_result", "tool_use_id")
+                    )
+                elif result["parentUuid"] in member_uuids:
+                    direct.append(result)
                 else:
                     strays.append(result)
 
+        orphaned_results: list[_TranscriptEntry] = []
+        for result in direct:
+            call_ids = _content_block_ids(result, "tool_result", "tool_use_id")
+            # Drop only complete replays. An entry can also carry text,
+            # an unidentifiable block or a result for another call.
+            if len(call_ids) == len(result["message"]["content"]) and all(
+                call_id and call_id in answered for call_id in call_ids
+            ):
+                continue
+            answered.update(call_ids)
+            orphaned_results.append(result)
+
         if strays:
-            if answered_on_chain is None or file_position is None:
-                answered_on_chain = {
-                    call_id
-                    for entry in chain
-                    for call_id in _content_block_ids(
-                        entry, "tool_result", "tool_use_id"
-                    )
-                }
+            if file_position is None:
                 file_position = {uid: i for i, uid in enumerate(by_uuid)}
-            answered = set(answered_on_chain)
-            for result in orphaned_results:
-                answered.update(
-                    _content_block_ids(result, "tool_result", "tool_use_id")
-                )
             positions = file_position
             strays.sort(key=lambda e: positions[e["uuid"]])
             for result in strays:

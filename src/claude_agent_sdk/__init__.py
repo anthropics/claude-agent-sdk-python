@@ -55,6 +55,7 @@ from ._internal.session_mutations import (
     tag_session,
     tag_session_via_store,
 )
+from ._internal.session_records import remove_orphaned_sessions
 from ._internal.session_store import InMemorySessionStore, project_key_for_directory
 from ._internal.session_summary import fold_session_summary
 from ._internal.sessions import (
@@ -70,6 +71,7 @@ from ._internal.sessions import (
     list_subagents_from_store,
 )
 from ._internal.single_inference import (
+    TESTED_CLAUDE_CODE_VERSIONS,
     HostTool,
     InferenceBoundaryError,
     SingleInference,
@@ -834,6 +836,8 @@ __all__ = [
     "SingleInferenceError",
     "InferenceBoundaryError",
     "HostTool",
+    "TESTED_CLAUDE_CODE_VERSIONS",
+    "remove_orphaned_sessions",
     "conversation_to_session_entries",
     "import_conversation_to_store",
     "validate_conversation",

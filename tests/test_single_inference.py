@@ -7,6 +7,7 @@ covered by tests/test_single_inference_runtime.py.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -16,6 +17,7 @@ import anyio
 import pytest
 
 from claude_agent_sdk import (
+    TESTED_CLAUDE_CODE_VERSIONS,
     ClaudeAgentOptions,
     HookMatcher,
     HostTool,
@@ -23,8 +25,10 @@ from claude_agent_sdk import (
     InMemorySessionStore,
     SingleInferenceError,
     project_key_for_directory,
+    remove_orphaned_sessions,
     single_inference,
 )
+from claude_agent_sdk._internal import session_records
 from claude_agent_sdk._internal import single_inference as module
 from claude_agent_sdk._internal.conversation_import import conversation_digest
 from claude_agent_sdk._internal.transport import Transport
@@ -47,6 +51,8 @@ class ScriptedTransport(Transport):
         self.closed = anyio.Event()
         self.initialized = anyio.Event()
         self.initialize: dict[str, Any] = {}
+        # What else the handshake says (the credential, the version).
+        self.info: dict[str, Any] = {}
 
     async def connect(self) -> None:
         pass
@@ -72,7 +78,11 @@ class ScriptedTransport(Transport):
             "response": {
                 "subtype": "success",
                 "request_id": self.initialize["request_id"],
-                "response": {"commands": [], "hook_on_failure_supported": True},
+                "response": {
+                    "commands": [],
+                    "hook_on_failure_supported": True,
+                    **self.info,
+                },
             },
         }
         frames = self.frames
@@ -745,3 +755,554 @@ def test_what_the_runtime_reports_about_the_session_is_returned():
     assert out.init["apiKeySource"] == "none"
     assert out.init["tools"] == ["mcp__host__bash"]
     assert out.rate_limits == [limit["rate_limit_info"]]
+
+
+# --- one request, by Claude Code's own budget and its own account of the run ---
+
+
+def test_claude_code_is_given_a_budget_no_reply_fits_in():
+    made = module._options(
+        ClaudeAgentOptions(), [BASH], "host", InMemorySessionStore(), "s", ".", []
+    )
+    assert made.max_budget_usd is not None and 0 < made.max_budget_usd < 1e-6
+    with pytest.raises(ValueError, match="max_budget_usd"):
+        module._options(
+            ClaudeAgentOptions(max_budget_usd=5),
+            [BASH],
+            "host",
+            InMemorySessionStore(),
+            "s",
+            ".",
+            [],
+        )
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        (text("Hello."),),
+        (text("One."), call("mcp__host__bash", "toolu_1", command="a")),
+    ],
+)
+def test_a_run_the_budget_ended_is_a_reply(blocks):
+    counted = {"claude-test": {"inputTokens": 9, "cacheReadInputTokens": 100}}
+    counted["claude-test"]["outputTokens"] = 5
+    frames = reply(*blocks) + [result("error_max_budget_usd", modelUsage=counted)]
+    out, _ = run(frames)
+    assert out.result_subtype == "error_max_budget_usd"
+    assert len(out.tool_calls) == len(blocks) - 1
+
+
+@pytest.mark.parametrize(
+    "counted",
+    [
+        {"claude-test": {"outputTokens": 5}, "claude-other": {"outputTokens": 1}},
+        {"claude-test": {"inputTokens": 9, "outputTokens": 6}},
+        {"claude-test": {"inputTokens": 10, "cacheReadInputTokens": 100}},
+        {"claude-test": {"cacheCreationInputTokens": 110}},
+    ],
+    ids=["another model", "more output", "more input", "more cache"],
+)
+def test_usage_claude_code_counts_beyond_the_reply_is_a_boundary_error(counted):
+    # A request beside the reply does not show on the stream, but its tokens do
+    # in Claude Code's own account of the run.
+    frames = reply(text("Hello.")) + [
+        result("error_max_budget_usd", modelUsage=counted)
+    ]
+    with pytest.raises(InferenceBoundaryError, match="reports"):
+        run(frames)
+
+
+def test_a_stop_reason_is_not_taken_back_by_a_later_delta():
+    frames = reply(text("Partial"), stop="end_turn")
+    again = event({"type": "message_delta", "delta": {"stop_reason": None}})
+    frames.insert(-2, again)
+    out, _ = run(frames + [result()])
+    assert out.stop_reason == "end_turn"
+
+
+# --- stopping: asked first, killed if need be, gone either way -----------------
+
+
+class Process:
+    """Claude Code's process as the call sees it: how it was asked to stop, and whether it did."""
+
+    def __init__(self, obeys: bool = True):
+        self.pid = 4242
+        self.returncode: int | None = None
+        self.asked: list[str] = []
+        self.obeys = obeys
+        self.left = anyio.Event()
+
+    def leave(self, code: int) -> None:
+        if self.returncode is None:
+            self.returncode = code
+            self.left.set()
+
+    def terminate(self) -> None:
+        self.asked.append("terminate")
+        if self.obeys:
+            self.leave(143)
+
+    def kill(self) -> None:
+        self.asked.append("kill")
+        self.leave(-9)
+
+    async def wait(self) -> int | None:
+        await self.left.wait()
+        return self.returncode
+
+
+class Running(ScriptedTransport):
+    """A scripted transport with a process behind it, as the real one has."""
+
+    def __init__(self, frames: Any, *, obeys: bool = True, exits: bool = True):
+        super().__init__(frames)
+        self._process = Process(obeys)
+        self.exits = exits
+
+    async def close(self) -> None:
+        if self.exits:
+            self._process.leave(0)
+        await super().close()
+
+
+def running(transport: Running, **kwargs: Any) -> Any:
+    async def go() -> Any:
+        return await single_inference(
+            CONVERSATION,
+            tools=[BASH],
+            transport=transport,
+            start_timeout=5,
+            **kwargs,
+        )
+
+    return anyio.run(go)
+
+
+def cancelled(transport: Running, **kwargs: Any) -> list[Any]:
+    """Start a call whose reply never ends, and cancel it."""
+    finished: list[Any] = []
+
+    async def go() -> None:
+        with anyio.move_on_after(0.3):
+            finished.append(
+                await single_inference(
+                    CONVERSATION,
+                    tools=[BASH],
+                    transport=transport,
+                    start_timeout=5,
+                    **kwargs,
+                )
+            )
+
+    anyio.run(go)
+    return finished
+
+
+UNENDING = reply(text("Slow"))[:3]
+
+
+def test_a_finished_call_leaves_claude_code_to_exit_by_itself():
+    transport = Running(reply(text("Hi")) + [result()])
+    seen: list[int] = []
+    running(transport, on_process=seen.append)
+    assert seen == [4242] and transport._process.asked == []
+    assert transport._process.returncode == 0
+
+
+def test_a_cancelled_call_asks_claude_code_to_stop():
+    transport = Running(UNENDING)
+    assert cancelled(transport) == []
+    assert transport._process.asked == ["terminate"]
+    assert transport._process.returncode == 143
+
+
+def test_a_claude_code_that_does_not_stop_when_asked_is_killed():
+    transport = Running(UNENDING, obeys=False)
+    assert cancelled(transport, stop_timeout=0.05) == []
+    assert transport._process.asked == ["terminate", "kill"]
+    assert transport._process.returncode == -9
+
+
+def test_a_call_that_times_out_stops_claude_code_too():
+    transport = Running([])
+
+    async def go() -> None:
+        await single_inference(
+            CONVERSATION, tools=[BASH], transport=transport, start_timeout=0.05
+        )
+
+    with pytest.raises(SingleInferenceError, match="started no reply"):
+        anyio.run(go)
+    assert transport._process.asked == ["terminate"]
+
+
+def test_a_boundary_error_kills_claude_code_without_asking():
+    second = reply(text("Again"), index=1)
+    transport = Running(reply(text("One")) + second + [result()])
+    with pytest.raises(InferenceBoundaryError, match="2 model requests"):
+        running(transport)
+    # It ended by itself here; what matters is that it was not left running.
+    assert transport._process.returncode is not None
+    nested = event({"type": "message_start", "message": {"id": "m", "usage": {}}})
+    nested["parent_tool_use_id"] = "toolu_sub"
+    transport = Running([nested])
+    with pytest.raises(InferenceBoundaryError, match="sub-agent"):
+        running(transport)
+    assert transport._process.asked == ["kill"]
+
+
+def test_a_claude_code_that_outlives_its_call_is_killed():
+    transport = Running(reply(text("Hi")) + [result()], exits=False)
+    out = running(transport)
+    assert out.content == [{"type": "text", "text": "Hi"}]
+    assert transport._process.asked == ["kill"]
+
+
+# --- which credential: Claude Code's handshake -------------------------------
+
+ACCOUNT = {"apiKeySource": "none", "tokenSource": "claude.ai", "apiProvider": "x"}
+
+
+def test_the_handshake_says_which_credential_and_which_version():
+    transport = Running(reply(text("Hi")) + [result()])
+    transport.info = {"account": ACCOUNT, "claude_code_version": "2.1.353"}
+    seen: list[dict[str, Any]] = []
+    out = running(transport, on_account=seen.append)
+    assert seen == [ACCOUNT] and out.account == ACCOUNT
+    assert out.claude_code_version == "2.1.353"
+    assert out.claude_code_version in TESTED_CLAUDE_CODE_VERSIONS
+
+
+def test_a_credential_the_host_refuses_stops_claude_code_at_once():
+    transport = Running(reply(text("Hi")) + [result()])
+    transport.info = {"account": {"apiKeySource": "ANTHROPIC_API_KEY"}}
+
+    def refuse(account: dict[str, Any]) -> None:
+        raise SingleInferenceError(f"not with {account['apiKeySource']}")
+
+    with pytest.raises(SingleInferenceError, match="ANTHROPIC_API_KEY") as caught:
+        running(transport, on_account=refuse)
+    assert transport._process.asked == ["kill"]
+    assert caught.value.account == {"apiKeySource": "ANTHROPIC_API_KEY"}
+
+
+def test_a_handshake_without_an_account_is_still_shown_to_the_host():
+    seen: list[dict[str, Any]] = []
+    running(Running(reply(text("Hi")) + [result()]), on_account=seen.append)
+    assert seen == [{}]
+
+
+def test_a_failed_call_says_what_the_plan_reported():
+    limit = {
+        "type": "rate_limit_event",
+        "uuid": "u",
+        "session_id": "s",
+        "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"},
+    }
+    failed = result("error_during_execution", api_error_status=429, errors=["limit"])
+    with pytest.raises(SingleInferenceError) as caught:
+        run([limit, failed])
+    assert caught.value.status == 429
+    assert [r["status"] for r in caught.value.rate_limits] == ["rejected"]
+
+
+# --- the plan's usage, asked beside the request --------------------------------
+
+
+class Reporting(ScriptedTransport):
+    """Also answers Claude Code's usage request: with a report, an error, or not at all."""
+
+    def __init__(self, frames: Frames, report: Any):
+        super().__init__(frames)
+        self.report = report
+        self.asked = anyio.Event()
+        self.usage_request: dict[str, Any] = {}
+
+    async def write(self, data: str) -> None:
+        await super().write(data)
+        message = json.loads(data)
+        if (message.get("request") or {}).get("subtype") == "get_usage":
+            self.usage_request = message
+            self.asked.set()
+
+    async def _read(self) -> AsyncIterator[dict[str, Any]]:
+        inner = super()._read()
+        yield await inner.__anext__()  # the handshake
+        with anyio.move_on_after(0.5):
+            await self.asked.wait()
+        if self.asked.is_set() and self.report is not None:
+            failed = isinstance(self.report, str)
+            yield {
+                "type": "control_response",
+                "response": {
+                    "subtype": "error" if failed else "success",
+                    "request_id": self.usage_request["request_id"],
+                    **({"error": self.report} if failed else {"response": self.report}),
+                },
+            }
+        async for frame in inner:
+            yield frame
+
+
+def reporting(report: Any, frames: Frames | None = None, **kwargs: Any):
+    transport = Reporting(frames or reply(text("Hi")) + [result()], report)
+
+    async def go():
+        return await single_inference(
+            CONVERSATION, tools=[BASH], transport=transport, start_timeout=5, **kwargs
+        )
+
+    return anyio.run(go), transport
+
+
+USAGE = {
+    "rate_limits_available": True,
+    "subscription_type": "max",
+    "rate_limits": {
+        "five_hour": {"utilization": 45, "resets_at": "2026-12-19T18:00:00Z"},
+        "extra_usage": {"is_enabled": False},
+    },
+}
+
+
+def test_the_plans_usage_is_asked_beside_the_request_and_returned_as_sent():
+    out, transport = reporting(USAGE, plan_usage=True)
+    assert out.plan_usage == USAGE and out.content == [text("Hi")]
+    assert transport.usage_request["request"] == {
+        "subtype": "get_usage",
+        "skip_behaviors": True,
+    }
+
+
+def test_nobody_is_asked_for_the_plans_usage_unless_the_host_wants_it():
+    out, transport = reporting(USAGE)
+    assert out.plan_usage is None and not transport.asked.is_set()
+    assert [m["request"]["subtype"] for m in transport.written if "request" in m] == [
+        "initialize"
+    ]
+
+
+@pytest.mark.parametrize("answer", ["Unknown control request", None, {}])
+def test_a_claude_code_that_does_not_answer_the_usage_request_changes_nothing(answer):
+    # Refused, never answered, or answered with nothing: the request is
+    # experimental in the runtime, and the reply does not depend on it.
+    out, transport = reporting(answer, plan_usage=True)
+    assert transport.asked.is_set() and out.plan_usage is None
+    assert (out.content, out.stop_reason) == ([text("Hi")], "end_turn")
+
+
+def test_a_failed_call_still_says_what_claude_code_knew_of_the_plan():
+    failed = result("error_during_execution", api_error_status=429, errors=["limit"])
+    with pytest.raises(SingleInferenceError) as caught:
+        reporting(USAGE, [failed], plan_usage=True)
+    assert caught.value.status == 429 and caught.value.plan_usage == USAGE
+    with pytest.raises(SingleInferenceError) as caught:
+        reporting(USAGE, [failed])
+    assert caught.value.plan_usage is None
+
+
+# --- a record of the session file, for a process that is killed ---------------
+
+
+class Recorded(Disk):
+    """A call that keeps a record; what the record says while the call runs."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch, *writes: Any):
+        super().__init__(root, monkeypatch, *writes)
+        self.records = root / "records"
+        self.record: dict[str, Any] = {}
+        self.written = b""
+        self.held = False
+        self.fails = False
+
+    def frames(self, request: dict[str, Any]) -> Frames:
+        frames = super().frames(request)
+        [item] = self.records.glob("*.json")
+        self.record = json.loads(item.read_text())
+        self.written = self.during[0].read_bytes()
+        with item.open("r+") as second:
+            self.held = not session_records._lock(second)
+        if self.fails:
+            return [result("error_during_execution", errors=["no"])]
+        return frames
+
+    def run(self, messages=CONVERSATION, **kwargs: Any):
+        return super().run(messages, session_records=self.records, **kwargs)
+
+
+def orphan(root: Path, *, made_folder: bool = True, tail: bytes = b"") -> Path:
+    """A session file as a killed call leaves it, with its record."""
+    folder = root / "config" / "projects" / "-work"
+    folder.mkdir(parents=True, exist_ok=True)
+    name = "4d9f2a52-58a3-4f2e-9a8e-0d9d7d1c2b11"
+    file = folder / f"{name}.jsonl"
+    content = b'{"type":"user","message":{"role":"user","content":"Go."}}\n'
+    session_records.SessionRecord(
+        root / "records", file, made_folder, content
+    )._file.close()  # the process is gone: nothing holds the record
+    file.write_bytes(content + tail)
+    return file
+
+
+def test_a_record_is_kept_while_the_session_file_exists(tmp_path, monkeypatch):
+    disk = Recorded(tmp_path, monkeypatch)
+    disk.run()
+    [file] = disk.during
+    assert disk.record["session"] == str(file) and disk.held
+    assert disk.record["made_folder"] is True
+    # What was written, to the byte: that is how the file is known again later.
+    assert disk.record["size"] == len(disk.written)
+    assert disk.record["sha256"] == hashlib.sha256(disk.written).hexdigest()
+    assert list(disk.records.iterdir()) == [] and not file.exists()
+
+
+def test_the_record_goes_with_the_file_when_the_call_fails(tmp_path, monkeypatch):
+    disk = Recorded(tmp_path, monkeypatch)
+    disk.fails = True
+    with pytest.raises(SingleInferenceError):
+        disk.run()
+    assert disk.record and list(disk.records.iterdir()) == []
+    assert not list(disk.projects.rglob("*.jsonl"))
+
+
+def test_records_need_a_session_on_disk():
+    with pytest.raises(ValueError, match="session_on_disk"):
+        run(reply(text("Hi")) + [result()], session_records="records")
+
+
+def test_an_orphaned_session_is_removed_with_the_folder_made_for_it(tmp_path):
+    file = orphan(tmp_path)
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert done["removed"] and done["session"] == str(file)
+    assert not file.exists() and not file.parent.exists()
+    assert list((tmp_path / "records").iterdir()) == []
+
+
+def test_the_persons_own_sessions_beside_an_orphan_are_left_alone(tmp_path):
+    file = orphan(tmp_path, made_folder=False)
+    theirs = file.with_name("0b0c7d3e-1111-4222-8333-444455556666.jsonl")
+    theirs.write_text('{"type":"user"}\n')
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert done["removed"] and not file.exists()
+    assert theirs.read_text() == '{"type":"user"}\n'
+
+
+def test_a_folder_the_call_made_is_kept_when_something_else_is_in_it(tmp_path):
+    file = orphan(tmp_path)
+    (file.parent / "memory").mkdir()
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert done["removed"] and (file.parent / "memory").is_dir()
+
+
+def test_a_session_whose_call_is_still_running_is_not_touched(tmp_path):
+    folder = tmp_path / "config" / "projects" / "-work"
+    folder.mkdir(parents=True)
+    file = folder / "4d9f2a52-58a3-4f2e-9a8e-0d9d7d1c2b11.jsonl"
+    file.write_bytes(b"{}\n")
+    record = session_records.SessionRecord(tmp_path / "records", file, True, b"{}\n")
+    assert remove_orphaned_sessions(tmp_path / "records") == []
+    assert file.exists() and record.path.exists()
+    record.close()
+    assert not record.path.exists()
+
+
+BOOKKEEPING = (
+    b'{"type":"queue-operation"}\n{"type":"attachment","attachment":{}}\n'
+    b'{"type":"assistant","message":{}}\n{"type":"cost-state"}\n'
+)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [BOOKKEEPING, BOOKKEEPING + b'{"type":"assis', b"\n\n"],
+    ids=["rows of the runtime", "half a row at the end", "blank lines"],
+)
+def test_what_claude_code_wrote_during_the_call_does_not_save_an_orphan(tmp_path, tail):
+    file = orphan(tmp_path, tail=tail)
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert done["removed"] and not file.exists()
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        BOOKKEEPING + b'{"type":"user","message":{"content":"carry on"}}\n',
+        b'{"type":"user"}',
+        b"not a row\n" + BOOKKEEPING,
+        b"[1, 2]\n",
+    ],
+    ids=["a turn was added", "a turn, unfinished", "unreadable", "not a row"],
+)
+def test_a_session_someone_continued_is_theirs_and_is_kept(tmp_path, tail):
+    file = orphan(tmp_path, tail=tail)
+    before = file.read_bytes()
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert not done["removed"] and file.read_bytes() == before
+    # It is not looked at again.
+    assert remove_orphaned_sessions(tmp_path / "records") == []
+
+
+def test_a_file_that_is_not_the_one_written_is_kept(tmp_path):
+    file = orphan(tmp_path)
+    file.write_bytes(b'{"type":"user","message":{"content":"mine"}}\n')
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert not done["removed"] and "begin" in done["why"] and file.exists()
+    file = orphan(tmp_path)
+    file.write_bytes(b"{")
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert not done["removed"] and file.read_bytes() == b"{"
+
+
+def test_a_record_of_a_file_that_is_gone_is_dropped(tmp_path):
+    file = orphan(tmp_path)
+    file.unlink()
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert not done["removed"] and "gone" in done["why"]
+    assert not file.parent.exists()
+    assert list((tmp_path / "records").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda record, root: record.update(session=str(root / "elsewhere.jsonl")),
+        lambda record, root: record.update(session="relative/projects/x/y.jsonl"),
+        lambda record, root: record.update(
+            session=str(root / "notes" / "4d9f2a52-58a3-4f2e-9a8e-0d9d7d1c2b11.jsonl")
+        ),
+        lambda record, root: record.update(size="many"),
+        lambda record, root: record.update(version=99),
+        lambda record, root: record.clear(),
+    ],
+    ids=[
+        "another name",
+        "relative",
+        "not a projects folder",
+        "no size",
+        "version",
+        "empty",
+    ],
+)
+def test_a_record_that_does_not_describe_a_session_file_removes_nothing(
+    tmp_path, change
+):
+    file = orphan(tmp_path)
+    other = tmp_path / "elsewhere.jsonl"
+    other.write_text("keep")
+    (tmp_path / "notes").mkdir()
+    stray = tmp_path / "notes" / file.name
+    stray.write_bytes(file.read_bytes())
+    [item] = (tmp_path / "records").glob("*.json")
+    record = json.loads(item.read_text())
+    change(record, tmp_path)
+    item.write_text(json.dumps(record) if record else "")
+    [done] = remove_orphaned_sessions(tmp_path / "records")
+    assert not done["removed"]
+    assert file.exists() and other.read_text() == "keep" and stray.exists()
+    assert not item.exists()
+
+
+def test_no_records_is_nothing_to_do(tmp_path):
+    assert remove_orphaned_sessions(tmp_path / "never-made") == []

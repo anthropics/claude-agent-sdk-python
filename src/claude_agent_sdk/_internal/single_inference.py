@@ -25,16 +25,64 @@ How one call works:
    :class:`InferenceBoundaryError`; a host must not act on such a reply.
 5. A reply that ends for a reason other than ``end_turn`` or ``tool_use``
    (``max_tokens``, ``refusal``) makes Claude Code ask the model to continue,
-   which no documented setting turns off. The CLI is therefore stopped as soon
-   as such a stop reason is seen on the stream, and the reply is returned as
-   ``cut_short``. That is a race this module has so far always won in tests,
-   not a guarantee of the runtime.
+   about two milliseconds after the reply ends, and no documented setting
+   turns that off by name. Two things stop it. Claude Code is given a budget
+   (``max_budget_usd``) that any reply exceeds, so it ends the run itself once
+   the first request is answered: a documented option, and in every measured
+   case (each stop reason, with and without ``--bare``, a priced and an
+   unpriced model, an API key and a sign-in) it made no second request. It
+   cannot work for a reply whose usage the service reports as zero, so the CLI
+   is also killed as soon as such a stop reason is seen on the stream, and the
+   reply is returned as ``cut_short``. That kill alone is a race, which is why
+   it is no longer what the boundary rests on.
+6. Claude Code's own account of the run is checked against the reply: its
+   usage report (``model_usage``) may name one model and no more tokens than
+   the reply's own, so a request it made beside the reply and counted shows.
 
 Requests Claude Code makes outside its main loop do not appear on the stream.
 The one found so far, summarizing an over-long conversation, is turned off
 (``DISABLE_AUTO_COMPACT``, ``DISABLE_COMPACT``) and treated as a boundary error
 if it is announced anyway. A count of requests that can be trusted without
 reservation comes only from the API side, as in the contract tests.
+
+When the call ends
+------------------
+
+When :func:`single_inference` returns or raises, the Claude Code process it
+started has exited and the session file is gone. A call that is cancelled or
+times out asks Claude Code to stop (``SIGTERM``, which it answers within tens
+of milliseconds by dropping the request), waits ``stop_timeout`` seconds, and
+kills it if it is still there. A process that is itself killed outright can
+tidy nothing: ``session_records`` keeps a record that
+:func:`remove_orphaned_sessions` uses to remove the session file later, and
+only that file (see :mod:`~claude_agent_sdk._internal.session_records`).
+
+Which credential
+----------------
+
+Claude Code says in its handshake which credential it will use (``account``:
+``apiKeySource``, ``tokenSource``, ``apiProvider``), and ``on_account`` lets a
+host refuse a call that would be billed to another one than it meant. The
+handshake does not hold the request back: Claude Code continues the imported
+conversation as soon as it starts, so a refusal usually comes before the
+request and can come during it. A host that must know beforehand asks
+``claude auth status`` first, in the same environment.
+
+The plan's limits
+-----------------
+
+With a subscription sign-in Claude Code reports the plan's limit state on the
+stream (``rate_limits``), after a reply and before the result. The budget of
+point 5 ends the run before that, so after a reply that succeeded the state is
+not reported (measured with 2.1.353: reported without the budget, not with
+it). What comes with a request the plan refuses has not been measured: that
+would take an account at its limit. ``plan_usage=True`` asks
+Claude Code for the same data another way while the call runs: its
+``get_usage`` control request, the structured form of its ``/usage`` command.
+The TypeScript SDK declares that request as experimental ("may change or be
+removed in any release"), so no answer, or an answer in another shape, is
+never an error of the call: ``plan_usage`` is then ``None``. The answer can
+come from data Claude Code had cached, and it is not a model request.
 
 What Claude Code still adds to the request is outside this module's control
 (its identity line in the system prompt, environment reminders next to the
@@ -102,6 +150,7 @@ from .conversation_import import (
     ends_with_tool_results_only,
     splice_announcements,
 )
+from .session_records import SessionRecord
 from .session_store import InMemorySessionStore
 from .sessions import _entries_to_jsonl, _get_projects_dir, project_key_for_directory
 from .transport import Transport
@@ -114,6 +163,7 @@ __all__ = [
     "InferenceBoundaryError",
     "SingleInference",
     "SingleInferenceError",
+    "TESTED_CLAUDE_CODE_VERSIONS",
     "single_inference",
 ]
 
@@ -152,6 +202,16 @@ DEFAULT_ENV: dict[str, str] = {
 }
 """Environment :func:`single_inference` sets unless ``options.env`` says otherwise."""
 
+TESTED_CLAUDE_CODE_VERSIONS: tuple[str, ...] = ("2.1.353",)
+"""The Claude Code versions ``tests/test_single_inference_runtime.py`` has passed
+against. What :func:`single_inference` relies on is partly observed behavior,
+so another version is unverified until that suite has run against it; a reply's
+``claude_code_version`` says which one answered."""
+
+# Any reply costs more than this, so Claude Code ends the run itself after the
+# first request is answered and before it could make another.
+_ONE_REQUEST_BUDGET = 1e-9
+
 # Stop reasons after which the reply is whole. After any other one (max_tokens,
 # refusal, ...) Claude Code would ask the model to carry on, which is a second
 # request the host did not ask for.
@@ -175,6 +235,7 @@ _REFUSED = (
     "enable_file_checkpointing",
     "output_format",
     "tool_aliases",
+    "max_budget_usd",
 )
 
 
@@ -184,6 +245,12 @@ class SingleInferenceError(ClaudeSDKError):
     def __init__(self, message: str, *, status: int | None = None):
         super().__init__(message)
         self.status = status
+        self.rate_limits: list[dict[str, Any]] = []
+        """The plan limit states Claude Code reported before the call failed."""
+        self.account: dict[str, Any] = {}
+        """What Claude Code's handshake said about the credential, when it got that far."""
+        self.plan_usage: dict[str, Any] | None = None
+        """Claude Code's answer to ``plan_usage``, when it gave one before the call failed."""
 
 
 class InferenceBoundaryError(SingleInferenceError):
@@ -247,6 +314,18 @@ class SingleInference:
     ``None`` when the call was not given any. The rows hold what Claude Code told
     the model about its surroundings, which with a sign-in includes the
     account's email address: keep them in memory, out of logs and transcripts."""
+    account: dict[str, Any] = field(default_factory=dict, repr=False)
+    """The credential as Claude Code's handshake described it (``apiKeySource``,
+    ``tokenSource``, ``apiProvider``, and with a sign-in the account's identity:
+    keep it out of logs)."""
+    claude_code_version: str | None = None
+    """The version of the Claude Code that answered; see
+    :data:`TESTED_CLAUDE_CODE_VERSIONS`."""
+    plan_usage: dict[str, Any] | None = field(default=None, repr=False)
+    """With ``plan_usage=True``: what Claude Code answered when asked for its
+    ``/usage`` data during the call (``rate_limits_available``, ``rate_limits``
+    with the plan's windows and ``extra_usage``, ...), as it sent it; ``None``
+    when it gave no answer. The shape is Claude Code's and is not stable."""
 
 
 def _options(
@@ -324,6 +403,7 @@ def _options(
         # A hook that fails must block the call, not let it through.
         hooks={"PreToolUse": [HookMatcher(hooks=[deny_hook], on_failure="block")]},
         max_turns=1,
+        max_budget_usd=_ONE_REQUEST_BUDGET,
         include_partial_messages=True,
         session_store=store,
         resume=session_id,
@@ -345,21 +425,35 @@ def _options(
 
 
 def _write_session(
-    env: Mapping[str, str], cwd: str, session_id: str, entries: Sequence[Any]
-) -> tuple[Path, bool]:
+    env: Mapping[str, str],
+    cwd: str,
+    session_id: str,
+    entries: Sequence[Any],
+    records: str | os.PathLike[str] | None = None,
+) -> tuple[Path, bool, SessionRecord | None]:
     """Write a session where the resuming Claude Code looks for it.
 
-    Returns the file and whether its folder had to be made.
+    Returns the file, whether its folder had to be made, and the record that
+    lets the file be removed later if this process is stopped without warning.
     """
     folder = _get_projects_dir(dict(env)) / project_key_for_directory(cwd)
     made = not folder.exists()
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = folder / f"{session_id}.jsonl"
-    # A new file only the person can read: the conversation is theirs.
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-        file.write(_entries_to_jsonl(list(entries)))
-    return path, made
+    content = _entries_to_jsonl(list(entries)).encode("utf-8")
+    # The record first: from here on the file is accounted for.
+    record = (
+        SessionRecord(records, path, made, content) if records is not None else None
+    )
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # A new file only the person can read: the conversation is theirs.
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(content)
+    except BaseException:
+        _remove_session(path, made, record)
+        raise
+    return path, made, record
 
 
 def _session_rows(path: Path) -> list[dict[str, Any]]:
@@ -377,13 +471,17 @@ def _session_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _remove_session(path: Path, made_folder: bool) -> None:
+def _remove_session(
+    path: Path, made_folder: bool, record: SessionRecord | None = None
+) -> None:
     with contextlib.suppress(OSError):
         path.unlink()
     if made_folder:
         # Only when empty: anything else in it is not this call's.
         with contextlib.suppress(OSError):
             path.parent.rmdir()
+    if record is not None:
+        record.close()
 
 
 class _Reply:
@@ -450,21 +548,46 @@ class _Reply:
                 else:
                     self.broken.add(index)
         elif kind == "message_delta":
-            self.stop_reason = (event.get("delta") or {}).get(
-                "stop_reason", self.stop_reason
-            )
+            # A later delta can repeat the field as null (seen when a reply is
+            # cut off inside a tool call); the reason once given stands.
+            stop = (event.get("delta") or {}).get("stop_reason")
+            if stop is not None:
+                self.stop_reason = stop
             self.usage.update(event.get("usage") or {})
 
     def content(self) -> list[dict[str, Any]]:
         return [self.blocks[i] for i in sorted(self.blocks) if i not in self.broken]
 
 
+def _process(client: Any) -> Any:
+    return getattr(getattr(client, "_transport", None), "_process", None)
+
+
 def _stop_now(client: Any) -> None:
-    """Kill the CLI at once: an abandoned call must not keep a request running."""
-    process = getattr(getattr(client, "_transport", None), "_process", None)
+    """Kill the CLI at once: it is about to do, or has done, what a call may not."""
+    process = _process(client)
     if process is not None and process.returncode is None:
         with contextlib.suppress(ProcessLookupError, OSError):
             process.kill()
+
+
+async def _stop(process: Any, timeout: float) -> bool:
+    """Ask Claude Code to stop, kill it if it has not within ``timeout`` seconds,
+    and say whether it is gone. Runs to its end even in a cancelled task."""
+    if process is None:
+        return True
+    with anyio.CancelScope(shield=True):
+        if process.returncode is None and timeout > 0:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.terminate()
+            with anyio.move_on_after(timeout):
+                await process.wait()
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
+            with anyio.move_on_after(5):
+                await process.wait()
+    return process.returncode is not None
 
 
 async def single_inference(
@@ -480,6 +603,11 @@ async def single_inference(
     prefix_tool_names: bool = True,
     session_on_disk: bool = False,
     announcements: Sequence[Mapping[str, Any]] | None = None,
+    session_records: str | os.PathLike[str] | None = None,
+    stop_timeout: float = 5.0,
+    on_process: Callable[[int], None] | None = None,
+    on_account: Callable[[dict[str, Any]], None] | None = None,
+    plan_usage: bool = False,
 ) -> SingleInference:
     """Send ``messages`` to the model once and return its reply, running nothing.
 
@@ -519,6 +647,24 @@ async def single_inference(
             default) does not use them. Needs ``session_on_disk``. See the
             module documentation. With them the session file is one Claude
             Code writes to, which is how its additions are read back.
+        session_records: A folder of the host's own. While the session file
+            exists a record of it is kept there, so that
+            :func:`remove_orphaned_sessions` can remove the file if this
+            process is killed before it could. Needs ``session_on_disk``.
+        stop_timeout: Seconds Claude Code gets to stop by itself when the call
+            is cancelled or fails on the host's side, before it is killed.
+        on_process: Called with the process id of the Claude Code that was
+            started. That process has exited when this function returns or
+            raises.
+        on_account: Called with the ``account`` of Claude Code's handshake:
+            the credential it will use (``apiKeySource``, ``tokenSource``,
+            ``apiProvider``), empty if it sent none. An exception it raises
+            stops Claude Code at once and is raised from this call. The
+            request may already be on its way by then; see the module
+            documentation.
+        plan_usage: Also ask Claude Code what it knows of the plan's limits
+            (the reply's ``plan_usage``). It is asked beside the model request
+            and never holds it up; see the module documentation.
 
     Raises:
         ValueError: The conversation or the options are not usable.
@@ -533,6 +679,10 @@ async def single_inference(
     if announcements is not None and not session_on_disk:
         raise ValueError(
             "announcements are read back from the session file: set session_on_disk"
+        )
+    if session_records is not None and not session_on_disk:
+        raise ValueError(
+            "session_records are records of the session file: set session_on_disk"
         )
     names = [t.name for t in tools]
     if len(set(names)) != len(names):
@@ -604,16 +754,51 @@ async def single_inference(
     )
     session_file: Path | None = None
     made_folder = False
+    record: SessionRecord | None = None
+    account: dict[str, Any] = {}
+    usage_report: dict[str, Any] = {}
+    version: str | None = None
+    process: Any = None
+    gone = True
     try:
         if session_on_disk:
-            session_file, made_folder = _write_session(
-                call_options.env, cwd, session_id, entries
+            session_file, made_folder, record = _write_session(
+                call_options.env, cwd, session_id, entries, session_records
             )
         client = ClaudeSDKClient(options=call_options, transport=transport)
-        async with client:
-            cut_short, result, api_error = await _receive(
-                client, reply, init, rate_limits, on_stream_event, start_timeout
-            )
+        try:
+            async with client:
+                process = _process(client)
+                try:
+                    if process is not None and on_process is not None:
+                        on_process(process.pid)
+                    info = await client.get_server_info() or {}
+                    account.update(info.get("account") or {})
+                    version = info.get("claude_code_version")
+                    if on_account is not None:
+                        try:
+                            on_account(dict(account))
+                        except BaseException:
+                            # Not the credential the host meant: every further
+                            # moment of this request is on the wrong bill.
+                            _stop_now(client)
+                            raise
+                    if plan_usage:
+                        _ask_plan_usage(client, usage_report)
+                    cut_short, result, api_error = await _receive(
+                        client, reply, init, rate_limits, on_stream_event, start_timeout
+                    )
+                except InferenceBoundaryError:
+                    _stop_now(client)
+                    raise
+                except BaseException:
+                    # Cancelled, timed out or failed on the host's side: Claude
+                    # Code drops the request and leaves in its own way first.
+                    await _stop(process, stop_timeout)
+                    raise
+        finally:
+            # close() has waited for the process; make sure of it either way.
+            gone = await _stop(process, 0)
         if told is not None and session_file is not None:
             written = {entry.get("uuid") for entry in entries}
             new = [
@@ -629,26 +814,64 @@ async def single_inference(
                         "rows": new,
                     }
                 )
+    except SingleInferenceError as exc:
+        exc.rate_limits, exc.account = rate_limits, account
+        exc.plan_usage = usage_report or None
+        raise
     finally:
         if session_file is not None:
-            _remove_session(session_file, made_folder)
+            _remove_session(session_file, made_folder, record)
+    if not gone:
+        raise InferenceBoundaryError(
+            "Claude Code could not be stopped; what it does next is not this call's"
+        )
     extra: dict[str, Any] = {
         "init": init,
         "rate_limits": rate_limits,
         "announcements": told,
+        "account": account,
+        "claude_code_version": version or init.get("claude_code_version"),
+        "plan_usage": usage_report or None,
     }
-    return _checked(
-        reply,
-        result,
-        api_error,
-        cut_short,
-        executed,
-        prefix,
-        offered,
-        session_id,
-        appended,
-        extra,
-    )
+    try:
+        return _checked(
+            reply,
+            result,
+            api_error,
+            cut_short,
+            executed,
+            prefix,
+            offered,
+            session_id,
+            appended,
+            extra,
+        )
+    except SingleInferenceError as exc:
+        exc.rate_limits, exc.account = rate_limits, account
+        exc.plan_usage = usage_report or None
+        raise
+
+
+def _ask_plan_usage(client: Any, report: dict[str, Any]) -> None:
+    """Ask Claude Code for its ``/usage`` data beside the model request.
+
+    The request is one the runtime may not have, or may answer differently: it
+    is experimental there. Whatever goes wrong leaves ``report`` empty, and the
+    task ends with the client at the latest.
+    """
+    query = getattr(client, "_query", None)
+    if query is None:
+        return
+
+    async def ask() -> None:
+        with contextlib.suppress(Exception):
+            answer = await query._send_control_request(
+                {"subtype": "get_usage", "skip_behaviors": True}
+            )
+            if isinstance(answer, dict):
+                report.update(answer)
+
+    query.spawn_task(ask())
 
 
 async def _receive(
@@ -663,62 +886,94 @@ async def _receive(
     result: ResultMessage | None = None
     api_error: str | None = None
     cut_short = False
-    try:
-        stream = client.receive_response().__aiter__()
-        while True:
-            try:
-                if reply.starts == 0 and result is None and start_timeout is not None:
-                    with anyio.fail_after(start_timeout):
-                        message = await stream.__anext__()
-                else:
+    stream = client.receive_response().__aiter__()
+    while True:
+        try:
+            if reply.starts == 0 and result is None and start_timeout is not None:
+                with anyio.fail_after(start_timeout):
                     message = await stream.__anext__()
-            except StopAsyncIteration:
+            else:
+                message = await stream.__anext__()
+        except StopAsyncIteration:
+            break
+        except TimeoutError:
+            raise SingleInferenceError(
+                f"Claude Code started no reply within {start_timeout:g}s"
+            ) from None
+        if isinstance(message, StreamEvent):
+            if message.parent_tool_use_id is not None:
+                raise InferenceBoundaryError("a sub-agent produced model output")
+            reply.stream(message.event)
+            if on_stream_event is not None and reply.starts == 1:
+                on_stream_event(message.event)
+            stop = reply.stop_reason
+            if reply.starts == 1 and stop is not None and stop not in _COMPLETE:
+                # The reply is over for the host. Stop before Claude Code
+                # asks the model to continue it.
+                _stop_now(client)
+                cut_short = True
                 break
-            except TimeoutError:
-                raise SingleInferenceError(
-                    f"Claude Code started no reply within {start_timeout:g}s"
-                ) from None
-            if isinstance(message, StreamEvent):
-                if message.parent_tool_use_id is not None:
-                    raise InferenceBoundaryError("a sub-agent produced model output")
-                reply.stream(message.event)
-                if on_stream_event is not None and reply.starts == 1:
-                    on_stream_event(message.event)
-                stop = reply.stop_reason
-                if reply.starts == 1 and stop is not None and stop not in _COMPLETE:
-                    # The reply is over for the host. Stop before Claude Code
-                    # asks the model to continue it.
-                    _stop_now(client)
-                    cut_short = True
-                    break
-            elif isinstance(message, AssistantMessage):
-                if message.error is not None:
-                    api_error = str(message.error)
-                reply.parsed_calls.extend(
-                    (b.id, b.name)
-                    for b in message.content
-                    if isinstance(b, ToolUseBlock)
+        elif isinstance(message, AssistantMessage):
+            if message.error is not None:
+                api_error = str(message.error)
+            reply.parsed_calls.extend(
+                (b.id, b.name) for b in message.content if isinstance(b, ToolUseBlock)
+            )
+        elif isinstance(message, ResultMessage):
+            result = message
+        elif isinstance(message, RateLimitEvent):
+            rate_limits.append(dict(message.rate_limit_info.raw))
+        elif isinstance(message, SystemMessage):
+            if message.subtype == "init":
+                init.update(message.data)
+            elif (
+                message.subtype == "compact_boundary"
+                or message.data.get("status") == "compacting"
+            ):
+                # The model would answer Claude Code's summary, not the
+                # host's conversation.
+                raise InferenceBoundaryError(
+                    "Claude Code compacted the conversation on its own"
                 )
-            elif isinstance(message, ResultMessage):
-                result = message
-            elif isinstance(message, RateLimitEvent):
-                rate_limits.append(dict(message.rate_limit_info.raw))
-            elif isinstance(message, SystemMessage):
-                if message.subtype == "init":
-                    init.update(message.data)
-                elif (
-                    message.subtype == "compact_boundary"
-                    or message.data.get("status") == "compacting"
-                ):
-                    # The model would answer Claude Code's summary, not the
-                    # host's conversation.
-                    raise InferenceBoundaryError(
-                        "Claude Code compacted the conversation on its own"
-                    )
-    except BaseException:
-        _stop_now(client)
-        raise
     return cut_short, result, api_error
+
+
+def _tokens(usage: Mapping[str, Any], names: Sequence[str]) -> float:
+    return sum(v for v in (usage.get(n) for n in names) if isinstance(v, (int, float)))
+
+
+def _accounted(reply: _Reply, result: ResultMessage) -> None:
+    """Claude Code's own usage report may not count more than this one reply."""
+    # Not num_turns: Claude Code counts a turn it began and was stopped in (a
+    # tool it does not know, the turn limit) without having sent a request.
+    usage = result.model_usage or {}
+    if len(usage) > 1:
+        raise InferenceBoundaryError(
+            "Claude Code reports usage for more than one model: "
+            + ", ".join(sorted(usage))
+        )
+    for counted in usage.values():
+        sent = _tokens(
+            counted,
+            ("inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"),
+        )
+        seen = _tokens(
+            reply.usage,
+            (
+                "input_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ),
+        )
+        said, heard = (
+            _tokens(counted, ("outputTokens",)),
+            _tokens(reply.usage, ("output_tokens",)),
+        )
+        if sent > seen or said > heard:
+            raise InferenceBoundaryError(
+                "Claude Code reports more tokens than this one reply accounts for "
+                f"({sent:g} in and {said:g} out, against {seen:g} and {heard:g})"
+            )
 
 
 def _checked(
@@ -779,11 +1034,16 @@ def _checked(
         raise InferenceBoundaryError(
             "the reply's tool call ids are missing or repeated"
         )
-    expected = "error_max_turns" if calls else "success"
-    if result.subtype != expected or (reply.stop_reason == "tool_use") != bool(calls):
+    # The budget ends the run; the turn limit or the reply's own end does when
+    # the service reported no usage to charge against it.
+    expected = ("error_max_budget_usd", "error_max_turns" if calls else "success")
+    if result.subtype not in expected or (reply.stop_reason == "tool_use") != bool(
+        calls
+    ):
         raise InferenceBoundaryError(
             f"unexpected end of run: {result.subtype} with stop reason {reply.stop_reason}"
         )
+    _accounted(reply, result)
     for block in calls:
         name = block["name"]
         if name.startswith(prefix) and name[len(prefix) :] in offered:

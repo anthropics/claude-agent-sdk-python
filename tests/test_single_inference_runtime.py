@@ -19,8 +19,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import signal
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,7 @@ import anyio
 import pytest
 
 from claude_agent_sdk import (
+    TESTED_CLAUDE_CODE_VERSIONS,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     HookMatcher,
@@ -36,10 +40,12 @@ from claude_agent_sdk import (
     ResultMessage,
     SingleInferenceError,
     create_sdk_mcp_server,
+    remove_orphaned_sessions,
     single_inference,
     tool,
 )
-from claude_agent_sdk._internal import session_resume
+from claude_agent_sdk._internal import session_records, session_resume
+from claude_agent_sdk._internal import single_inference as module
 
 # The suite runs with --import-mode=importlib, so a sibling helper is loaded by path.
 _spec = importlib.util.spec_from_file_location(
@@ -95,6 +101,9 @@ CONVERSATION: list[dict[str, Any]] = [
     },
     {"role": "user", "content": NOTE},
 ]
+# How Claude Code says a run ended once its one request was answered: by the
+# budget single_inference() gives it, which no reply fits in.
+ENDED = "error_max_budget_usd"
 # The runtime's own lines ahead of the host's system prompt, by block count.
 RUNTIME_SYSTEM_BLOCKS = 2
 SURPLUS = [Reply(text("A SECOND REQUEST WAS ANSWERED"))] * 3
@@ -215,7 +224,7 @@ async def test_one_request_with_the_hosts_prompt_tools_and_history(runtime):
         {"id": "toolu_n1", "name": "bash", "input": {"command": "cat a.txt"}}
     ]
     assert out.content[0] == {"type": "text", "text": "Next."}
-    assert (out.stop_reason, out.result_subtype) == ("tool_use", "error_max_turns")
+    assert (out.stop_reason, out.result_subtype) == ("tool_use", ENDED)
 
 
 async def test_bare_mode_sends_the_history_exactly(runtime):
@@ -242,7 +251,7 @@ async def test_bare_mode_sends_the_history_exactly(runtime):
     assert out.content == [{"type": "text", "text": "Done."}]
     assert (out.stop_reason, out.result_subtype, out.tool_calls) == (
         "end_turn",
-        "success",
+        ENDED,
         [],
     )
 
@@ -397,8 +406,15 @@ async def test_usage_and_cost_are_the_requests(runtime):
     out = await single_inference(CONVERSATION, tools=[BASH], options=runtime.options())
     assert {k: out.usage[k] for k in usage} == usage
     assert out.usage["output_tokens"] == 7
-    assert out.result is not None and out.result.usage is not None
-    assert {k: out.result.usage[k] for k in usage} == usage
+    # Claude Code's own account of the run: one model, and this request's tokens.
+    assert out.result is not None and out.result.model_usage is not None
+    [counted] = out.result.model_usage.values()
+    assert (
+        counted["inputTokens"],
+        counted["cacheCreationInputTokens"],
+        counted["cacheReadInputTokens"],
+        counted["outputTokens"],
+    ) == (11, 200, 1000, 7)
     assert out.total_cost_usd and out.total_cost_usd > 0
 
 
@@ -711,7 +727,7 @@ async def test_session_on_disk_is_one_request_and_copies_no_credential(
     assert out.tool_calls == [
         {"id": "toolu_d1", "name": "bash", "input": {"command": "cat a.txt"}}
     ]
-    assert (out.stop_reason, out.result_subtype) == ("tool_use", "error_max_turns")
+    assert (out.stop_reason, out.result_subtype) == ("tool_use", ENDED)
     assert out.init["tools"] == ["bash"]
     assert [s["name"] for s in out.init["mcp_servers"]] == ["host"]
     assert session_files(runtime) == []
@@ -889,3 +905,373 @@ async def test_session_on_disk_repeated_calls_are_one_request_each(runtime, how)
         assert len(gateway.requests) == count
         assert [c["name"] for c in out.tool_calls] == ["bash", "bash"]
     assert gateway.other == [] and session_files(runtime) == []
+
+
+# --- one request: what holds it to one, and what would happen without ----------
+
+UNFINISHED = [
+    pytest.param(stop, bare, id=f"{stop}-{'bare' if bare else 'not bare'}")
+    for stop in ("max_tokens", "refusal")
+    for bare in (True, False)
+]
+
+
+def options_for(runtime: Runtime, bare: bool) -> ClaudeAgentOptions:
+    return runtime.bare() if bare else runtime.options()
+
+
+@pytest.mark.parametrize(("stop", "bare"), UNFINISHED)
+async def test_the_budget_alone_keeps_an_unfinished_reply_to_one_request(
+    runtime, monkeypatch, stop, bare
+):
+    # Without the kill: Claude Code ends the run itself, because the budget it
+    # was given is spent. This is the layer that is not a race.
+    monkeypatch.setattr(module, "_stop_now", lambda client: None)
+    gateway = runtime.serve(Reply(text("Partial"), stop_reason=stop))
+    out = await single_inference(
+        CONVERSATION, tools=[BASH], options=options_for(runtime, bare), **ON_DISK
+    )
+    assert (out.result_subtype, out.stop_reason) == ("cut_short", stop)
+    await anyio.sleep(1)
+    assert len(gateway.requests) == 1
+
+
+@pytest.mark.parametrize(("stop", "bare"), UNFINISHED)
+async def test_left_alone_claude_code_continues_an_unfinished_reply(
+    runtime, monkeypatch, stop, bare
+):
+    # What the budget and the kill are there for. If a Claude Code stops doing
+    # this, the two layers are no longer needed for it, which is worth knowing.
+    monkeypatch.setattr(module, "_stop_now", lambda client: None)
+    monkeypatch.setattr(module, "_ONE_REQUEST_BUDGET", 1000.0)
+    gateway = runtime.serve(Reply(text("Partial"), stop_reason=stop))
+    await single_inference(
+        CONVERSATION, tools=[BASH], options=options_for(runtime, bare), **ON_DISK
+    )
+    await anyio.sleep(1)
+    assert len(gateway.requests) == 2
+
+
+@pytest.mark.parametrize("bare", [True, False], ids=["bare", "not bare"])
+async def test_the_budget_ends_every_run_and_no_tool_runs(runtime, bare):
+    gateway = runtime.serve(
+        Reply(tool_use("mcp__host__bash", "toolu_b1", command="pwd")),
+        Reply(text("Done.")),
+    )
+    made = options_for(runtime, bare)
+    out = await single_inference(CONVERSATION, tools=[BASH], options=made)
+    assert (out.result_subtype, len(out.tool_calls)) == (ENDED, 1)
+    out = await single_inference(CONVERSATION, tools=[BASH], options=made)
+    assert (out.result_subtype, out.tool_calls) == (ENDED, [])
+    assert len(gateway.requests) == 2
+    # Its own account of each run: one model, one request's tokens.
+    assert out.result is not None and len(out.result.model_usage or {}) == 1
+
+
+async def test_a_model_claude_code_has_no_price_for_is_still_one_request(
+    runtime, monkeypatch
+):
+    monkeypatch.setattr(module, "_stop_now", lambda client: None)
+    gateway = runtime.serve(Reply(text("Partial"), stop_reason="max_tokens"))
+    made = ClaudeAgentOptions(
+        cli_path=CLI,
+        cwd=str(runtime.root / "work"),
+        model="a-gateway-model-name",
+        system_prompt=PROMPT,
+    )
+    out = await single_inference(CONVERSATION, tools=[BASH], options=made, **ON_DISK)
+    assert out.result_subtype == "cut_short"
+    await anyio.sleep(1)
+    assert len(gateway.requests) == 1
+
+
+# --- which Claude Code, which credential ---------------------------------------
+
+
+async def test_the_handshake_names_the_credential_and_a_recorded_version(runtime):
+    runtime.serve(Reply(text("Ok.")))
+    seen: list[dict[str, Any]] = []
+    out = await single_inference(
+        CONVERSATION, tools=[BASH], options=runtime.options(), on_account=seen.append
+    )
+    assert seen == [out.account]
+    assert out.account["apiKeySource"] == "ANTHROPIC_API_KEY"
+    assert (out.account["tokenSource"], out.account["apiProvider"]) == (
+        "none",
+        "firstParty",
+    )
+    assert out.init["apiKeySource"] == "ANTHROPIC_API_KEY"
+    assert out.claude_code_version in TESTED_CLAUDE_CODE_VERSIONS, (
+        f"Claude Code {out.claude_code_version} is not a recorded version. If the "
+        "rest of this file passes against it, add it to TESTED_CLAUDE_CODE_VERSIONS."
+    )
+
+
+@pytest.mark.parametrize("bare", [True, False])
+async def test_asking_for_the_plans_usage_is_no_model_request(runtime, bare):
+    # An API key has no plan: Claude Code says so, and asking sent nothing more
+    # to the Messages API than the one request.
+    gateway = runtime.serve(Reply(text("Ok.")))
+    out = await single_inference(
+        CONVERSATION,
+        tools=[BASH],
+        options=options_for(runtime, bare),
+        session_on_disk=True,
+        plan_usage=True,
+    )
+    assert len(gateway.requests) == 1 and out.content == [text("Ok.")]
+    assert out.plan_usage is not None, (
+        "this Claude Code did not answer the get_usage control request: "
+        "single_inference(plan_usage=True) reports nothing with it"
+    )
+    assert out.plan_usage["rate_limits_available"] is False
+    assert out.plan_usage["rate_limits"] is None
+
+
+@pytest.mark.parametrize("how", HANDOVERS)
+async def test_a_refused_credential_ends_the_call_and_leaves_nothing(runtime, how):
+    gateway = runtime.serve(Reply(text("Ok.")))
+    pids: list[int] = []
+
+    def refuse(account: dict[str, Any]) -> None:
+        raise SingleInferenceError(f"not with {account.get('apiKeySource')}")
+
+    with pytest.raises(SingleInferenceError, match="ANTHROPIC_API_KEY"):
+        await single_inference(
+            CONVERSATION,
+            tools=[BASH],
+            options=runtime.options(),
+            on_account=refuse,
+            on_process=pids.append,
+            **how,
+        )
+    # The handshake does not hold the request back, so it may have been sent.
+    assert len(gateway.requests) <= 1
+    assert session_files(runtime) == [] and gone(pids[0])
+
+
+# --- stopping -------------------------------------------------------------------
+
+
+def gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+posix = pytest.mark.skipif(os.name == "nt", reason="signals and process groups")
+
+
+@posix
+@pytest.mark.parametrize("how", HANDOVERS)
+async def test_a_cancelled_call_has_stopped_claude_code_when_it_returns(runtime, how):
+    hold = threading.Event()
+    gateway = runtime.serve(Reply(text("Slow"), hold=hold))
+    pids: list[int] = []
+    asked: list[str] = []
+    real = module._stop
+
+    async def stop(process: Any, timeout: float) -> bool:
+        before = process.returncode
+        done = await real(process, timeout)
+        if before is None and timeout > 0:
+            asked.append(f"asked, left with {process.returncode}")
+        return done
+
+    module._stop = stop  # type: ignore[assignment]
+    started = 0.0
+    try:
+        async with anyio.create_task_group() as group:
+
+            async def call() -> None:
+                await single_inference(
+                    CONVERSATION,
+                    tools=[BASH],
+                    options=runtime.options(),
+                    on_process=pids.append,
+                    session_records=runtime.root / "records",
+                    **how,
+                )
+
+            group.start_soon(call)
+            while not gateway.streaming.is_set():
+                await anyio.sleep(0.02)
+            assert not gone(pids[0]) and len(session_files(runtime)) == 1
+            started = time.monotonic()
+            group.cancel_scope.cancel()
+    finally:
+        module._stop = real  # type: ignore[assignment]
+    took = time.monotonic() - started
+    hold.set()
+    # Asked (SIGTERM), and it left through its own handler: 143, not a kill's -9.
+    assert asked == ["asked, left with 143"] and took < 3
+    assert gone(pids[0]) and session_files(runtime) == []
+    assert list((runtime.root / "records").iterdir()) == []
+    assert len(gateway.requests) == 1
+
+
+# --- a host that is killed: the session file it left, and only that -----------
+
+HOST = """
+import sys, anyio
+from claude_agent_sdk import ClaudeAgentOptions, HostTool, single_inference
+
+async def main():
+    await single_inference(
+        [{"role": "user", "content": "Go."}],
+        options=ClaudeAgentOptions(cli_path=sys.argv[1], cwd=sys.argv[2],
+                                   model="claude-sonnet-4-5", system_prompt="Host."),
+        session_on_disk=True, prefix_tool_names=False, announcements=(),
+        session_records=sys.argv[3])
+
+anyio.run(main)
+"""
+
+
+def killed_host(runtime: Runtime, gateway: Any) -> Path:
+    """Run a call in another process and kill it, and Claude Code, mid-reply."""
+    records = runtime.root / "records"
+    host = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            HOST,
+            str(CLI),
+            str(runtime.root / "work"),
+            str(records),
+        ],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert gateway.streaming.wait(60)
+    finally:
+        os.killpg(host.pid, signal.SIGKILL)
+        host.wait(10)
+    [file] = session_files(runtime)
+    return file
+
+
+@posix
+async def test_a_killed_hosts_session_file_is_removed_afterwards(runtime):
+    hold = threading.Event()
+    gateway = runtime.serve(Reply(text("Slow"), hold=hold))
+    file = await anyio.to_thread.run_sync(killed_host, runtime, gateway)
+    hold.set()
+    theirs = runtime.root / "config" / "projects" / "-elsewhere" / "own.jsonl"
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text('{"type":"user"}\n')
+    # Nothing removed it: this is the file a person would find among their sessions.
+    assert file.exists() and len(list((runtime.root / "records").iterdir())) == 1
+    beside = file.with_name("11111111-2222-4333-8444-555555555555.jsonl")
+    beside.write_text('{"type":"user"}\n')
+
+    [done] = remove_orphaned_sessions(runtime.root / "records")
+    assert done == {
+        "session": str(file),
+        "removed": True,
+        "why": "its call ended without removing it",
+    }
+    assert not file.exists() and list((runtime.root / "records").iterdir()) == []
+    assert beside.read_text() == theirs.read_text() == '{"type":"user"}\n'
+
+
+@posix
+async def test_an_orphan_the_person_continued_in_claude_code_is_kept(runtime):
+    hold = threading.Event()
+    gateway = runtime.serve(Reply(text("Slow"), hold=hold), Reply(text("Sure.")))
+    file = await anyio.to_thread.run_sync(killed_host, runtime, gateway)
+    hold.set()
+
+    def carry_on() -> None:
+        subprocess.run(
+            [str(CLI), "-p", "carry on", "--resume", file.stem],
+            cwd=str(runtime.root / "work"),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120,
+            check=True,
+        )
+
+    await anyio.to_thread.run_sync(carry_on)
+    theirs = file.read_bytes()
+    [done] = remove_orphaned_sessions(runtime.root / "records")
+    assert not done["removed"] and "turn was added" in done["why"]
+    assert file.read_bytes() == theirs
+
+
+async def test_what_claude_code_writes_during_a_call_is_not_a_persons_turn(
+    runtime, monkeypatch
+):
+    # The rule an orphan is told by: Claude Code's own rows during a call never
+    # include a `user` row, which is what a person's turn begins with.
+    runtime.serve(Reply(text("One."), tool_use("bash", "toolu_w1", command="ls")))
+    kept: dict[str, Any] = {}
+    real_write, real_remove = module._write_session, module._remove_session
+
+    def write(*args: Any) -> Any:
+        made = real_write(*args)
+        kept["size"] = made[0].stat().st_size
+        kept["before"] = made[0].read_bytes()
+        return made
+
+    def remove(path: Path, *args: Any) -> None:
+        kept["after"] = path.read_bytes()
+        real_remove(path, *args)
+
+    monkeypatch.setattr(module, "_write_session", write)
+    monkeypatch.setattr(module, "_remove_session", remove)
+    await single_inference(
+        CONVERSATION,
+        tools=[BASH],
+        options=runtime.options(),
+        **{**ON_DISK, "announcements": ()},
+    )
+    added = kept["after"][kept["size"] :].splitlines()
+    kinds = {json.loads(line)["type"] for line in added}
+    assert added and "assistant" in kinds and "user" not in kinds
+    import hashlib
+
+    digest = hashlib.sha256(kept["before"]).hexdigest()
+    assert session_records._kept(kept["after"], kept["size"], digest) is None
+
+
+# --- bare mode and a session on disk: the API-key route without a store --------
+
+
+async def test_bare_mode_with_a_session_on_disk_sends_the_history_exactly(runtime):
+    gateway = runtime.serve(Reply(tool_use("bash", "toolu_d1", command="pwd")))
+    spied: list[Any] = []
+    real = session_resume.materialize_resume_session
+
+    async def spy(options: Any) -> Any:
+        spied.append(await real(options))
+        return spied[-1]
+
+    session_resume.materialize_resume_session = spy  # type: ignore[assignment]
+    try:
+        out = await single_inference(
+            CONVERSATION,
+            tools=[BASH],
+            options=runtime.bare(),
+            session_records=runtime.root / "records",
+            **ON_DISK,
+        )
+    finally:
+        session_resume.materialize_resume_session = real  # type: ignore[assignment]
+    assert [c["name"] for c in out.tool_calls] == ["bash"]
+    [request] = gateway.requests
+    assert [t["name"] for t in request["tools"]] == ["bash"]
+    assert [m["role"] for m in request["messages"]] == ["user", "assistant", "user"]
+    assert "<system-reminder>" not in json.dumps(request["messages"])
+    assert plain(request["messages"])[1]["content"][1]["name"] == "bash"
+    # No temporary configuration directory was built, and nothing is left.
+    assert spied == [None] or spied == []
+    assert session_files(runtime) == []
+    assert list((runtime.root / "records").iterdir()) == []

@@ -1672,6 +1672,50 @@ class TestSubprocessCLITransport:
 
         anyio.run(_test)
 
+    @pytest.mark.parametrize(
+        ("parent_env", "options_env", "expected"),
+        [
+            ({"DEBUG": "1"}, {}, None),
+            ({"DEBUG": "true"}, {}, None),
+            ({}, {"DEBUG": "1"}, "1"),
+        ],
+    )
+    def test_debug_env_var_only_from_options_env(
+        self, parent_env, options_env, expected
+    ):
+        """An app's own DEBUG must not turn on the CLI's debug log."""
+
+        async def _test():
+            options = make_options(env=options_env)
+
+            with (
+                patch.dict(os.environ, parent_env),
+                patch(
+                    "anyio.open_process", new_callable=AsyncMock
+                ) as mock_open_process,
+            ):
+                if not parent_env:
+                    os.environ.pop("DEBUG", None)
+                mock_process = MagicMock()
+                mock_process.stdout = MagicMock()
+                mock_stdin = MagicMock()
+                mock_stdin.aclose = AsyncMock()
+                mock_process.stdin = mock_stdin
+                mock_process.returncode = None
+
+                mock_open_process.return_value = mock_process
+
+                transport = SubprocessCLITransport(
+                    prompt="test",
+                    options=options,
+                )
+                await transport.connect()
+
+                env_passed = mock_open_process.call_args.kwargs["env"]
+                assert env_passed.get("DEBUG") == expected
+
+        anyio.run(_test)
+
     def test_connect_as_different_user(self):
         """Test connect as different user."""
 

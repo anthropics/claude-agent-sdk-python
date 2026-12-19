@@ -373,7 +373,7 @@ def _remap_compact_metadata(
 
 def _build_fork_lines(
     transcript: list[dict[str, Any]],
-    content_replacements: list[Any],
+    content_replacements: list[tuple[int, Any]],
     session_id: str,
     up_to_message_id: str | None,
     title: str | None,
@@ -388,6 +388,11 @@ def _build_fork_lines(
     ``derive_title`` is invoked only when no explicit ``title`` is given,
     so the disk path's head/tail byte scan and the store path's entry scan
     only run when needed.
+
+    Each content replacement carries the number of non-sidechain transcript
+    entries that preceded it in the source, so a fork cut at
+    ``up_to_message_id`` keeps only the replacements recorded up to that
+    message and does not carry later ones into the branch.
     """
     # Filter out sidechains (subagent sessions with separate parentUuid
     # graphs). Keep isMeta entries — they're interleaved in the main chain.
@@ -396,13 +401,13 @@ def _build_fork_lines(
     if not transcript:
         raise ValueError(f"Session {session_id} has no messages to fork")
 
+    cutoff: int | None = None
     if up_to_message_id:
-        cutoff = -1
         for i, entry in enumerate(transcript):
             if entry.get("uuid") == up_to_message_id:
                 cutoff = i
                 break
-        if cutoff == -1:
+        if cutoff is None:
             raise ValueError(
                 f"Message {up_to_message_id} not found in session {session_id}"
             )
@@ -477,13 +482,20 @@ def _build_fork_lines(
         lines.append(json.dumps(forked, separators=(",", ":")))
 
     # Append content-replacement entry (if any) with the fork's sessionId.
-    if content_replacements:
+    # A replacement recorded after the cutoff message belongs to the part
+    # of the conversation the fork discards, so it stays behind.
+    kept_replacements = [
+        replacement
+        for position, replacement in content_replacements
+        if cutoff is None or position <= cutoff
+    ]
+    if kept_replacements:
         lines.append(
             json.dumps(
                 {
                     "type": "content-replacement",
                     "sessionId": forked_session_id,
-                    "replacements": content_replacements,
+                    "replacements": kept_replacements,
                     "uuid": str(uuid_mod.uuid4()),
                     "timestamp": now,
                 },
@@ -619,14 +631,15 @@ def _derive_title_from_entries(raw: list[Any]) -> str | None:
 
 def _parse_fork_transcript(
     content: bytes, session_id: str
-) -> tuple[list[dict[str, Any]], list[Any]]:
+) -> tuple[list[dict[str, Any]], list[tuple[int, Any]]]:
     """Parse JSONL content into transcript entries + content-replacement records.
 
     Only keeps entries that have a uuid and are transcript message types.
     Content-replacement entries are collected for re-emission in the fork.
     """
     transcript: list[dict[str, Any]] = []
-    content_replacements: list[Any] = []
+    content_replacements: list[tuple[int, Any]] = []
+    main_entries_seen = 0
 
     # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which can
     # stand unescaped inside a message.
@@ -643,12 +656,17 @@ def _parse_fork_transcript(
         entry_type = entry.get("type")
         if entry_type in _TRANSCRIPT_TYPES and isinstance(entry.get("uuid"), str):
             transcript.append(entry)
+            if not entry.get("isSidechain"):
+                main_entries_seen += 1
         elif (
             entry_type == "content-replacement"
             and entry.get("sessionId") == session_id
             and isinstance(entry.get("replacements"), list)
         ):
-            content_replacements.extend(entry["replacements"])
+            content_replacements.extend(
+                (main_entries_seen, replacement)
+                for replacement in entry["replacements"]
+            )
 
     return transcript, content_replacements
 
@@ -965,17 +983,23 @@ async def fork_session_via_store(
     # dict for field access.
     raw: list[dict[str, Any]] = cast("list[dict[str, Any]]", loaded)
     transcript: list[dict[str, Any]] = []
-    content_replacements: list[Any] = []
+    content_replacements: list[tuple[int, Any]] = []
+    main_entries_seen = 0
     for entry in raw:
         entry_type = entry.get("type")
         if entry_type in _TRANSCRIPT_TYPES and isinstance(entry.get("uuid"), str):
             transcript.append(entry)
+            if not entry.get("isSidechain"):
+                main_entries_seen += 1
         elif (
             entry_type == "content-replacement"
             and entry.get("sessionId") == session_id
             and isinstance(entry.get("replacements"), list)
         ):
-            content_replacements.extend(entry["replacements"])
+            content_replacements.extend(
+                (main_entries_seen, replacement)
+                for replacement in entry["replacements"]
+            )
 
     forked_session_id, lines = _build_fork_lines(
         transcript,

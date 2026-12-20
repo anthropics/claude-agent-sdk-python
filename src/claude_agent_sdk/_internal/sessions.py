@@ -1889,21 +1889,26 @@ async def _derive_infos_via_load(
     that row to an empty summary instead of failing the whole list. Sidechain
     and no-summary sessions are dropped.
     """
-    limiter = anyio.CapacityLimiter(_STORE_LIST_LOAD_CONCURRENCY)
+    # Each worker claims the next row before awaiting. This bounds the number
+    # of tasks as well as the number of loads, even for very large listings.
+    pending = enumerate(listing)
     settled: list[str | None | Exception] = [None] * len(listing)
 
-    async def _bounded_load(i: int, sid: str) -> None:
-        async with limiter:
+    async def _worker() -> None:
+        for i, entry in pending:
+            sid = entry["session_id"]
             try:
                 settled[i] = await _load_store_entries_as_jsonl(
                     session_store, sid, directory
                 )
             except Exception as e:  # noqa: BLE001 - adapter is user code
                 settled[i] = e
+            # An in-memory adapter may return without a checkpoint.
+            await anyio.lowlevel.checkpoint()
 
     async with anyio.create_task_group() as tg:
-        for i, e in enumerate(listing):
-            tg.start_soon(_bounded_load, i, e["session_id"])
+        for _ in range(min(len(listing), _STORE_LIST_LOAD_CONCURRENCY)):
+            tg.start_soon(_worker)
 
     results: list[SDKSessionInfo] = []
     for entry, outcome in zip(listing, settled, strict=True):

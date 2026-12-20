@@ -280,9 +280,11 @@ def _extract_json_string_field(text: str, key: str) -> str | None:
     match, or None if not found.
     """
     patterns = [f'"{key}":"', f'"{key}": "']
+    first_idx: int | None = None
+    first_value: str | None = None
     for pattern in patterns:
         idx = text.find(pattern)
-        if idx < 0:
+        if idx < 0 or (first_idx is not None and idx >= first_idx):
             continue
 
         value_start = idx + len(pattern)
@@ -292,14 +294,17 @@ def _extract_json_string_field(text: str, key: str) -> str | None:
                 i += 2
                 continue
             if text[i] == '"':
-                return _unescape_json_string(text[value_start:i])
+                first_idx = idx
+                first_value = _unescape_json_string(text[value_start:i])
+                break
             i += 1
-    return None
+    return first_value
 
 
 def _extract_last_json_string_field(text: str, key: str) -> str | None:
     """Like _extract_json_string_field but finds the LAST occurrence."""
     patterns = [f'"{key}":"', f'"{key}": "']
+    last_idx = -1
     last_value: str | None = None
     for pattern in patterns:
         search_from = 0
@@ -315,7 +320,9 @@ def _extract_last_json_string_field(text: str, key: str) -> str | None:
                     i += 2
                     continue
                 if text[i] == '"':
-                    last_value = _unescape_json_string(text[value_start:i])
+                    if idx > last_idx:
+                        last_idx = idx
+                        last_value = _unescape_json_string(text[value_start:i])
                     break
                 i += 1
             search_from = i + 1

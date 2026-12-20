@@ -351,7 +351,9 @@ def tool(
         - The function receives a single dict argument with the input parameters
         - Arguments are validated against the input schema before the function
           is called; invalid input is reported back to Claude as an error result
-        - The function should return a dict with a "content" key containing the response
+        - The function should return a dict with a "content" key containing the response.
+          It may also include a "structuredContent" key with a JSON object for
+          clients that consume structured tool results.
         - Errors can be indicated by including "is_error": True in the response;
           an exception raised by the function is reported the same way
     """
@@ -663,6 +665,7 @@ def create_sdk_mcp_server(
             return CallToolResult.model_validate(
                 {
                     "content": _convert_tool_content(result.get("content", [])),
+                    "structuredContent": result.get("structuredContent"),
                     "isError": result.get("is_error", False),
                 }
             )

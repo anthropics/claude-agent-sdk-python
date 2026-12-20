@@ -870,6 +870,7 @@ async def test_tool_call_text_results():
 
         greeting = await client.call_tool("srv", "greet_user", {"name": "Alice"})
         assert greeting["content"] == [{"type": "text", "text": "Hello, Alice!"}]
+        assert "structuredContent" not in greeting
         assert greeting["isError"] is False
 
         total = await client.call_tool("srv", "add_numbers", {"a": 5, "b": 3})
@@ -879,6 +880,24 @@ async def test_tool_call_text_results():
         {"name": "greet_user", "args": {"name": "Alice"}},
         {"name": "add_numbers", "args": {"a": 5, "b": 3}},
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("payload", [{"matches": [{"id": 7, "active": False}]}, {}])
+async def test_tool_call_preserves_structured_content(payload: dict[str, Any]):
+    @tool("lookup", "Look up records", {})
+    async def lookup(args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload,
+        }
+
+    async with connected(create_sdk_mcp_server("srv", tools=[lookup])) as client:
+        result = await client.call_tool("srv", "lookup", {})
+
+    assert result["structuredContent"] == payload
+    assert texts(result) == [json.dumps(payload)]
+    assert result["isError"] is False
 
 
 @pytest.mark.anyio

@@ -1978,6 +1978,11 @@ async def list_sessions_from_store(
         concurrent), which on remote backends with many or large sessions
         can be expensive (e.g., S3 egress, Postgres large-row reads).
 
+        Load tasks are reused across sessions during listing and gap-fill.
+        Adapters should scope per-load state to the call and clean it up,
+        rather than rely on a fresh task or isolated context variables for
+        each session.
+
         Gap-fill requires ``list_sessions``: if the store implements
         ``list_session_summaries`` but not ``list_sessions``, sessions
         without a sidecar cannot be discovered and will be absent from the

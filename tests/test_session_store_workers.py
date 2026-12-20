@@ -33,7 +33,8 @@ async def test_listing_reuses_load_tasks(monkeypatch: pytest.MonkeyPatch) -> Non
             workers.add(anyio.get_current_task().id)
             loaded.append(key["session_id"])
             await anyio.sleep(0)
-            if key["session_id"] == "1":
+            # Both workers must survive an initial failed load.
+            if key["session_id"] in {"0", "1"}:
                 raise OSError("unavailable")
             if key["session_id"] == "2":
                 return None
@@ -54,4 +55,4 @@ async def test_listing_reuses_load_tasks(monkeypatch: pytest.MonkeyPatch) -> Non
         "1",
         "0",
     ]
-    assert [info.summary for info in infos] == ["8", "7", "6", "5", "4", "3", "", "0"]
+    assert [info.summary for info in infos] == ["8", "7", "6", "5", "4", "3", "", ""]

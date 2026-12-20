@@ -280,10 +280,10 @@ class ClaudeSDKClient:
         if not self._query:
             raise CLIConnectionError("Not connected. Call connect() first.")
 
-        from ._internal.message_parser import parse_message
+        from ._internal.message_parser import parse_live_message
 
         async for data in self._query.receive_messages():
-            message = parse_message(data)
+            message = await parse_live_message(data, self.options)
             if message is not None:
                 yield message
 
@@ -690,7 +690,7 @@ class ClaudeSDKClient:
           while the CLI reports ``requires_action``, and while a background
           agent the reader saw start is still running.
         """
-        from ._internal.message_parser import parse_message
+        from ._internal.message_parser import parse_live_message, parse_message
         from ._internal.query import (
             is_host_only_frame,
             is_session_state_frame,
@@ -780,7 +780,7 @@ class ClaudeSDKClient:
                     return
                 continue
 
-            message = parse_message(data)
+            message = await parse_live_message(data, self.options)
             if message is not None:
                 yield message
             if isinstance(message, ResultMessage):

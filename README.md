@@ -82,6 +82,45 @@ options = ClaudeAgentOptions(
 )
 ```
 
+### Require a repository check before accepting a coding result
+
+Install the [Throng 0.6.0 executable](https://github.com/Mattbusel/throng/releases/tag/v0.6.0)
+outside the checkout. Pass its absolute path to require a check for each successful
+prompt in `query()` or `ClaudeSDKClient`. Leave `throng_check` unset for ordinary queries.
+
+```python
+from pathlib import Path
+from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, ThrongCheck, query
+
+options = ClaudeAgentOptions(
+    cwd=Path("/workspace/trusted-project"),
+    throng_check=ThrongCheck(Path("/opt/throng/bin/throng"), timeout_seconds=180),
+)
+async for message in query(prompt="Fix the failing test", options=options):
+    if isinstance(message, ResultMessage):
+        check = message.throng_check
+        if not message.is_error and check and check.status == "passed":
+            print(f"{check.units} checks passed ({check.cached_units} cached)")
+        else:
+            print("No passing check", message.errors)
+```
+
+The SDK runs `throng check --repo <cwd> --json` before yielding the result.
+The check covers the working tree at that moment, including any edits. A failed,
+missing, timed-out or unreadable check sets `is_error` and preserves the agent's
+answer. If the status is `unchecked`, configure `[check.test]` in `throng.toml`
+and run the command locally. A pass means the configured checks passed. It
+doesn't establish that the agent solved the task. Interrupted turns, deferred
+tools and background notifications produce no check.
+
+**Trust boundary.** Only enable this for trusted code in an isolated checkout.
+Tests execute on the SDK host with its environment, outside Claude's tool
+permissions. Repository commands and configured remote caches may use the
+network. The SDK sends no transcript to Throng, downloads nothing and starts
+no additional model turn. Local checks need no account. For recurring checks
+on pull requests, see [hosted setup](https://throng.tensorust.com/start?source=integration).
+If a hosted run needs recovery, [review the paid recovery option](https://throng.tensorust.com/account?source=integration&intent=recovery&plan=pro&interval=month).
+
 ### System Prompt
 
 By default, Claude Code builds the system prompt on a session's first request, records it, and reuses it on every later request, including after you resume the session. A changed custom prompt, or changed `append` text on the `claude_code` preset, then has no effect until the session is compacted or you start a new session. To rebuild the prompt on every request instead, for example while you iterate on its wording, set `snapshot` to `False` in the `{"type": "preset", ...}` or `{"type": "custom", ...}` dict:

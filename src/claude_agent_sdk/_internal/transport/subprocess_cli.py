@@ -254,28 +254,44 @@ def _rule_path(path: PurePath) -> str:
 def _append_setting(settings: dict[str, Any], key_path: str, entry: str) -> None:
     """Add to the list at a dotted path, creating what is missing or None.
 
-    Raises TypeError if a value on the path has another type.
+    Adds nothing if a value on the path has another type: Claude Code reports that.
     """
     keys = key_path.split(".")
     node: Any = settings
     for depth, key in enumerate(keys, start=1):
-        expected, kind = (list, "array") if depth == len(keys) else (dict, "object")
+        expected = list if depth == len(keys) else dict
         if node.get(key) is None:
             node[key] = expected()
         node = node[key]
         if not isinstance(node, expected):
-            name = ".".join(keys[:depth])
-            raise TypeError(
-                f'"{name}" in the settings file or sandbox option must be a JSON {kind}'
-            )
+            return
     node.append(entry)
 
 
-def _protect_settings_file(settings: dict[str, Any], file: Path) -> None:
+def _protect_settings_file(
+    settings: dict[str, Any], file: Path, options: ClaudeAgentOptions
+) -> None:
     """Keep sandboxed commands from writing the file, and require approval to edit it."""
     # Claude Code does this itself only when it is given the file's path.
     _append_setting(settings, "sandbox.filesystem.denyWrite", str(file))
-    _append_setting(settings, "permissions.ask", f"Edit({_rule_path(file)})")
+    # An ask rule would also apply in bypassPermissions mode, where Claude Code
+    # doesn't require approval.
+    if not _starts_in_bypass_mode(settings, options):
+        _append_setting(settings, "permissions.ask", f"Edit({_rule_path(file)})")
+
+
+def _starts_in_bypass_mode(
+    settings: dict[str, Any], options: ClaudeAgentOptions
+) -> bool:
+    """Whether the options or settings start the session in bypassPermissions mode."""
+    flags = options.extra_args
+    if "dangerously-skip-permissions" in flags:
+        return True
+    mode = flags.get("permission-mode") or options.permission_mode
+    permissions = settings.get("permissions")
+    if not mode and isinstance(permissions, dict):
+        mode = permissions.get("defaultMode")
+    return mode == "bypassPermissions"
 
 
 def _list_at(node: Any, *keys: str) -> list[Any]:
@@ -807,7 +823,7 @@ class SubprocessCLITransport(Transport):
                 ),
             )
             if settings_file is not None:
-                _protect_settings_file(settings_obj, settings_file)
+                _protect_settings_file(settings_obj, settings_file, self._options)
         except OSError as e:
             if "{" in str(settings):
                 # Probably malformed inline JSON, which can hold secrets. The

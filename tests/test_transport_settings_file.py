@@ -7,14 +7,16 @@ from typing import Any
 
 import pytest
 
-from claude_agent_sdk import ClaudeAgentOptions, CLIConnectionError
+from claude_agent_sdk import ClaudeAgentOptions
 from claude_agent_sdk._internal.transport.subprocess_cli import (
     SubprocessCLITransport,
     _rule_path,
 )
 
 
-def sent_settings(folder: Path, content: Any, sandbox: Any = None) -> dict[str, Any]:
+def sent_settings(
+    folder: Path, content: Any, sandbox: Any = None, **kwargs: Any
+) -> dict[str, Any]:
     """Write content to app.json in folder and return the parsed --settings value."""
     (folder / "app.json").write_text(json.dumps(content))
     options = ClaudeAgentOptions(
@@ -22,6 +24,7 @@ def sent_settings(folder: Path, content: Any, sandbox: Any = None) -> dict[str, 
         cwd=folder,
         settings="app.json",
         sandbox=sandbox or {},
+        **kwargs,
     )
     cmd = SubprocessCLITransport(prompt="test", options=options)._build_command()
     return json.loads(cmd[cmd.index("--settings") + 1])
@@ -59,15 +62,45 @@ class TestFileIsProtected:
         assert sent["sandbox"]["filesystem"]["denyWrite"] == [str(real / "b.json")]
 
     @pytest.mark.parametrize(
-        ("permissions", "message"),
+        "content",
         [
-            ([], '"permissions" .* must be a JSON object'),
-            ({"ask": "Bash"}, '"permissions.ask" .* must be a JSON array'),
+            {"permissions": ["Bash"]},
+            {"permissions": {"ask": "Bash"}},
+            {"sandbox": {"filesystem": []}},
+            {"sandbox": {"filesystem": {"denyWrite": "/a"}}},
         ],
     )
-    def test_wrong_type_raises(self, tmp_path: Path, permissions: Any, message: str):
-        with pytest.raises(CLIConnectionError, match=message):
-            sent_settings(tmp_path, {"permissions": permissions})
+    def test_wrong_type_is_sent_unchanged(self, tmp_path: Path, content: Any):
+        sent = sent_settings(tmp_path, content)
+        assert {**sent, **content} == sent
+
+    @pytest.mark.parametrize(
+        ("default_mode", "kwargs", "asks"),
+        [
+            (None, {"permission_mode": "bypassPermissions"}, False),
+            (None, {"extra_args": {"dangerously-skip-permissions": None}}, False),
+            (None, {"extra_args": {"permission-mode": "bypassPermissions"}}, False),
+            ("bypassPermissions", {}, False),
+            ("bypassPermissions", {"permission_mode": "acceptEdits"}, True),
+            (
+                None,
+                {
+                    "permission_mode": "bypassPermissions",
+                    "extra_args": {"permission-mode": "acceptEdits"},
+                },
+                True,
+            ),
+        ],
+    )
+    def test_no_ask_rule_in_bypass_mode(
+        self, tmp_path: Path, default_mode: str | None, kwargs: Any, asks: bool
+    ):
+        permissions = {"defaultMode": default_mode} if default_mode else {}
+        sent = sent_settings(tmp_path, {"permissions": permissions}, **kwargs)
+        assert ("ask" in sent["permissions"]) is asks
+        assert sent["sandbox"]["filesystem"]["denyWrite"] == [
+            str(tmp_path / "app.json")
+        ]
 
     @pytest.mark.parametrize(
         ("path", "expected"),

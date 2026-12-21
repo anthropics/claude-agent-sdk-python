@@ -3018,11 +3018,11 @@ class ClaudeAgentOptions:
     ``--settings`` flag, which would replace the merged value.
 
     When the settings come from a file, that file is added to
-    ``filesystem.denyWrite`` and gets an Edit ask rule, which applies even in
-    ``bypassPermissions`` mode. The file's relative sandbox paths, and its
-    ``Read(/path)`` and ``Edit(/path)`` rules, start from the file's folder.
-    Those that allow access are dropped when this option lists any
-    ``filesystem.denyRead`` path.
+    ``filesystem.denyWrite`` and gets an Edit ask rule, unless the options or the
+    file start the session in ``bypassPermissions`` mode. The file's relative
+    sandbox paths, and its ``Read(/path)`` and ``Edit(/path)`` rules, start from
+    the file's folder. Those that allow access are dropped when this option lists
+    any ``filesystem.denyRead`` path.
 
     See https://docs.anthropic.com/en/docs/claude-code/settings#sandbox-settings.
     """

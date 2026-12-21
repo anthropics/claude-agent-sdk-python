@@ -1738,8 +1738,9 @@ class DeferredToolUse:
     a second time.
 
     For tools with side effects, use ``id`` as an idempotency key. The
-    PreToolUse hook receives the same value as ``tool_use_id`` and can pass
-    it to the tool through ``updatedInput``. If the tool calls an external
+    PreToolUse hook receives the same value as ``tool_use_id``. If the
+    tool's input schema accepts an extra field for the key, the hook can
+    include it in ``updatedInput``. If the tool calls an external
     service, send the key to that service as its idempotency key, and
     record that the call started before you make it. On resume, look up a
     started call that has no result at the service before you run it again.

@@ -72,6 +72,35 @@ async for message in query(
     pass
 ```
 
+### Restricting a query to remote MCP tools
+
+To give a research agent web access without local file or shell tools, set `tools=[]` and `strict_mcp_config=True`. This example uses [Parallel](https://docs.parallel.ai/integrations/mcp/quickstart) over HTTP. The URL selects two tools on the server. `allowed_tools` auto-approves their calls, which send queries and URLs to Parallel.
+
+```python
+import anyio
+from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
+
+async def main():
+    options = ClaudeAgentOptions(
+        tools=[],
+        strict_mcp_config=True,
+        mcp_servers={
+            "parallel": {
+                "type": "http",
+                "url": "https://mcp.parallel.ai/mcp?tools=web_search,web_fetch",
+            }
+        },
+        allowed_tools=["mcp__parallel__web_search", "mcp__parallel__web_fetch"],
+        max_turns=5,
+    )
+    prompt = "Find the PEP for inline script metadata. Read it and cite the block delimiters."
+    async for message in query(prompt=prompt, options=options):
+        if isinstance(message, ResultMessage):
+            print(message.result)
+
+anyio.run(main)
+```
+
 ### Working Directory
 
 ```python

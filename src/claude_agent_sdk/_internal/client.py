@@ -3,18 +3,17 @@
 import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import Any
 
 from ..types import (
     ClaudeAgentOptions,
-    HookEvent,
-    HookMatcher,
     Message,
-    _warn_if_can_use_tool_shadowed,
+    _hooks_to_internal_format,
 )
 from .message_parser import parse_message
-from .query import Query
+from .permissions import configure_can_use_tool
+from .query import Query, run_end_ceiling_ms, stamp_user_message
 from .session_resume import (
     MaterializedResume,
     apply_materialized_options,
@@ -31,24 +30,6 @@ class InternalClient:
 
     def __init__(self) -> None:
         """Initialize the internal client."""
-
-    def _convert_hooks_to_internal_format(
-        self, hooks: dict[HookEvent, list[HookMatcher]]
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Convert HookMatcher format to internal Query format."""
-        internal_hooks: dict[str, list[dict[str, Any]]] = {}
-        for event, matchers in hooks.items():
-            internal_hooks[event] = []
-            for matcher in matchers:
-                # Convert HookMatcher to internal dict format
-                internal_matcher: dict[str, Any] = {
-                    "matcher": matcher.matcher if hasattr(matcher, "matcher") else None,
-                    "hooks": matcher.hooks if hasattr(matcher, "hooks") else [],
-                }
-                if hasattr(matcher, "timeout") and matcher.timeout is not None:
-                    internal_matcher["timeout"] = matcher.timeout
-                internal_hooks[event].append(internal_matcher)
-        return internal_hooks
 
     async def process_query(
         self,
@@ -97,27 +78,7 @@ class InternalClient:
         materialized: MaterializedResume | None,
     ) -> AsyncGenerator[Message, None]:
         # Validate and configure permission settings (matching TypeScript SDK logic)
-        configured_options = options
-        if options.can_use_tool:
-            # canUseTool callback requires streaming mode (AsyncIterable prompt)
-            if isinstance(prompt, str):
-                raise ValueError(
-                    "can_use_tool callback requires streaming mode. "
-                    "Please provide prompt as an AsyncIterable instead of a string."
-                )
-
-            # canUseTool and permission_prompt_tool_name are mutually exclusive
-            if options.permission_prompt_tool_name:
-                raise ValueError(
-                    "can_use_tool callback cannot be used with permission_prompt_tool_name. "
-                    "Please use one or the other."
-                )
-
-            # Advisory: warn if other options shadow the callback
-            _warn_if_can_use_tool_shadowed(options)
-
-            # Automatically set permission_prompt_tool_name to "stdio" for control protocol
-            configured_options = replace(options, permission_prompt_tool_name="stdio")
+        configured_options = configure_can_use_tool(options)
 
         if materialized is not None:
             configured_options = apply_materialized_options(
@@ -145,14 +106,19 @@ class InternalClient:
                 if isinstance(config, dict) and config.get("type") == "sdk":
                     sdk_mcp_servers[name] = config["instance"]  # type: ignore[typeddict-item]
 
-        # Extract exclude_dynamic_sections from preset system prompt for the
-        # initialize request (older CLIs ignore unknown initialize fields).
+        # Extract exclude_dynamic_sections and snapshot from the system prompt
+        # for the initialize request (older CLIs ignore unknown initialize fields).
         exclude_dynamic_sections: bool | None = None
+        system_prompt_snapshot: bool | None = None
         sp = configured_options.system_prompt
         if isinstance(sp, dict) and sp.get("type") == "preset":
             eds = sp.get("exclude_dynamic_sections")
             if isinstance(eds, bool):
                 exclude_dynamic_sections = eds
+        if isinstance(sp, dict) and sp.get("type") in ("preset", "custom"):
+            snapshot = sp.get("snapshot")
+            if isinstance(snapshot, bool):
+                system_prompt_snapshot = snapshot
 
         # Convert agents to dict format for initialize request
         agents_dict = None
@@ -175,14 +141,21 @@ class InternalClient:
             transport=chosen_transport,
             is_streaming_mode=True,  # Always streaming internally
             can_use_tool=configured_options.can_use_tool,
-            hooks=self._convert_hooks_to_internal_format(configured_options.hooks)
+            hooks=_hooks_to_internal_format(configured_options.hooks)
             if configured_options.hooks
             else None,
             sdk_mcp_servers=sdk_mcp_servers,
             initialize_timeout=initialize_timeout,
             agents=agents_dict,
             exclude_dynamic_sections=exclude_dynamic_sections,
+            system_prompt_snapshot=system_prompt_snapshot,
             skills=configured_options.skills,
+            forward_subagent_text=configured_options.forward_subagent_text,
+            ask_when_auto_mode_cannot_check=(
+                configured_options.ask_when_auto_mode_cannot_check
+            ),
+            verbatim_prompts=configured_options.verbatim_prompts,
+            run_end_ceiling_ms=run_end_ceiling_ms(configured_options.env),
         )
 
         if configured_options.session_store is not None:
@@ -217,7 +190,14 @@ class InternalClient:
                     "message": {"role": "user", "content": prompt},
                     "parent_tool_use_id": None,
                 }
-                await chosen_transport.write(json.dumps(user_message) + "\n")
+                await chosen_transport.write(
+                    json.dumps(
+                        stamp_user_message(
+                            user_message, configured_options.verbatim_prompts
+                        )
+                    )
+                    + "\n"
+                )
                 query.spawn_task(query.wait_for_result_and_end_input())
             elif isinstance(prompt, AsyncIterable):
                 # Stream input in background for async iterables

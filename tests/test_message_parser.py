@@ -1,12 +1,16 @@
 """Tests for message parser error handling."""
 
+from typing import get_type_hints
+
 import pytest
+from pydantic import TypeAdapter
 
 from claude_agent_sdk._errors import MessageParseError
 from claude_agent_sdk._internal.message_parser import parse_message
 from claude_agent_sdk.types import (
     TERMINAL_TASK_STATUSES,
     AssistantMessage,
+    ConversationResetMessage,
     DeferredToolUse,
     HookEventMessage,
     RateLimitEvent,
@@ -14,6 +18,7 @@ from claude_agent_sdk.types import (
     ResultMessage,
     ServerToolResultBlock,
     ServerToolUseBlock,
+    StreamEvent,
     SystemMessage,
     TaskNotificationMessage,
     TaskProgressMessage,
@@ -56,6 +61,34 @@ class TestMessageParser:
         assert isinstance(message, UserMessage)
         assert message.uuid == "msg-abc123-def456"
         assert len(message.content) == 1
+
+    def test_parse_user_message_origin(self):
+        """origin is surfaced on user messages, for both content shapes, and
+        passed through with keys this SDK version doesn't model."""
+        peer = {
+            "kind": "peer",
+            "from": "peer-addr",
+            "name": "other-session",
+            "verifiedPeerPid": 4242,
+            "someFutureField": True,
+        }
+        for content in ("hi", [{"type": "text", "text": "hi"}]):
+            message = parse_message(
+                {"type": "user", "message": {"content": content}, "origin": peer}
+            )
+            assert isinstance(message, UserMessage)
+            assert message.origin == peer
+            assert message.origin is not None and message.origin["kind"] == "peer"
+            assert message.origin["from"] == "peer-addr"
+
+    def test_parse_user_message_origin_absent_or_malformed(self):
+        """No origin, or a non-object / kind-less origin, parses to None."""
+        for extra in ({}, {"origin": None}, {"origin": "human"}, {"origin": {}}):
+            message = parse_message(
+                {"type": "user", "message": {"content": "hi"}, **extra}
+            )
+            assert isinstance(message, UserMessage)
+            assert message.origin is None, extra
 
     def test_parse_user_message_with_tool_use(self):
         """Test parsing a user message with tool_use block."""
@@ -232,6 +265,17 @@ class TestMessageParser:
         assert isinstance(message, UserMessage)
         assert message.content == "Simple string content"
         assert message.tool_use_result == tool_result_data
+
+    @pytest.mark.parametrize(
+        "result", [[{"type": "text", "text": "hi"}], "Error: denied", {"a": 1}]
+    )
+    def test_tool_use_result_matches_its_declared_type(self, result):
+        message = parse_message(
+            {"type": "user", "message": {"content": "x"}, "tool_use_result": result}
+        )
+        assert message.tool_use_result == result
+        declared = get_type_hints(UserMessage)["tool_use_result"]
+        TypeAdapter(declared).validate_python(message.tool_use_result)
 
     def test_parse_valid_assistant_message(self):
         """Test parsing a valid assistant message."""
@@ -835,6 +879,146 @@ class TestMessageParser:
         assert isinstance(message, ResultMessage)
         assert message.stop_reason is None
 
+    def test_parse_result_message_with_terminal_reason(self):
+        """Test parsing a result message with terminal_reason field."""
+        data = {
+            "type": "result",
+            "subtype": "success",
+            "duration_ms": 1000,
+            "duration_api_ms": 500,
+            "is_error": False,
+            "num_turns": 2,
+            "session_id": "session_123",
+            "result": "",
+            "terminal_reason": "aborted_tools",
+        }
+        message = parse_message(data)
+        assert isinstance(message, ResultMessage)
+        assert message.terminal_reason == "aborted_tools"
+
+    def test_parse_result_message_origin(self):
+        """origin on a result identifies what triggered the turn."""
+        base = {
+            "type": "result",
+            "subtype": "success",
+            "duration_ms": 1000,
+            "duration_api_ms": 500,
+            "is_error": False,
+            "num_turns": 2,
+            "session_id": "session_123",
+        }
+        message = parse_message(base)
+        assert isinstance(message, ResultMessage)
+        assert message.origin is None
+
+        message = parse_message({**base, "origin": {"kind": "human"}})
+        assert isinstance(message, ResultMessage)
+        assert message.origin == {"kind": "human"}
+
+        for subkind in ("scheduled-trigger", "peer-send-message"):
+            origin = {"kind": "task-notification", "subkind": subkind}
+            message = parse_message({**base, "origin": origin})
+            assert isinstance(message, ResultMessage)
+            assert message.origin == origin
+
+        message = parse_message({**base, "origin": {"kind": "unclassified"}})
+        assert isinstance(message, ResultMessage)
+        assert message.origin is not None
+        assert message.origin["kind"] == "unclassified"
+
+    @pytest.mark.parametrize(
+        ("frame", "expected_type"),
+        [
+            pytest.param(
+                {
+                    "type": "assistant",
+                    "message": {"content": [], "model": "claude-opus-4-6"},
+                },
+                AssistantMessage,
+                id="assistant",
+            ),
+            pytest.param(
+                {
+                    "type": "stream_event",
+                    "uuid": "event-1",
+                    "session_id": "session_123",
+                    "event": {"type": "message_start"},
+                },
+                StreamEvent,
+                id="stream_event",
+            ),
+            *(
+                pytest.param(
+                    {
+                        "type": "result",
+                        "subtype": subtype,
+                        "duration_ms": 1000,
+                        "duration_api_ms": 500,
+                        "is_error": subtype != "success",
+                        "num_turns": 2,
+                        "session_id": "session_123",
+                    },
+                    ResultMessage,
+                    id=f"result-{subtype}",
+                )
+                for subtype in ("success", "error_during_execution")
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("uuid", "uuids"),
+        [
+            pytest.param(None, None, id="absent"),
+            # Older CLIs report only the single uuid.
+            pytest.param("user-1", None, id="single-only"),
+            pytest.param("user-2", ["user-1", "user-2"], id="merged"),
+        ],
+    )
+    def test_parse_user_message_uuids(self, frame, expected_type, uuid, uuids):
+        """The uuids of the answered user messages are surfaced as sent."""
+        data = dict(frame)
+        if uuid is not None:
+            data["user_message_uuid"] = uuid
+        if uuids is not None:
+            data["user_message_uuids"] = uuids
+        message = parse_message(data)
+        assert isinstance(message, expected_type)
+        assert message.user_message_uuid == uuid
+        assert message.user_message_uuids == uuids
+
+    def test_parse_result_message_empty_user_message_uuids(self):
+        """An empty list stays distinguishable from an absent one."""
+        message = parse_message(
+            {
+                "type": "result",
+                "subtype": "error_during_execution",
+                "duration_ms": 1000,
+                "duration_api_ms": 500,
+                "is_error": True,
+                "num_turns": 2,
+                "session_id": "session_123",
+                "user_message_uuids": [],
+            }
+        )
+        assert isinstance(message, ResultMessage)
+        assert message.user_message_uuid is None
+        assert message.user_message_uuids == []
+
+    def test_parse_result_message_missing_terminal_reason_is_none(self):
+        """A result message without terminal_reason parses to None."""
+        data = {
+            "type": "result",
+            "subtype": "success",
+            "duration_ms": 1000,
+            "duration_api_ms": 500,
+            "is_error": False,
+            "num_turns": 2,
+            "session_id": "session_123",
+        }
+        message = parse_message(data)
+        assert isinstance(message, ResultMessage)
+        assert message.terminal_reason is None
+
     def test_parse_rate_limit_event(self):
         """Test parsing a rate_limit_event into a typed RateLimitEvent."""
         data = {
@@ -856,6 +1040,28 @@ class TestMessageParser:
         assert message.rate_limit_info.resets_at == 1700000000
         assert message.rate_limit_info.rate_limit_type == "five_hour"
         assert message.rate_limit_info.utilization == 0.91
+
+    def test_parse_conversation_reset(self):
+        """conversation_reset parses into a typed ConversationResetMessage."""
+        data = {
+            "type": "conversation_reset",
+            "new_conversation_id": "d2f4a573-ca99-42a2-bb7a-905b40c908e8",
+            "uuid": "msg-1",
+            "session_id": "66694129-ce74-4ee1-9b0f-994155ac97ba",
+        }
+        message = parse_message(data)
+        assert isinstance(message, ConversationResetMessage)
+        assert message.new_conversation_id == "d2f4a573-ca99-42a2-bb7a-905b40c908e8"
+        assert message.uuid == "msg-1"
+        assert message.session_id == "66694129-ce74-4ee1-9b0f-994155ac97ba"
+
+    def test_parse_conversation_reset_missing_field(self):
+        """conversation_reset without new_conversation_id raises."""
+        with pytest.raises(MessageParseError) as exc_info:
+            parse_message(
+                {"type": "conversation_reset", "uuid": "u", "session_id": "s"}
+            )
+        assert "new_conversation_id" in str(exc_info.value)
 
     def test_parse_invalid_data_type(self):
         """Test that non-dict data raises MessageParseError."""

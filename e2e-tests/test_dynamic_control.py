@@ -19,7 +19,8 @@ async def test_set_permission_mode():
 
     async with ClaudeSDKClient(options=options) as client:
         # Change permission mode to acceptEdits
-        await client.set_permission_mode("acceptEdits")
+        result = await client.set_permission_mode("acceptEdits")
+        assert result == {"mode": "acceptEdits"}
 
         # Make a query that would normally require permission
         await client.query("What is 2+2? Just respond with the number.")
@@ -29,7 +30,8 @@ async def test_set_permission_mode():
             pass  # Just consume messages
 
         # Change back to default
-        await client.set_permission_mode("default")
+        result = await client.set_permission_mode("default")
+        assert result == {"mode": "default"}
 
         # Make another query
         await client.query("What is 3+3? Just respond with the number.")
@@ -54,8 +56,9 @@ async def test_set_model():
             print(f"Default model response: {message}")
             pass
 
-        # Switch to Haiku model
-        await client.set_model("claude-3-5-haiku-20241022")
+        # The CLI checks a model ID with the API, so a retired ID fails here.
+        # An alias is not checked, and the CLI maps it to a current model.
+        await client.set_model("haiku")
 
         await client.query("What is 2+2? Just the number.")
 

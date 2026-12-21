@@ -38,6 +38,13 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    # One artifact ID for each entry of the matrix. publish downloads these.
+    outputs:
+      wheel0: ${{ strategy.job-index == 0 && steps.upload.outputs.artifact-id || '' }}
+      wheel1: ${{ strategy.job-index == 1 && steps.upload.outputs.artifact-id || '' }}
+      wheel2: ${{ strategy.job-index == 2 && steps.upload.outputs.artifact-id || '' }}
+      wheel3: ${{ strategy.job-index == 3 && steps.upload.outputs.artifact-id || '' }}
+      wheel4: ${{ strategy.job-index == 4 && steps.upload.outputs.artifact-id || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,6 +67,7 @@ jobs:
         shell: bash
 
       - uses: actions/upload-artifact@v4
+        id: upload
         with:
           name: wheel-${{ matrix.os }}
           path: dist/*.whl
@@ -87,10 +95,15 @@ jobs:
       - name: Update version files
         run: python scripts/update_version.py "$VERSION"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: dist
-          pattern: wheel-*
+          artifact-ids: >-
+            ${{ needs.build-wheels.outputs.wheel0 }},
+            ${{ needs.build-wheels.outputs.wheel1 }},
+            ${{ needs.build-wheels.outputs.wheel2 }},
+            ${{ needs.build-wheels.outputs.wheel3 }},
+            ${{ needs.build-wheels.outputs.wheel4 }}
           merge-multiple: true
 
       - name: Verify all expected wheels are present
@@ -299,7 +312,7 @@ jobs:
           git add pyproject.toml src/claude_agent_sdk/_version.py
           git commit -m "chore: release v$VERSION"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         id: changelog
         continue-on-error: true
         with:

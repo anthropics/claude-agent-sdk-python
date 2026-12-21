@@ -70,7 +70,10 @@ fi
 # numbered directory, and mkdir lets only one call create each number.
 MAX_CALLS=2
 CALLS_DIR="/tmp/edit-issue-labels-${GITHUB_RUN_ID:?GITHUB_RUN_ID not set}-${GITHUB_RUN_ATTEMPT:-1}"
-mkdir -p "$CALLS_DIR"
+if ! mkdir -p "$CALLS_DIR" 2>/dev/null; then
+  echo "Error: could not create the directory that counts label edits, so no labels were changed" >&2
+  exit 1
+fi
 CALL=1
 until mkdir "$CALLS_DIR/$CALL" 2>/dev/null; do
   CALL=$((CALL + 1))

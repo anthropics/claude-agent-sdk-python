@@ -1451,47 +1451,47 @@ class TestMessageParser:
         assert message.session_id is None
         assert message.uuid is None
 
-    def test_parse_assistant_message_with_unknown_content_block(self):
-        data = {
-            "type": "assistant",
-            "message": {
-                "content": [
-                    {
-                        "type": "code_execution_result",
-                        "output": "42",
-                        "status": "success",
-                    }
-                ],
-                "model": "claude-opus-4-6",
+    def test_parse_user_message_keeps_unrecognized_content_block(self):
+        """A pasted image has no typed block, so it is kept as raw data."""
+        image = {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgo=",
             },
         }
-
-        message = parse_message(data)
-
-        assert isinstance(message, AssistantMessage)
-        assert isinstance(message.content[0], RawContentBlock)
-        assert message.content[0].type == "code_execution_result"
-        assert message.content[0].data["output"] == "42"
-
-    def test_parse_user_message_with_unknown_content_block(self):
-        data = {
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "file",
-                        "file_id": "file_abc",
-                        "filename": "data.csv",
-                    }
-                ],
-            },
-        }
-
-        message = parse_message(data)
-
+        message = parse_message(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "What is in this screenshot?"},
+                        image,
+                    ]
+                },
+            }
+        )
         assert isinstance(message, UserMessage)
-        assert isinstance(message.content, list)
-        assert isinstance(message.content[0], RawContentBlock)
-        assert message.content[0].type == "file"
-        assert message.content[0].data["file_id"] == "file_abc"
+        assert message.content == [
+            TextBlock(text="What is in this screenshot?"),
+            RawContentBlock(type="image", data=image),
+        ]
+
+    def test_parse_assistant_message_keeps_unrecognized_content_block(self):
+        """Unrecognized blocks keep their position among the typed ones."""
+        redacted = {"type": "redacted_thinking", "data": "EmwKAhgBEgy"}
+        message = parse_message(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [redacted, {"type": "text", "text": "Done."}],
+                    "model": "claude-opus-4-6",
+                },
+            }
+        )
+        assert isinstance(message, AssistantMessage)
+        assert message.content == [
+            RawContentBlock(type="redacted_thinking", data=redacted),
+            TextBlock(text="Done."),
+        ]

@@ -1509,7 +1509,10 @@ class ServerToolResultBlock:
 
 @dataclass
 class RawContentBlock:
-    """Unrecognized content block preserved for forward compatibility."""
+    """Content block of a type this SDK version has no class for.
+
+    `data` is the raw dict from the CLI, unchanged, including its `type` key.
+    """
 
     type: str
     data: dict[str, Any]

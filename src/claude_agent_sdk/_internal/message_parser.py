@@ -131,15 +131,8 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                                     )
                                 )
                             case _:
-                                logger.debug(
-                                    "Unknown content block type in user message: %s",
-                                    block.get("type"),
-                                )
                                 user_content_blocks.append(
-                                    RawContentBlock(
-                                        type=block.get("type", "unknown"),
-                                        data=block,
-                                    )
+                                    RawContentBlock(type=block["type"], data=block)
                                 )
                     return UserMessage(
                         content=user_content_blocks,
@@ -219,15 +212,8 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                                 )
                             )
                         case _:
-                            logger.debug(
-                                "Unknown content block type in assistant message: %s",
-                                block.get("type"),
-                            )
                             content_blocks.append(
-                                RawContentBlock(
-                                    type=block.get("type", "unknown"),
-                                    data=block,
-                                )
+                                RawContentBlock(type=block["type"], data=block)
                             )
 
                 return AssistantMessage(

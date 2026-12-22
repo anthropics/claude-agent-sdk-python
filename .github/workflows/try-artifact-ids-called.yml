@@ -1,0 +1,103 @@
+# Throwaway test, not for merging. Called by try-artifact-ids.yml, as the release's
+# build-and-publish.yml is called by publish.yml. It publishes nothing.
+name: Try artifact IDs, called part (throwaway)
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  build-wheels:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # The release keeps the default (true). Here the other builds must finish
+      # although one fails, so that a re-run has files from both attempts.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    # One artifact ID for each entry of the matrix. publish downloads these.
+    outputs:
+      wheel0: ${{ strategy.job-index == 0 && steps.upload.outputs.artifact-id || '' }}
+      wheel1: ${{ strategy.job-index == 1 && steps.upload.outputs.artifact-id || '' }}
+      wheel2: ${{ strategy.job-index == 2 && steps.upload.outputs.artifact-id || '' }}
+      wheel3: ${{ strategy.job-index == 3 && steps.upload.outputs.artifact-id || '' }}
+      wheel4: ${{ strategy.job-index == 4 && steps.upload.outputs.artifact-id || '' }}
+    steps:
+      - name: Make a stand-in wheel
+        shell: bash
+        run: |
+          case "${{ matrix.os }}" in
+            ubuntu-latest) t=manylinux_2_17_x86_64 ;;
+            ubuntu-24.04-arm) t=manylinux_2_17_aarch64 ;;
+            macos-latest) t=macosx_11_0_arm64 ;;
+            macos-15-intel) t=macosx_11_0_x86_64 ;;
+            windows-latest) t=win_amd64 ;;
+            *) echo "::error::No platform tag for ${{ matrix.os }}"; exit 1 ;;
+          esac
+          mkdir dist
+          echo "attempt ${{ github.run_attempt }}" > "dist/standin-0.0.0-py3-none-$t.whl"
+
+      # Attempt 1 fails here on one runner, so that "Re-run failed jobs" is tried too.
+      - name: Fail once
+        if: github.run_attempt == 1 && matrix.os == 'macos-15-intel'
+        shell: bash
+        run: |
+          echo "::notice::This failure is on purpose. Use 'Re-run failed jobs'."
+          exit 1
+
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: build-wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          artifact-ids: >-
+            ${{ needs.build-wheels.outputs.wheel0 }},
+            ${{ needs.build-wheels.outputs.wheel1 }},
+            ${{ needs.build-wheels.outputs.wheel2 }},
+            ${{ needs.build-wheels.outputs.wheel3 }},
+            ${{ needs.build-wheels.outputs.wheel4 }}
+          merge-multiple: true
+
+      - name: Verify all expected wheels are present
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          expected=(
+            "macosx_11_0_arm64"
+            "macosx_11_0_x86_64"
+            "manylinux_2_17_x86_64"
+            "manylinux_2_17_aarch64"
+            "win_amd64"
+          )
+          for tag in "${expected[@]}"; do
+            if ! ls dist/*"${tag}".whl 2>/dev/null; then
+              echo "::error::Missing wheel for platform tag: ${tag}"
+              exit 1
+            fi
+          done
+          echo "All ${#expected[@]} expected wheels present ✓"
+
+      # Green only after "Re-run failed jobs": a new Intel Mac wheel, and at least
+      # one wheel kept from attempt 1.
+      - name: Check that wheels from both attempts arrived
+        run: |
+          head dist/*
+          if grep -qx 'attempt 1' dist/*macosx_11_0_x86_64.whl; then
+            echo "::error::The macos-15-intel wheel is from attempt 1, where its build fails"
+            exit 1
+          fi
+          if ! grep -qx 'attempt 1' dist/*.whl; then
+            echo "::error::No wheel is from attempt 1, so this did not try 'Re-run failed jobs'"
+            exit 1
+          fi
+          echo "Wheels from attempt 1 and from a re-run are all here"

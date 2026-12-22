@@ -1,0 +1,13 @@
+# Throwaway test, not for merging. It uploads dummy wheels from the release
+# platforms and downloads them by artifact ID. It publishes nothing.
+name: Try artifact IDs (throwaway)
+
+on:
+  pull_request:
+    paths: ['.github/workflows/try-artifact-ids*.yml']
+
+permissions: {}
+
+jobs:
+  try:
+    uses: ./.github/workflows/try-artifact-ids-called.yml

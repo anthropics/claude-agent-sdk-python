@@ -1435,9 +1435,20 @@ def done_with(prompt: int, how: str) -> Callable[[Any], Any]:
     }
 
 
-@pytest.mark.parametrize("merged", [64, 65, 70])
+@pytest.mark.parametrize(
+    ("merged", "completed_before"),
+    [
+        (64, ()),
+        (65, ()),
+        (70, ()),
+        # The result omits prompts 63 and 64. Only 64 has finished when it arrives.
+        pytest.param(66, tuple(range(0, 66, 2)), id="mixed-completions"),
+    ],
+)
 @pytest.mark.parametrize("queued", [False, True])
-def test_capped_prompt_list_preserves_queued_prompts(merged: int, queued: bool) -> None:
+def test_capped_prompt_list_preserves_queued_prompts(
+    merged: int, completed_before: tuple[int, ...], queued: bool
+) -> None:
     """Only a genuinely queued prompt ends the wait before the agent finishes."""
 
     async def _test() -> None:
@@ -1452,11 +1463,12 @@ def test_capped_prompt_list_preserves_queued_prompts(merged: int, queued: bool) 
         )
         if queued:
             frames.append(done_with(merged, "queued"))
+        frames.extend(done_with(i, "completed") for i in completed_before)
+        frames.append(echo(LAUNCH_TURN[-1], *range(63), merged - 1))
         frames.extend(
-            [
-                echo(LAUNCH_TURN[-1], *range(63), merged - 1),
-                *(done_with(i, "completed") for i in range(merged)),
-            ]
+            done_with(i, "completed")
+            for i in range(merged)
+            if i not in completed_before
         )
         if queued:
             frames.extend(

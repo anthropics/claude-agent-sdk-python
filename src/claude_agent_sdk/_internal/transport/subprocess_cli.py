@@ -11,7 +11,7 @@ import shutil
 import signal
 from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePath
 from subprocess import PIPE
 from typing import Any, cast
 
@@ -154,11 +154,36 @@ def _merge_sandbox_block(
     return merged
 
 
-def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any]:
+def _comparable_path(path: str, home: str) -> str:
+    """Make a sandbox path normal and lowercase, without ``~`` or a last ``/**``."""
+    path = re.sub(r"^~(?=$|[\\/])", lambda _: home, path.strip())
+    path = os.path.normpath(re.sub(r"[\\/]\*\*$", "/", path))
+    return re.sub(r"^//+", "/", path).lower()
+
+
+def _reopens_any(allowed: str, denied_paths: list[str]) -> bool:
+    """Whether Claude Code would let ``allowed`` re-open one of ``denied_paths``.
+
+    It does for a path at or inside a denied one, and for a wildcard that may
+    match something there. A relative path counts too, because Claude Code reads
+    it from a temporary folder.
+    """
+    folder = re.sub(r"[^\\/]*[*?[].*$", "", allowed, flags=re.DOTALL)
+    return any(
+        not Path(allowed).root
+        or Path(folder).is_relative_to(denied)
+        or (folder != allowed and Path(denied).is_relative_to(folder))
+        for denied in denied_paths
+    )
+
+
+def _merge_sandbox_settings(
+    base: Any, sandbox: dict[str, Any], home: str
+) -> dict[str, Any]:
     """Combine the settings' ``sandbox`` block with the sandbox option.
 
     ``sandbox`` is the caller's dict and is not changed; ``base`` was parsed
-    for this call, so it may be changed.
+    for this call, so it may be changed. ``home`` is what ``~`` stands for.
     """
     option = _without_none(sandbox)
     merged = _merge_sandbox_block(base, option)
@@ -166,10 +191,13 @@ def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any
     option_filesystem = option.get("filesystem")
     credentials = option.get("credentials")
     files = credentials.get("files") if isinstance(credentials, dict) else None
+    preset = credentials.get("preset") if isinstance(credentials, dict) else None
     # Entries with mode "mask" count too: Claude Code denies reads instead when
     # it can't mask the path, such as a directory, a glob or a binary file.
-    configures_filesystem = "filesystem" in option or (
-        isinstance(files, list) and len(files) > 0
+    configures_filesystem = (
+        "filesystem" in option
+        or preset == "standard"
+        or (isinstance(files, list) and len(files) > 0)
     )
     sets_disabled = (
         isinstance(option_filesystem, dict) and "disabled" in option_filesystem
@@ -183,6 +211,24 @@ def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any
         and merged_filesystem.get("disabled") is True
     ):
         del merged_filesystem["disabled"]
+
+    if isinstance(option_filesystem, dict) and isinstance(merged_filesystem, dict):
+        deny_read = option_filesystem.get("denyRead")
+        allow_read = merged_filesystem.get("allowRead")
+        if (
+            "allowRead" not in option_filesystem
+            and isinstance(deny_read, list)
+            and isinstance(allow_read, list)
+        ):
+            denied_paths = [
+                _comparable_path(p, home) for p in deny_read if isinstance(p, str)
+            ]
+            merged_filesystem["allowRead"] = [
+                entry
+                for entry in allow_read
+                if not isinstance(entry, str)
+                or not _reopens_any(_comparable_path(entry, home), denied_paths)
+            ]
 
     option_network = option.get("network")
     merged_network = merged.get("network")
@@ -199,6 +245,109 @@ def _merge_sandbox_settings(base: Any, sandbox: dict[str, Any]) -> dict[str, Any
                     merged_network.pop(port, None)
 
     return merged
+
+
+def _rule_path(path: PurePath) -> str:
+    """Spell an absolute path as permission rules do: //home/a, or C:/a on Windows."""
+    pattern = re.sub(r"^/+", "//", path.as_posix())
+    # Escaped once for the gitignore-style pattern, then for the Tool(...) around it.
+    pattern = re.sub(r"[\\*]", r"\\\g<0>", pattern).replace("[", "[[]")
+    return re.sub(r"[\\()]", r"\\\g<0>", pattern)
+
+
+def _append_setting(settings: dict[str, Any], key_path: str, entry: str) -> None:
+    """Add to the list at a dotted path, creating what is missing or None.
+
+    Adds nothing if a value on the path has another type: Claude Code reports that.
+    """
+    keys = key_path.split(".")
+    node: Any = settings
+    for depth, key in enumerate(keys, start=1):
+        expected = list if depth == len(keys) else dict
+        if node.get(key) is None:
+            node[key] = expected()
+        node = node[key]
+        if not isinstance(node, expected):
+            return
+    node.append(entry)
+
+
+def _protect_settings_file(
+    settings: dict[str, Any], file: Path, options: ClaudeAgentOptions
+) -> None:
+    """Keep sandboxed commands from writing the file, and require approval to edit it."""
+    # Claude Code does this itself only when it is given the file's path.
+    _append_setting(settings, "sandbox.filesystem.denyWrite", str(file))
+    # An ask rule would also apply in bypassPermissions mode, where Claude Code
+    # doesn't require approval.
+    if not _starts_in_bypass_mode(settings, options):
+        _append_setting(settings, "permissions.ask", f"Edit({_rule_path(file)})")
+
+
+def _starts_in_bypass_mode(
+    settings: dict[str, Any], options: ClaudeAgentOptions
+) -> bool:
+    """Whether the options or settings start the session in bypassPermissions mode."""
+    flags = options.extra_args
+    if "dangerously-skip-permissions" in flags:
+        return True
+    mode = flags.get("permission-mode") or options.permission_mode
+    permissions = settings.get("permissions")
+    if not mode and isinstance(permissions, dict):
+        mode = permissions.get("defaultMode")
+    return mode == "bypassPermissions"
+
+
+def _list_at(node: Any, *keys: str) -> list[Any]:
+    """Return the list under these nested keys, or an empty one if there is none."""
+    for key in keys:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, list) else []
+
+
+def _make_paths_absolute(settings: dict[str, Any], folder: Path, sandbox: Any) -> None:
+    """Rewrite, in place, the paths that are relative to a settings file's folder.
+
+    Those that allow access are dropped if the sandbox option has a denyRead.
+    """
+    # In settings sent as JSON text, Claude Code resolves them from a temporary folder.
+    # Made absolute, an allowed path could reach a denied one, and through a link
+    # no check would see it.
+    drop_allows = bool(_list_at(_without_none(sandbox), "filesystem", "denyRead"))
+
+    def absolute_path(path: Any) -> Any:
+        if not isinstance(path, str):
+            return path
+        stripped = path.strip()
+        # Claude Code expands a leading ~, and on Windows variables like %APPDATA%.
+        expanded = r"~($|[\\/])|%\w+%" if platform.system() == "Windows" else "~($|/)"
+        if Path(stripped).anchor or re.match(expanded, stripped):
+            return path
+        return f"{folder}{os.sep}{stripped}"
+
+    def absolute_rule(rule: Any) -> Any:
+        # In a rule, /a starts from the file's folder, and //a is absolute.
+        if isinstance(rule, str) and re.match(r"(Read|Edit)\(/(?!/)", rule):
+            return rule.replace("(", f"({_rule_path(folder)}", 1)
+        return rule
+
+    for keys, absolute in [
+        (("sandbox", "filesystem", "allowRead"), absolute_path),
+        (("sandbox", "filesystem", "allowWrite"), absolute_path),
+        (("sandbox", "filesystem", "denyRead"), absolute_path),
+        (("sandbox", "filesystem", "denyWrite"), absolute_path),
+        (("permissions", "allow"), absolute_rule),
+        (("permissions", "ask"), absolute_rule),
+        (("permissions", "deny"), absolute_rule),
+    ]:
+        entries = _list_at(settings, *keys)
+        if drop_allows and keys[-1].startswith("allow"):
+            entries[:] = [entry for entry in entries if absolute(entry) == entry]
+        else:
+            entries[:] = map(absolute, entries)
+    for entry in _list_at(settings, "sandbox", "credentials", "files"):
+        if isinstance(entry, dict) and "path" in entry:
+            entry["path"] = absolute_path(entry["path"])
 
 
 # Track live CLI subprocesses so we can terminate them when the parent Python
@@ -697,6 +846,7 @@ class SubprocessCLITransport(Transport):
             settings = self._options.extra_args.get("settings")
 
         settings_obj: dict[str, Any] = {}
+        settings_file: Path | None = None
         try:
             if settings is not None:
                 settings = str(settings).strip()  # extra_args may hold a Path
@@ -705,13 +855,24 @@ class SubprocessCLITransport(Transport):
                     # and with or without a BOM.
                     path = Path(self._cwd or "") / settings
                     settings = path.read_text(encoding="utf-8-sig")
+                    settings_file = path.resolve()
                 parsed = json.loads(settings)
                 if not isinstance(parsed, dict):
                     raise TypeError(f"{path} must contain a JSON object")
+                if settings_file is not None:
+                    _make_paths_absolute(parsed, settings_file.parent, sandbox)
                 settings_obj = parsed
+            home_variable = "USERPROFILE" if os.name == "nt" else "HOME"
             settings_obj["sandbox"] = _merge_sandbox_settings(
-                settings_obj.get("sandbox"), cast(dict[str, Any], sandbox)
+                settings_obj.get("sandbox"),
+                cast(dict[str, Any], sandbox),
+                # Unlike Path.home(), expanduser doesn't raise without a home folder.
+                os.fsdecode(
+                    self._options.env.get(home_variable) or os.path.expanduser("~")  # noqa: PTH111
+                ),
             )
+            if settings_file is not None:
+                _protect_settings_file(settings_obj, settings_file, self._options)
         except OSError as e:
             if "{" in str(settings):
                 # Probably malformed inline JSON, which can hold secrets. The

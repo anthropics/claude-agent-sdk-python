@@ -3,7 +3,7 @@
 import sys
 import warnings
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 
@@ -1620,7 +1620,10 @@ class UserMessage:
     content: str | list[ContentBlock]
     uuid: str | None = None
     parent_tool_use_id: str | None = None
-    tool_use_result: dict[str, Any] | None = None
+    tool_use_result: Any = None
+    """The tool's own result, passed through as the CLI sent it. Often a dict
+    for built-in tools, but it can be a list (MCP tools) or a string (failed or
+    denied calls), so check its type before reading keys."""
     origin: MessageOrigin | None = None
     """Provenance of this message — see :class:`MessageOrigin`. ``None`` when
     the CLI did not attribute it. Populated on injected turns (task
@@ -2101,11 +2104,11 @@ class ConversationResetMessage:
     Attributes:
         new_conversation_id: Opaque identifier for the fresh conversation, for
             UIs to key an empty transcript on (and discard any cached session
-            title). This is *not* the ``session_id`` of subsequent messages —
-            read that from the next message.
+            title). This is *not* the new ``session_id``: read that from the next
+            :class:`ResultMessage`.
         uuid: Unique ID of this message.
-        session_id: ID of the session that was reset (the outgoing session;
-            messages after the reset carry a new ``session_id``).
+        session_id: ID of the session that was reset. Messages that arrive right
+            after this one can still carry it.
     """
 
     new_conversation_id: str
@@ -2574,32 +2577,6 @@ def _warn_if_can_use_tool_shadowed(options: "ClaudeAgentOptions") -> None:
         warnings.warn(message, CanUseToolShadowedWarning, stacklevel=2)
 
 
-def _configure_can_use_tool(options: "ClaudeAgentOptions") -> "ClaudeAgentOptions":
-    """Validate ``can_use_tool`` and route permission prompts over stdio.
-
-    Shared by ``query()`` and ``ClaudeSDKClient.connect()`` so both entry
-    points enforce the same rules. Returns ``options`` unchanged when no
-    callback is set; otherwise checks it is not combined with
-    ``permission_prompt_tool_name``, emits the shadowing advisory, and returns
-    a copy with ``permission_prompt_tool_name="stdio"`` so the CLI sends
-    permission requests over the control protocol.
-
-    Raises:
-        ValueError: If both ``can_use_tool`` and ``permission_prompt_tool_name``
-            are set.
-    """
-    if not options.can_use_tool:
-        return options
-    # canUseTool and permission_prompt_tool_name are mutually exclusive
-    if options.permission_prompt_tool_name:
-        raise ValueError(
-            "can_use_tool callback cannot be used with permission_prompt_tool_name. "
-            "Please use one or the other."
-        )
-    _warn_if_can_use_tool_shadowed(options)
-    return replace(options, permission_prompt_tool_name="stdio")
-
-
 def _hooks_to_internal_format(
     hooks: "dict[HookEvent, list[HookMatcher]]",
 ) -> dict[str, list[dict[str, Any]]]:
@@ -2631,8 +2608,7 @@ class ClaudeAgentOptions:
     - ``[]`` (empty list) — Disable all built-in tools.
     - ``{"type": "preset", "preset": "claude_code"}`` — Use all default Claude Code tools.
 
-    To restrict which tools the model may call without being prompted, use
-    ``allowed_tools`` instead.
+    To skip the permission prompt for some tools, use ``allowed_tools``.
     """
 
     allowed_tools: list[str] = field(default_factory=list)
@@ -3215,6 +3191,12 @@ class SDKControlInitializeRequest(TypedDict):
 
 class SDKControlSetPermissionModeRequest(TypedDict):
     subtype: Literal["set_permission_mode"]
+    mode: PermissionMode
+
+
+class SDKControlSetPermissionModeResponse(TypedDict):
+    """What ``ClaudeSDKClient.set_permission_mode()`` returns."""
+
     mode: PermissionMode
 
 

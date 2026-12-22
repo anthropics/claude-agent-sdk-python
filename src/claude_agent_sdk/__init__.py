@@ -148,6 +148,7 @@ from .types import (
     SandboxSigv4Config,
     SandboxTlsTerminateConfig,
     SdkBeta,
+    SDKControlSetPermissionModeResponse,
     SdkPluginConfig,
     SDKSessionInfo,
     ServerToolName,
@@ -423,15 +424,35 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
     return {"type": "string"}
 
 
+def _required_marker(hint: Any) -> str | None:
+    """Return "Required" or "NotRequired" if ``hint`` is marked with one."""
+    while True:
+        origin = get_origin(hint)
+        name = getattr(origin, "_name", None)
+        if name in ("Required", "NotRequired"):
+            return str(name)
+        if origin is not Annotated and name != "ReadOnly":
+            return None
+        hint = get_args(hint)[0]
+
+
 def _typeddict_to_json_schema(td_class: type) -> dict[str, Any]:
     """Convert a TypedDict class to a JSON Schema dict."""
     hints = _get_type_hints(td_class, include_extras=True)
 
+    # __required_keys__ misses markers in string annotations, which is all of
+    # them under `from __future__ import annotations`, and on 3.10 it misses every
+    # marker in a typing.TypedDict. The resolved hints have them.
+    required_keys = set(getattr(td_class, "__required_keys__", hints))
     properties: dict[str, Any] = {}
     for field_name, field_type in hints.items():
         properties[field_name] = _python_type_to_json_schema(field_type)
+        marker = _required_marker(field_type)
+        if marker == "Required":
+            required_keys.add(field_name)
+        elif marker == "NotRequired":
+            required_keys.discard(field_name)
 
-    required_keys = getattr(td_class, "__required_keys__", set(properties.keys()))
     schema: dict[str, Any] = {
         "type": "object",
         "properties": properties,
@@ -568,7 +589,7 @@ def create_sdk_mcp_server(
         >>> # Use with Claude
         >>> options = ClaudeAgentOptions(
         ...     mcp_servers={"calc": calculator},
-        ...     allowed_tools=["add", "multiply"]
+        ...     allowed_tools=["mcp__calc__add", "mcp__calc__multiply"]
         ... )
 
         Server with application state access:
@@ -662,6 +683,7 @@ __all__ = [
     "ClaudeSDKClient",
     # Types
     "PermissionMode",
+    "SDKControlSetPermissionModeResponse",
     "EffortLevel",
     "McpServerConfig",
     "McpSdkServerConfig",

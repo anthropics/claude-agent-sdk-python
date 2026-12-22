@@ -189,6 +189,12 @@ class TestHelpers:
         head = json.dumps({"type": "user", "message": {"content": text}}) + "\n"
         assert _extract_first_prompt_from_head(head) == "one two three four"
 
+    def test_extract_first_prompt_normalizes_crlf_before_truncation(self):
+        prefix = "x" * 198
+        text = prefix + "\r\ny"
+        head = json.dumps({"type": "user", "message": {"content": text}}) + "\n"
+        assert _extract_first_prompt_from_head(head) == prefix + " y"
+
     def test_extract_first_prompt_skips_meta(self):
         head = (
             json.dumps({"type": "user", "isMeta": True, "message": {"content": "meta"}})

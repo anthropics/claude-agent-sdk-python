@@ -8,6 +8,11 @@ Transcripts are stored as JSONL part files::
 
     s3://{bucket}/{prefix}{project_key}/{session_id}/part-{epochMs13}-{rand6}.jsonl
 
+Project keys and session IDs are encoded as single path segments; subpaths
+retain their ``/`` hierarchy with each segment encoded independently. Fields
+without ``/`` keep their existing keys; existing data with ``/`` in project
+keys or session IDs must be migrated if it needs to remain accessible.
+
 Each :meth:`S3SessionStore.append` writes a new part; :meth:`load` lists,
 sorts, and concatenates them. The 13-digit zero-padded epoch-ms prefix means
 lexical key order == chronological order. A per-instance monotonic millisecond
@@ -52,6 +57,7 @@ import time
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
+from urllib.parse import quote, unquote
 
 import anyio
 
@@ -126,15 +132,18 @@ class S3SessionStore(SessionStore):
 
     def _key_prefix(self, key: SessionKey) -> str:
         """Directory prefix for a session (or subpath). Always ends in ``/``."""
-        parts = [key["project_key"], key["session_id"]]
+        parts = [
+            quote(key["project_key"], safe=""),
+            quote(key["session_id"], safe=""),
+        ]
         subpath = key.get("subpath")
         if subpath:
-            parts.append(subpath)
+            parts.extend(quote(segment, safe="") for segment in subpath.split("/"))
         return self._prefix + "/".join(parts) + "/"
 
     def _project_prefix(self, project_key: str) -> str:
         """Directory prefix for a project. Always ends in ``/``."""
-        return self._prefix + project_key + "/"
+        return self._prefix + quote(project_key, safe="") + "/"
 
     def _next_part_name(self) -> str:
         """Fixed-width epoch ms → lexical sort = chronological.
@@ -284,7 +293,7 @@ class S3SessionStore(SessionStore):
                 # session_ids / skew mtime.
                 if rest.find("/", slash + 1) != -1:
                     continue
-                session_id = rest[:slash]
+                session_id = unquote(rest[:slash])
                 m = _PART_MTIME_RE.search(k)
                 if m:
                     mtime = int(m.group(1))
@@ -364,7 +373,7 @@ class S3SessionStore(SessionStore):
                 if len(parts) >= 2:
                     # subpath is everything except the last segment (the part
                     # file)
-                    subpath = "/".join(parts[:-1])
+                    subpath = "/".join(unquote(part) for part in parts[:-1])
                     if subpath:
                         subkeys.add(subpath)
             continuation_token = result.get("NextContinuationToken")

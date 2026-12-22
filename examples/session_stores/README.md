@@ -74,10 +74,9 @@ through the relevant items below.
 - Lists are unbounded; implement TTL via `EXPIRE` in a subclass if needed.
 - Redis Cluster: keys with the same `{project_key}:{session_id}` prefix should
   hash to the same slot — wrap in `{...}` hash tags if using Cluster.
-- If you derive `project_key` or `session_id` outside the SDK, ensure they
-  cannot contain `:` (the key separator) — collisions would mix data across
-  keys. The SDK's own `project_key_for_directory()` and UUID session IDs are
-  already safe.
+- Colons in project keys, session IDs, and subpaths are percent-encoded to
+  prevent key collisions. Fields without `:` retain their existing Redis keys;
+  existing data with `:` in those fields must be migrated.
 
 ### Postgres
 
@@ -94,11 +93,16 @@ through the relevant items below.
 Stores transcripts as JSONL part files:
 
 ```
-s3://{bucket}/{prefix}{project_key}/{session_id}/part-{epochMs13}-{rand6}.jsonl
+s3://{bucket}/{prefix}{encoded_project_key}/{encoded_session_id}/part-{epochMs13}-{rand6}.jsonl
 ```
 
 Each `append()` writes a new part; `load()` lists, sorts, and concatenates
 them.
+
+Project keys and session IDs are encoded as single path segments; subpaths
+retain their `/` hierarchy with each segment encoded independently. Fields
+without `/` retain their existing object keys; existing data with `/` in
+project keys or session IDs must be migrated.
 
 ### Installation
 
@@ -242,6 +246,10 @@ The client **must** be created with `decode_responses=True` — the adapter
 {prefix}:{project_key}:{session_id}:__subkeys   set    — subpaths under this session
 {prefix}:{project_key}:__sessions               zset   — session_id → mtime(ms)
 ```
+
+Colons in project keys, session IDs, and subpaths are percent-encoded, while
+fields without `:` retain their existing Redis keys. Existing data with `:` in
+those fields must be migrated.
 
 Each `append()` is an `RPUSH` plus an index update in a single `MULTI`;
 `load()` is `LRANGE 0 -1`.

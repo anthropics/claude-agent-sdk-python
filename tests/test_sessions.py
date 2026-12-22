@@ -140,6 +140,15 @@ class TestHelpers:
         assert _validate_uuid("") is None
         assert _validate_uuid("550e8400-e29b-41d4-a716") is None
 
+    def test_validate_uuid_rejects_trailing_newline(self):
+        """`$` matches before a final newline, so an anchored match() let
+        "<uuid>\n" through. The ID must match in full."""
+        valid = "550e8400-e29b-41d4-a716-446655440000"
+        assert _validate_uuid(valid + "\n") is None
+        assert _validate_uuid(valid + "\r\n") is None
+        assert _validate_uuid("\n" + valid) is None
+        assert _validate_uuid(valid + "x") is None
+
     def test_sanitize_path_basic(self):
         assert _sanitize_path("/Users/foo/my-project") == "-Users-foo-my-project"
         assert _sanitize_path("plugin:name:server") == "plugin-name-server"

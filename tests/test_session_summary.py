@@ -82,6 +82,13 @@ class TestFoldSessionSummary:
         summary = fold_session_summary(None, KEY, [entry, _user("next")])
         assert summary["data"]["created_at"] == 1704067200000
 
+    def test_jsonl_tail_preserves_epoch_zero(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_sessions.time, "time", lambda: 123.0)
+        jsonl = _entries_to_jsonl([_user("hello", ts="1970-01-01T00:00:00Z")])
+        assert _sessions._mtime_from_jsonl_tail(jsonl) == 0
+
     def test_init_from_none(self) -> None:
         s = fold_session_summary(None, KEY, [])
         assert s == {"session_id": KEY["session_id"], "mtime": 0, "data": {}}

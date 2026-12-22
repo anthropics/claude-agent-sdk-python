@@ -10,6 +10,7 @@ import base64
 import gc
 import json
 import logging
+import sys
 import threading
 import warnings
 from collections.abc import AsyncIterator
@@ -1940,6 +1941,60 @@ class TestPythonTypeToJsonSchema:
         result = python_type_to_json_schema(Annotated[int, 42])
         assert result == {"type": "integer"}
 
+    def test_newtype_uses_its_supertype(self) -> None:
+        from typing import Annotated, NewType
+
+        count = NewType("count", int)
+        ids = NewType("ids", list[int])
+
+        assert python_type_to_json_schema(count) == {"type": "integer"}
+        assert python_type_to_json_schema(ids) == {
+            "type": "array",
+            "items": {"type": "integer"},
+        }
+        assert python_type_to_json_schema(list[count]) == {
+            "type": "array",
+            "items": {"type": "integer"},
+        }
+        assert python_type_to_json_schema(Annotated[count, "How many"]) == {
+            "type": "integer",
+            "description": "How many",
+        }
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12), reason="typing.TypeAliasType is 3.12+"
+    )
+    def test_type_alias_uses_its_value(self) -> None:
+        from typing import Annotated, TypeAliasType  # type: ignore[attr-defined]
+
+        # What `type Tags = list[str]` creates.
+        tags = TypeAliasType("Tags", list[str])
+        described = TypeAliasType("Described", Annotated[int, "A limit"])
+
+        assert python_type_to_json_schema(tags) == {
+            "type": "array",
+            "items": {"type": "string"},
+        }
+        assert python_type_to_json_schema(tags | None) == {
+            "type": "array",
+            "items": {"type": "string"},
+        }
+        assert python_type_to_json_schema(described) == {
+            "type": "integer",
+            "description": "A limit",
+        }
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12), reason="the type statement is 3.12+"
+    )
+    def test_recursive_type_alias_accepts_any_value_where_it_recurs(self) -> None:
+        namespace: dict[str, Any] = {}
+        exec("type Json = str | list[Json]", namespace)
+
+        assert python_type_to_json_schema(namespace["Json"]) == {
+            "anyOf": [{"type": "string"}, {"type": "array", "items": {}}]
+        }
+
     def test_annotated_in_dict_style_schema(self) -> None:
         from typing import Annotated
 
@@ -2148,6 +2203,45 @@ class TestTypedDictMcpIntegration:
         async with connected(config) as client:
             result = await client.call_tool("srv", "multiply", {"a": 6, "b": 7})
         assert texts(result) == ["Product: 42"]
+
+    @pytest.mark.anyio
+    async def test_newtype_parameters_accept_values_of_their_supertype(
+        self,
+    ) -> None:
+        from typing import NewType, TypedDict
+
+        count = NewType("count", int)
+
+        class Params(TypedDict):
+            limit: count
+
+        calls: list[dict[str, Any]] = []
+
+        @tool("repeat", "Repeat", {"times": count})
+        async def repeat(args: dict[str, Any]) -> dict[str, Any]:
+            calls.append(args)
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+        @tool("search", "Search", Params)
+        async def search(args: dict[str, Any]) -> dict[str, Any]:
+            calls.append(args)
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+        config = create_sdk_mcp_server(name="newtype-test", tools=[repeat, search])
+        async with connected(config) as client:
+            listed = {t["name"]: t for t in await client.list_tools("srv")}
+            repeated = await client.call_tool("srv", "repeat", {"times": 3})
+            searched = await client.call_tool("srv", "search", {"limit": 5})
+
+        assert listed["repeat"]["inputSchema"]["properties"] == {
+            "times": {"type": "integer"}
+        }
+        assert listed["search"]["inputSchema"]["properties"] == {
+            "limit": {"type": "integer"}
+        }
+        assert repeated["isError"] is False
+        assert searched["isError"] is False
+        assert calls == [{"times": 3}, {"limit": 5}]
 
     @pytest.mark.anyio
     async def test_dict_schema_still_works(self) -> None:

@@ -212,7 +212,7 @@ DEFAULT_ENV: dict[str, str] = {
 }
 """Environment :func:`single_inference` sets unless ``options.env`` says otherwise."""
 
-TESTED_CLAUDE_CODE_VERSIONS: tuple[str, ...] = ("2.1.353",)
+TESTED_CLAUDE_CODE_VERSIONS: tuple[str, ...] = ("2.1.353", "2.1.354")
 """The Claude Code versions ``tests/test_single_inference_runtime.py`` has passed
 against. What :func:`single_inference` relies on is partly observed behavior,
 so another version is unverified until that suite has run against it; a reply's

@@ -56,3 +56,33 @@ async def test_listing_reuses_load_tasks(monkeypatch: pytest.MonkeyPatch) -> Non
         "0",
     ]
     assert [info.summary for info in infos] == ["8", "7", "6", "5", "4", "3", "", ""]
+
+
+@pytest.mark.anyio
+async def test_listing_stops_loading_when_cancelled() -> None:
+    total = 1_000
+    loads = 0
+
+    class Store(SessionStore):
+        async def append(
+            self, key: SessionKey, entries: list[SessionStoreEntry]
+        ) -> None:
+            raise NotImplementedError
+
+        async def list_sessions(self, project_key: str) -> list[SessionStoreListEntry]:
+            return [{"session_id": str(i), "mtime": i} for i in range(total)]
+
+        async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+            # Never awaits, so only the worker's checkpoint can observe the cancel.
+            nonlocal loads
+            loads += 1
+            if loads == 20:
+                scope.cancel()
+            return None
+
+    with anyio.CancelScope() as scope:
+        await sessions.list_sessions_from_store(Store())
+
+    assert scope.cancelled_caught
+    # The exact count depends on the scheduler.
+    assert 20 <= loads < total // 2

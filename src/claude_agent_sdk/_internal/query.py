@@ -25,10 +25,12 @@ from ..types import (
     PermissionResultAllow,
     PermissionResultDeny,
     SDKControlPermissionRequest,
+    SDKControlReloadPluginsResponse,
     SDKControlRequest,
     SDKControlResponse,
     SDKControlSetPermissionModeResponse,
     SDKHookCallbackRequest,
+    SdkPluginConfig,
     ToolPermissionContext,
 )
 from ._task_compat import TaskHandle, spawn_detached
@@ -1103,6 +1105,24 @@ class Query:
                 "task_id": task_id,
             }
         )
+
+    async def reload_plugins(
+        self,
+        *,
+        hold_on_cache_impact: bool = False,
+        add_plugins: list[SdkPluginConfig] | None = None,
+        refuse_if_busy: bool = False,
+    ) -> SDKControlReloadPluginsResponse:
+        """Reload plugins from disk. See ``ClaudeSDKClient.reload_plugins()``."""
+        request: dict[str, Any] = {"subtype": "reload_plugins"}
+        if hold_on_cache_impact:
+            request["hold_on_cache_impact"] = True
+        if add_plugins:
+            request["add_plugins"] = [dict(plugin) for plugin in add_plugins]
+        if refuse_if_busy:
+            request["refuse_if_busy"] = True
+        response = await self._send_control_request(request)
+        return cast(SDKControlReloadPluginsResponse, response)
 
     def _track_task_lifecycle(self, message: dict[str, Any]) -> None:
         """Track in-flight tasks from ``system`` task lifecycle frames.

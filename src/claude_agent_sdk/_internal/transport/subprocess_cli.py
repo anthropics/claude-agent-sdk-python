@@ -16,7 +16,9 @@ from subprocess import PIPE
 from typing import Any, cast
 
 import anyio
+import sniffio
 from anyio.abc import Process
+from anyio.lowlevel import checkpoint_if_cancelled
 from anyio.streams.text import TextReceiveStream, TextSendStream
 
 from ..._cli_version import __cli_version__
@@ -1511,6 +1513,9 @@ class SubprocessCLITransport(Transport):
                     f"Cannot write to process that exited with error: {self._exit_error}"
                 ) from self._exit_error
 
+            # A cancellation that is already pending is raised here, before any
+            # of the message goes out, and leaves the stream usable.
+            await checkpoint_if_cancelled()
             try:
                 await self._stdin_stream.send(data)
             except Exception as e:
@@ -1519,6 +1524,21 @@ class SubprocessCLITransport(Transport):
                     f"Failed to write to process stdin: {e}"
                 )
                 raise self._exit_error from e
+            except BaseException:
+                # Cancelled partway. On asyncio the message still goes out
+                # whole or not at all: anyio hands all of it to the event loop
+                # before its first await. trio's send_all() makes no such
+                # promise, so part of the message may already be in the pipe,
+                # and the next write would land on the same line and reach the
+                # CLI as one line of invalid JSON. Stop writing, as after a
+                # failed write.
+                if sniffio.current_async_library() != "asyncio":
+                    self._ready = False
+                    logger.debug(
+                        "A write to the CLI was cancelled partway; "
+                        "refusing further writes"
+                    )
+                raise
 
     async def end_input(self) -> None:
         """End the input stream (close stdin)."""

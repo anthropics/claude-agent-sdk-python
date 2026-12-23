@@ -691,6 +691,55 @@ class TestForkSession:
         # Should have 2 messages (1 user + 1 assistant from first turn)
         assert len(fork_msgs) == 2
 
+    def test_fork_up_to_message_id_drops_later_content_replacements(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """Replacements recorded after the cutoff stay out of the fork."""
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+        uuids = [str(uuid.uuid4()) for _ in range(4)]
+        entries = [
+            {"type": "user", "uuid": uuids[0], "parentUuid": None,
+             "sessionId": sid, "message": {"role": "user", "content": "one"}},
+            {"type": "content-replacement", "sessionId": sid,
+             "replacements": [{"id": "early"}]},
+            {"type": "assistant", "uuid": uuids[1], "parentUuid": uuids[0],
+             "sessionId": sid, "message": {"role": "assistant", "content": "a"}},
+            {"type": "user", "uuid": uuids[2], "parentUuid": uuids[1],
+             "sessionId": sid, "message": {"role": "user", "content": "two"}},
+            {"type": "content-replacement", "sessionId": sid,
+             "replacements": [{"id": "future"}]},
+            {"type": "assistant", "uuid": uuids[3], "parentUuid": uuids[2],
+             "sessionId": sid, "message": {"role": "assistant", "content": "b"}},
+        ]
+        (project_dir / f"{sid}.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8"
+        )
+
+        def replacements_of(fork_id: str) -> list:
+            fork_path = project_dir / f"{fork_id}.jsonl"
+            kept = []
+            for line in fork_path.read_text().strip().split("\n"):
+                entry = json.loads(line)
+                if entry.get("type") == "content-replacement":
+                    kept.extend(entry["replacements"])
+            return kept
+
+        cut = fork_session(
+            sid, directory=project_path, up_to_message_id=uuids[1]
+        )
+        assert replacements_of(cut.session_id) == [{"id": "early"}]
+
+        full = fork_session(sid, directory=project_path)
+        assert replacements_of(full.session_id) == [
+            {"id": "early"},
+            {"id": "future"},
+        ]
+
     def test_fork_up_to_message_id_not_found_raises(
         self, claude_config_dir: Path, tmp_path: Path
     ):

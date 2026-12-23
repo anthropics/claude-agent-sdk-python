@@ -13,6 +13,7 @@ from claude_agent_sdk import (
     import_session_to_store,
     project_key_for_directory,
 )
+from claude_agent_sdk._internal import session_import
 from claude_agent_sdk.types import SessionKey, SessionStoreEntry
 
 SESSION_ID = "550e8400-e29b-41d4-a716-446655440000"
@@ -91,6 +92,40 @@ class TestMainTranscript:
         assert spy.await_args_list[0].args == (key, entries[0:2])
         assert spy.await_args_list[1].args == (key, entries[2:4])
         assert spy.await_args_list[2].args == (key, entries[4:5])
+        assert store.get_entries(key) == entries
+
+    @pytest.mark.anyio
+    async def test_byte_limit_counts_utf8_bytes_and_bounds_each_batch(
+        self,
+        claude_dir: Path,
+        cwd: Path,
+        project_key: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Each line is 77 characters but 137 UTF-8 bytes, so
+        # counting characters would put both lines in one batch under a
+        # 200-byte limit, and flushing only after crossing it would send
+        # one batch of 274 bytes.
+        entries: list[SessionStoreEntry] = [
+            {"type": "user", "uuid": f"u{i}", "timestamp": "界" * 30} for i in range(2)
+        ]
+        path = claude_dir / f"{SESSION_ID}.jsonl"
+        path.write_text(
+            "\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(session_import, "MAX_PENDING_BYTES", 200)
+
+        store = InMemorySessionStore()
+        spy = AsyncMock(wraps=store.append)
+        store.append = spy  # type: ignore[method-assign]
+
+        await import_session_to_store(SESSION_ID, store, directory=str(cwd))
+
+        assert spy.await_count == 2
+        key: SessionKey = {"project_key": project_key, "session_id": SESSION_ID}
+        assert spy.await_args_list[0].args == (key, entries[0:1])
+        assert spy.await_args_list[1].args == (key, entries[1:2])
         assert store.get_entries(key) == entries
 
     @pytest.mark.anyio

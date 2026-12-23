@@ -8,6 +8,7 @@ reads up to that ``idle``. Without state events, or with the option off (the
 default), it stops at the first result, as before.
 """
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -1612,6 +1613,33 @@ def test_the_ceiling_waits_while_a_permission_request_is_open() -> None:
     anyio.run(_test)
 
 
+@pytest.mark.parametrize("opted", [False, True])
+def test_cancelling_a_parked_reader_does_not_lose_its_result(opted: bool) -> None:
+    async def _test() -> None:
+        transport = ScriptedCLI([])
+        options = ClaudeAgentOptions(wait_for_background_agents=opted)
+        async with (
+            transport._recv,
+            ClaudeSDKClient(options=options, transport=transport) as client,
+        ):
+            await client.query("one")
+            assert client._query is not None
+            reader = asyncio.create_task(collect(client))
+            await anyio.wait_all_tasks_blocked()
+
+            # The reader is awake but hasn't resumed to take the result yet.
+            client._query._message_send.send_nowait(result("ONE"))
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+
+            transport.finish()
+            assert await collect(client) == ["result:ONE"]
+            assert await collect(client) == []
+
+    anyio.run(_test)
+
+
 def test_receive_frame_with_deadline_wakes_for_each_frame() -> None:
     async def _test() -> None:
         query = Query(transport=ScriptedCLI(), is_streaming_mode=True)
@@ -1630,22 +1658,24 @@ def test_receive_frame_with_deadline_wakes_for_each_frame() -> None:
     anyio.run(_test)
 
 
-def test_receive_frame_with_deadline_ends_when_closed_while_parked() -> None:
-    """Like a parked receive(), it reads disconnect() closing both ends as the end."""
+@pytest.mark.parametrize("with_deadline", [False, True])
+def test_receive_frame_ends_when_closed_while_parked(with_deadline: bool) -> None:
+    """Closing the receive side wakes a waiting reader even with the sender open."""
 
     async def _test() -> None:
         query = Query(transport=ScriptedCLI(), is_streaming_mode=True)
         got: list[Any] = []
 
         async def consume() -> None:
-            got.append(await query.receive_frame(anyio.current_time() + 5))
+            deadline = anyio.current_time() + 5 if with_deadline else None
+            got.append(await query.receive_frame(deadline))
 
         with anyio.fail_after(1):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(consume)
                 await anyio.wait_all_tasks_blocked()
-                query._message_send.close()
                 query.close_receive_stream()
+        query._message_send.close()
         assert got == [None]
 
     anyio.run(_test)

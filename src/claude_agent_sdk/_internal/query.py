@@ -2,7 +2,6 @@
 
 import json
 import logging
-import math
 import os
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
@@ -346,7 +345,7 @@ class Query:
         ](max_buffer_size=100)
         # Set, then replaced, whenever a frame is sent to the stream, the
         # stream closes, or track_prompt() records a prompt. receive_frame()
-        # waits on it when given a deadline or a stop check.
+        # waits on it so a cancelled reader leaves the frame in the stream.
         self._message_arrived = anyio.Event()
         self._message_send = _NotifyingSendStream(
             send_stream, self._notify_message_arrived
@@ -1417,15 +1416,9 @@ class Query:
         prompt accounting current.
         """
         try:
-            if deadline is None and stop is None:
-                message = await self._message_receive.receive()
-            else:
-                received = await self._receive_before(
-                    math.inf if deadline is None else deadline, stop
-                )
-                if received is None:
-                    return None
-                message = received
+            message = await self._receive_before(deadline, stop)
+            if message is None:
+                return None
         except (anyio.EndOfStream, anyio.ClosedResourceError):
             # ClosedResourceError: disconnect() was called, by the code reading
             # the messages or while it waited. Either way the stream is over.
@@ -1464,13 +1457,13 @@ class Query:
         return message
 
     async def _receive_before(
-        self, deadline: float, stop: Callable[[], bool] | None
+        self, deadline: float | None, stop: Callable[[], bool] | None
     ) -> dict[str, Any] | None:
         """``receive()`` that gives up at ``deadline`` or on ``stop()``.
 
-        Waits on ``_message_arrived`` rather than cancelling a ``receive()``:
-        anyio drops an item handed to a receiver that is cancelled before it
-        resumes, which would lose the frame that arrived as the deadline hit.
+        Even without a deadline, wait on ``_message_arrived``: anyio can drop an
+        item handed to a waiting ``receive()`` if the caller cancels it before
+        it resumes. Only take the frame once the reader is running again.
         """
         await checkpoint()
         while True:
@@ -1481,6 +1474,9 @@ class Query:
                 return self._message_receive.receive_nowait()
             except anyio.WouldBlock:
                 pass
+            if deadline is None:
+                await arrived.wait()
+                continue
             with anyio.CancelScope(deadline=deadline) as scope:
                 await arrived.wait()
             if scope.cancelled_caught:
@@ -1559,6 +1555,7 @@ class Query:
         avoid a ``ResourceWarning`` from anyio's ``__del__``.
         """
         self._message_receive.close()
+        self._notify_message_arrived()
 
     # Make Query an async iterator
     def __aiter__(self) -> AsyncIterator[dict[str, Any]]:

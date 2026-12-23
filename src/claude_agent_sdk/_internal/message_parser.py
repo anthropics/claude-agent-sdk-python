@@ -6,6 +6,7 @@ from typing import Any, cast
 from .._errors import MessageParseError
 from ..types import (
     AssistantMessage,
+    ClaudeAgentOptions,
     ContentBlock,
     ConversationResetMessage,
     DeferredToolUse,
@@ -45,6 +46,27 @@ def _parse_origin(data: dict[str, Any]) -> MessageOrigin | None:
     if isinstance(origin, dict) and isinstance(origin.get("kind"), str):
         return cast(MessageOrigin, origin)
     return None
+
+
+async def parse_live_message(
+    data: dict[str, Any], options: ClaudeAgentOptions
+) -> Message | None:
+    """Only live, host-requested turns can launch a local check."""
+    message = parse_message(data)
+    if (
+        options.throng_check is not None
+        and isinstance(message, ResultMessage)
+        and message.subtype == "success"
+        and not message.is_error
+        and message.terminal_reason in (None, "completed")
+        and message.deferred_tool_use is None
+    ):
+        from .query import is_prompted_result
+        from .throng_check import check_result
+
+        if is_prompted_result(data):
+            await check_result(message, options.cwd, options.throng_check)
+    return message
 
 
 def parse_message(data: dict[str, Any]) -> Message | None:

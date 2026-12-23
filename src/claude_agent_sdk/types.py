@@ -1962,6 +1962,32 @@ class ModelUsage(TypedDict):
     ``'mantle'``, ``'gateway'``)."""
 
 
+@dataclass(frozen=True)
+class ThrongCheck:
+    """Run a local repository check after successful prompted turns.
+
+    Supply the absolute path to an installed Throng 0.6.0 executable.
+    The check runs in the host environment, outside Claude's tool permissions.
+    Use only with a trusted, isolated checkout and trusted test commands.
+    """
+
+    executable: Path
+    timeout_seconds: float = 540
+
+
+@dataclass(frozen=True)
+class ThrongCheckResult:
+    """Local evidence for one working tree. Counts include cached units."""
+
+    status: Literal[
+        "passed", "failed", "unchecked", "unavailable", "timeout", "invalid"
+    ]
+    units: int = 0
+    cached_units: int = 0
+    tests_passed: int = 0
+    tests_failed: int = 0
+
+
 @dataclass
 class ResultMessage:
     """Result message with cost and usage information."""
@@ -2023,6 +2049,10 @@ class ResultMessage:
     ``None`` for any other reason, and also on some error results and older
     CLIs that report only ``user_message_uuid``. Mirrors the TypeScript SDK's
     ``SDKResultMessage.user_message_uuids``."""
+    throng_check: ThrongCheckResult | None = None
+    """Host-side check for a completed prompt. When requested, a non-passing
+    check sets ``is_error`` and appends a diagnostic to ``errors``. The CLI's
+    ``subtype``, answer, usage and terminal reason are preserved."""
 
 
 @dataclass
@@ -3173,6 +3203,14 @@ class ClaudeAgentOptions:
 
     Requires Claude Code 2.1.339 or later; older versions ignore the field and
     keep refusing the calls.
+    """
+
+    throng_check: ThrongCheck | None = None
+    """Require Throng's local check before returning a successful prompt result.
+
+    Set ``cwd`` to an absolute path to the trusted local checkout. No check
+    runs by default, on errors, deferred tools, or for background notifications.
+    This option never downloads a binary or starts another model turn.
     """
 
 

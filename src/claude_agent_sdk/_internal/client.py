@@ -11,7 +11,7 @@ from ..types import (
     Message,
     _hooks_to_internal_format,
 )
-from .message_parser import parse_message
+from .message_parser import parse_live_message
 from .permissions import configure_can_use_tool
 from .query import Query, run_end_ceiling_ms, stamp_user_message
 from .session_resume import (
@@ -205,7 +205,7 @@ class InternalClient:
 
             # Yield parsed messages, skipping unknown message types
             async for data in query.receive_messages():
-                message = parse_message(data)
+                message = await parse_live_message(data, configured_options)
                 if message is not None:
                     yield message
 

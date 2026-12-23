@@ -2,7 +2,7 @@
 
 import sys
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
@@ -911,6 +911,20 @@ class HookMatcher:
     # decision. With "block", connecting to a CLI too old to honor it raises
     # CLIConnectionError.
     on_failure: Literal["continue", "block"] | None = None
+
+
+class HookMatcherDict(TypedDict, total=False):
+    """The dict form of :class:`HookMatcher`, with the same field names.
+
+    Accepted anywhere a ``HookMatcher`` is, so a matcher built as a plain
+    dict (the shape the TypeScript SDK and the CLI config use) registers
+    its callbacks instead of being read as an empty matcher.
+    """
+
+    matcher: str | None
+    hooks: list[HookCallback]
+    timeout: float | None
+    on_failure: Literal["continue", "block"] | None
 
 
 # MCP Server config
@@ -2581,22 +2595,58 @@ def _warn_if_can_use_tool_shadowed(options: "ClaudeAgentOptions") -> None:
         warnings.warn(message, CanUseToolShadowedWarning, stacklevel=2)
 
 
+_HOOK_MATCHER_FIELDS = frozenset({"matcher", "hooks", "timeout", "on_failure"})
+
+
 def _hooks_to_internal_format(
-    hooks: "dict[HookEvent, list[HookMatcher]]",
+    hooks: "dict[HookEvent, list[HookMatcher | HookMatcherDict]]",
 ) -> dict[str, list[dict[str, Any]]]:
-    """Convert ``ClaudeAgentOptions.hooks`` to the dict shape ``Query`` expects."""
+    """Convert ``ClaudeAgentOptions.hooks`` to the dict shape ``Query`` expects.
+
+    A matcher may be a ``HookMatcher`` or a plain dict with the same field
+    names. Anything else raises ``TypeError``: reading an unrecognized
+    matcher as an empty one would silently drop its callbacks, and a
+    dropped guard hook (``on_failure="block"`` included) fails open.
+    """
     internal_hooks: dict[str, list[dict[str, Any]]] = {}
     for event, matchers in hooks.items():
         internal_hooks[event] = []
         for matcher in matchers:
+            if isinstance(matcher, Mapping):
+                unknown = set(matcher) - _HOOK_MATCHER_FIELDS
+                if unknown:
+                    raise TypeError(
+                        f"hooks[{event!r}] matcher dict has unknown field(s) "
+                        f"{sorted(unknown)}; expected only "
+                        f"{sorted(_HOOK_MATCHER_FIELDS)}"
+                    )
+                fields: Mapping[str, Any] = matcher
+            elif isinstance(matcher, HookMatcher):
+                fields = {
+                    "matcher": matcher.matcher,
+                    "hooks": matcher.hooks,
+                    "timeout": matcher.timeout,
+                    "on_failure": matcher.on_failure,
+                }
+            else:
+                raise TypeError(
+                    f"hooks[{event!r}] matchers must be HookMatcher or dict, "
+                    f"got {type(matcher).__name__}"
+                )
+            callbacks = fields.get("hooks") or []
+            if not isinstance(callbacks, (list, tuple)):
+                raise TypeError(
+                    f"hooks[{event!r}] matcher hooks must be a list of "
+                    f"callbacks, got {type(callbacks).__name__}"
+                )
             internal_matcher: dict[str, Any] = {
-                "matcher": matcher.matcher if hasattr(matcher, "matcher") else None,
-                "hooks": matcher.hooks if hasattr(matcher, "hooks") else [],
+                "matcher": fields.get("matcher"),
+                "hooks": list(callbacks),
             }
-            if hasattr(matcher, "timeout") and matcher.timeout is not None:
-                internal_matcher["timeout"] = matcher.timeout
-            if hasattr(matcher, "on_failure") and matcher.on_failure is not None:
-                internal_matcher["on_failure"] = matcher.on_failure
+            if fields.get("timeout") is not None:
+                internal_matcher["timeout"] = fields["timeout"]
+            if fields.get("on_failure") is not None:
+                internal_matcher["on_failure"] = fields["on_failure"]
             internal_hooks[event].append(internal_matcher)
     return internal_hooks
 
@@ -2809,7 +2859,7 @@ class ClaudeAgentOptions:
     hook returning an *allow* decision also skips this callback.
     """
 
-    hooks: dict[HookEvent, list[HookMatcher]] | None = None
+    hooks: dict[HookEvent, list[HookMatcher | HookMatcherDict]] | None = None
     """Hook callbacks for responding to various events during execution.
 
     Hooks can modify behavior, add context, or implement custom logic. See

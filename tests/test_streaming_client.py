@@ -199,6 +199,43 @@ class TestClaudeSDKClientStreaming:
             assert client._transport is None
 
     @pytest.mark.anyio
+    async def test_pending_disconnect_leaves_reconnected_client_open(self):
+        first = create_mock_transport()
+        second = create_mock_transport()
+        closing = anyio.Event()
+        release = anyio.Event()
+
+        async def close():
+            closing.set()
+            with anyio.fail_after(3):
+                await release.wait()
+
+        first.close.side_effect = close
+        client = ClaudeSDKClient()
+
+        async def restart():
+            await client.disconnect()
+            await client.connect()
+
+        with patch(
+            "claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport",
+            side_effect=[first, second],
+        ):
+            await client.connect()
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(restart)
+                    await closing.wait()
+                    tg.start_soon(client.disconnect)
+                    await anyio.wait_all_tasks_blocked()
+                    release.set()
+
+            first.close.assert_awaited_once()
+            second.close.assert_not_awaited()
+            await client.disconnect()
+            second.close.assert_awaited_once()
+
+    @pytest.mark.anyio
     async def test_connect_with_string_prompt(self):
         """Test connecting with a string prompt writes it as a user message."""
 

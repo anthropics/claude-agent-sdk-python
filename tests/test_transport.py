@@ -789,17 +789,17 @@ class TestSubprocessCLITransport:
 
     @pytest.mark.parametrize(
         "wildcard_name",
-        ["pdf:*", "my skill *", ":*"],
+        ["pdf:*", "my skill *", ":*", "rev*", "*rev", "a*b", "plugin:rev*"],
     )
-    def test_build_command_skills_rejects_wildcard_suffix_names(
+    def test_build_command_skills_rejects_wildcard_names(
         self, wildcard_name: str
     ):
-        """Wildcard-suffix skill names raise ValueError."""
+        """Wildcard skill names raise ValueError, wherever the star sits."""
         transport = SubprocessCLITransport(
             prompt="test",
             options=make_options(skills=[wildcard_name]),
         )
-        with pytest.raises(ValueError, match="wildcard-suffix"):
+        with pytest.raises(ValueError, match="wildcard names"):
             transport._build_command()
 
     @pytest.mark.parametrize("skills", ["pdf", "pdf-tools", "ALL"])
@@ -836,25 +836,17 @@ class TestSubprocessCLITransport:
         with pytest.raises(ValueError, match='use skills="all"'):
             transport._build_command()
 
-    def test_build_command_skills_rejects_unpaired_trailing_backslash(self):
-        """A name ending in a single trailing backslash raises ValueError."""
-        transport = SubprocessCLITransport(
-            prompt="test",
-            options=make_options(skills=["name\\"]),
-        )
-        with pytest.raises(ValueError, match="unpaired backslash"):
-            transport._build_command()
-
-    @pytest.mark.parametrize("hostile_name", ["name\\\\", "name\\\\\\", "mid\\\\dle"])
-    def test_build_command_skills_rejects_consecutive_backslashes(
-        self, hostile_name: str
-    ):
-        """Consecutive backslashes collapse at parse time, renaming the skill."""
+    @pytest.mark.parametrize(
+        "hostile_name",
+        ["name\\", "name\\\\", "mid\\\\dle", "a\\b", "plugin\\pdf"],
+    )
+    def test_build_command_skills_rejects_backslashes(self, hostile_name: str):
+        """Any backslash is an escape to the per-rule parser, renaming the skill."""
         transport = SubprocessCLITransport(
             prompt="test",
             options=make_options(skills=[hostile_name]),
         )
-        with pytest.raises(ValueError, match="consecutive backslashes"):
+        with pytest.raises(ValueError, match="backslashes are not"):
             transport._build_command()
 
     @pytest.mark.parametrize("hostile_name", ["\ufeffpdf", "pdf\ufeff"])

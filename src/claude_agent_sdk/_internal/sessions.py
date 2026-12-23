@@ -1796,9 +1796,14 @@ def _mtime_from_jsonl_tail(jsonl: str) -> int:
     ``timestamp`` and usually come last, so they are skipped. Falls back to
     the current wall-clock time only when no entry has a parseable one.
     """
+    # Scan backwards so only the lines after the last timestamp are copied.
     # Split on "\n" only: str.splitlines() also breaks on U+2028/U+2029,
     # which JSON allows unescaped inside strings.
-    for line in reversed(jsonl.split("\n")):
+    end = len(jsonl)
+    while end >= 0:
+        start = jsonl.rfind("\n", 0, end) + 1
+        line = jsonl[start:end]
+        end = start - 1
         if '"timestamp"' not in line:
             continue
         try:

@@ -86,15 +86,19 @@ async def review_tool_output(
     input_data: HookInput, tool_use_id: str | None, context: HookContext
 ) -> HookJSONOutput:
     """Review tool output and provide additional context or warnings."""
+    # A failed tool call fires PostToolUseFailure, whose input carries an
+    # `error` field and no `tool_response`; a successful one fires
+    # PostToolUse with `tool_response`.
+    error = input_data.get("error", "")
     tool_response = input_data.get("tool_response", "")
 
     # If the tool produced an error, add helpful context
-    if "error" in str(tool_response).lower():
+    if error or "error" in str(tool_response).lower():
         return {
             "systemMessage": "⚠️ The command produced an error",
             "reason": "Tool execution failed - consider checking the command syntax",
             "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
+                "hookEventName": input_data.get("hook_event_name", "PostToolUse"),
                 "additionalContext": "The command encountered an error. You may want to try a different approach.",
             }
         }
@@ -224,6 +228,11 @@ async def example_posttooluse() -> None:
         allowed_tools=["Bash"],
         hooks={
             "PostToolUse": [
+                HookMatcher(matcher="Bash", hooks=[review_tool_output]),
+            ],
+            # The example runs a failing command, which fires
+            # PostToolUseFailure rather than PostToolUse.
+            "PostToolUseFailure": [
                 HookMatcher(matcher="Bash", hooks=[review_tool_output]),
             ],
         }

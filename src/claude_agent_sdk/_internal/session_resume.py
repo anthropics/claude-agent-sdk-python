@@ -35,6 +35,7 @@ import anyio
 
 from ..types import ClaudeAgentOptions, SessionKey, SessionStore, SessionStoreFlushMode
 from .session_store_validation import _store_implements
+from .session_summary import _first_explicit_sidechain_flag
 from .sessions import (
     _agent_metadata_sidecar_path,
     _get_projects_dir,
@@ -291,19 +292,8 @@ async def _resolve_continue_candidate(
         loaded = await _load_candidate(store, project_key, sid, timeout_s)
         if loaded is None:
             continue
-        # Summary and other metadata records may precede the first message.
-        # Use the first explicit flag, preserving an explicit False even if
-        # later records belong to a sidechain. The transcript is already loaded.
-        is_sidechain = next(
-            (
-                entry["isSidechain"]
-                for entry in loaded[1]
-                if isinstance(entry, dict)
-                and isinstance(entry.get("isSidechain"), bool)
-            ),
-            False,
-        )
-        if is_sidechain:
+        # Keep resume selection aligned with the incrementally folded summary.
+        if _first_explicit_sidechain_flag(loaded[1]):
             continue
         return loaded
     return None

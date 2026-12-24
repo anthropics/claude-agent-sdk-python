@@ -48,6 +48,21 @@ def _iso_to_epoch_ms(ts: Any) -> int | None:
         return None
 
 
+def _first_explicit_sidechain_flag(entries: list[SessionStoreEntry]) -> bool:
+    """Return the first boolean ``isSidechain`` flag in a transcript batch.
+
+    Metadata entries can precede the first message and omit the flag. Treat
+    those entries as unknown instead of latching ``False`` before a later
+    message identifies the transcript as a sidechain.
+    """
+    for raw in entries:
+        entry = cast("dict[str, Any]", raw)
+        flag = entry.get("isSidechain")
+        if isinstance(flag, bool):
+            return flag
+    return False
+
+
 def _entry_text_blocks(entry: dict[str, Any]) -> list[str]:
     """Extract text strings from a ``type=="user"`` entry's message content."""
     message = entry.get("message")
@@ -154,6 +169,9 @@ def fold_session_summary(
         summary = {"session_id": key["session_id"], "mtime": 0, "data": {}}
     data = summary["data"]
 
+    if entries and "is_sidechain" not in data:
+        data["is_sidechain"] = _first_explicit_sidechain_flag(entries)
+
     for raw in entries:
         # SessionStoreEntry is a permissive TypedDict; widen to a plain dict
         # so .get() of unknown keys type-checks.
@@ -161,8 +179,6 @@ def fold_session_summary(
 
         ms = _iso_to_epoch_ms(entry.get("timestamp"))
 
-        if "is_sidechain" not in data:
-            data["is_sidechain"] = entry.get("isSidechain") is True
         if "created_at" not in data and ms is not None:
             data["created_at"] = ms
 

@@ -176,9 +176,40 @@ class TestHelpers:
         result = _extract_json_string_field(text, "foo")
         assert result == 'bar"baz'
 
+    def test_extract_json_string_field_mixed_spacing(self):
+        spaced_first = '{"foo": "first"}\n{"foo":"second"}'
+        assert _extract_json_string_field(spaced_first, "foo") == "first"
+
+        compact_first = '{"foo":"first"}\n{"foo": "second"}'
+        assert _extract_json_string_field(compact_first, "foo") == "first"
+
     def test_extract_last_json_string_field(self):
         text = '{"summary":"first"}\n{"summary":"second"}\n{"summary":"third"}'
         assert _extract_last_json_string_field(text, "summary") == "third"
+
+    def test_extract_last_json_string_field_mixed_spacing(self):
+        spaced_first = '{"customTitle": "old"}\n{"customTitle":"new"}'
+        assert _extract_last_json_string_field(spaced_first, "customTitle") == "new"
+
+        compact_first = '{"customTitle":"old"}\n{"customTitle": "new"}'
+        assert _extract_last_json_string_field(compact_first, "customTitle") == "new"
+
+    def test_get_session_info_after_rename_on_spaced_json(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        from claude_agent_sdk import rename_session
+
+        project_dir_path = tmp_path / "my-spaced-project"
+        project_dir_path.mkdir()
+        project_path = os.path.realpath(project_dir_path)
+        project_dir = _make_project_dir(claude_config_dir, project_path)
+        sid, _ = _make_session_file(project_dir, custom_title="Old Title")
+        rename_session(sid, "New Title", directory=project_path)
+
+        info = get_session_info(sid, directory=project_path)
+        assert info is not None
+        assert info.custom_title == "New Title"
+        assert info.summary == "New Title"
 
     def test_extract_first_prompt_simple(self):
         head = json.dumps({"type": "user", "message": {"content": "Hello!"}}) + "\n"

@@ -71,6 +71,7 @@ from .query import query
 from .types import (
     TERMINAL_TASK_STATUSES,
     AgentDefinition,
+    AgentInfo,
     AssistantMessage,
     BackgroundTaskSummary,
     BaseHookInput,
@@ -135,6 +136,9 @@ from .types import (
     RateLimitInfo,
     RateLimitStatus,
     RateLimitType,
+    ReloadedPluginInfo,
+    ReloadPluginsCacheImpact,
+    ReloadPluginsLspToolChange,
     ResultMessage,
     SandboxAwsPair,
     SandboxCredentialEnvVarEntry,
@@ -148,6 +152,7 @@ from .types import (
     SandboxSigv4Config,
     SandboxTlsTerminateConfig,
     SdkBeta,
+    SDKControlReloadPluginsResponse,
     SDKControlSetPermissionModeResponse,
     SdkPluginConfig,
     SDKSessionInfo,
@@ -165,6 +170,7 @@ from .types import (
     SessionStoreListEntry,
     SessionSummaryEntry,
     SettingSource,
+    SlashCommand,
     StopHookInput,
     StopHookSpecificOutput,
     StreamEvent,
@@ -683,6 +689,7 @@ __all__ = [
     "ClaudeSDKClient",
     # Types
     "PermissionMode",
+    "SDKControlReloadPluginsResponse",
     "SDKControlSetPermissionModeResponse",
     "EffortLevel",
     "McpServerConfig",
@@ -792,9 +799,14 @@ __all__ = [
     "HookMatcher",
     # Agent support
     "AgentDefinition",
+    "AgentInfo",
     "SettingSource",
     # Plugin support
     "SdkPluginConfig",
+    "ReloadedPluginInfo",
+    "ReloadPluginsCacheImpact",
+    "ReloadPluginsLspToolChange",
+    "SlashCommand",
     # Session listing
     "list_sessions",
     "get_session_info",

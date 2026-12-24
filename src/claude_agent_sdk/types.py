@@ -3258,6 +3258,91 @@ class SDKControlStopTaskRequest(TypedDict):
     task_id: str
 
 
+class SlashCommand(TypedDict):
+    """Information about an available slash command or skill."""
+
+    name: str
+    """Command or skill name (without the leading slash)."""
+
+    description: str
+    """Description of what the command or skill does."""
+
+    argumentHint: str
+    """Hint for command arguments (e.g., ``"<file>"``)."""
+
+    aliases: NotRequired[list[str]]
+    """Alternate names that resolve to this command."""
+
+    builtin: NotRequired[bool]
+    """True when the command is Claude Code's own; absent otherwise."""
+
+
+class AgentInfo(TypedDict):
+    """Information about an available subagent."""
+
+    name: str
+    """Agent type identifier (e.g., ``"Explore"``)."""
+
+    description: str
+    """Description of when to use this agent."""
+
+    model: NotRequired[str]
+    """Model alias or ID this agent uses, or ``"inherit"``."""
+
+
+class ReloadedPluginInfo(TypedDict):
+    """A loaded plugin reported by ``ClaudeSDKClient.reload_plugins()``."""
+
+    name: str
+    path: str
+    source: NotRequired[str]
+    version: NotRequired[str]
+    """The version declared in the plugin's manifest, verbatim. Omitted when
+    the manifest declares none."""
+
+
+ReloadPluginsLspToolChange = Literal["adds", "may-add", "removes", "may-remove"]
+
+
+class ReloadPluginsCacheImpact(TypedDict):
+    """What applying a held plugin reload would change in the tool list."""
+
+    mcp_servers_added: list[str]
+    """Scoped ``plugin:<plugin>:<server>`` names that would be registered."""
+
+    mcp_servers_removed: list[str]
+    """Scoped ``plugin:<plugin>:<server>`` names that would be removed."""
+
+    lsp_tool_change: ReloadPluginsLspToolChange | None
+    """Whether the reload would add or remove the LSP tool, or ``None``."""
+
+
+class SDKControlReloadPluginsRequest(TypedDict):
+    """Reloads plugins from disk and returns the refreshed session components."""
+
+    subtype: Literal["reload_plugins"]
+    hold_on_cache_impact: NotRequired[bool]
+    add_plugins: NotRequired[list[SdkPluginConfig]]
+    refuse_if_busy: NotRequired[bool]
+
+
+class SDKControlReloadPluginsResponse(TypedDict):
+    """Refreshed commands, agents, plugins, and MCP server status after reload."""
+
+    commands: list[SlashCommand]
+    agents: list[AgentInfo]
+    plugins: list[ReloadedPluginInfo]
+    mcpServers: list[McpServerStatus]
+    error_count: int
+    held: NotRequired[bool]
+    """Present only when ``hold_on_cache_impact`` was requested and checked.
+    ``True`` means the reload was not applied and ``cache_impact`` describes
+    what applying it would change."""
+
+    cache_impact: NotRequired[ReloadPluginsCacheImpact]
+    """Present only when ``held`` is ``True``."""
+
+
 class SDKControlRequest(TypedDict):
     type: Literal["control_request"]
     request_id: str
@@ -3272,6 +3357,7 @@ class SDKControlRequest(TypedDict):
         | SDKControlMcpReconnectRequest
         | SDKControlMcpToggleRequest
         | SDKControlStopTaskRequest
+        | SDKControlReloadPluginsRequest
     )
 
 

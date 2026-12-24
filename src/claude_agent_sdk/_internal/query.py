@@ -766,10 +766,7 @@ class Query:
                     # (it counts only the wait between turns, as the CLI's
                     # does) and the run reopens even if the ceiling ended it
                     # while no state changed.
-                    if (
-                        msg_type in ("assistant", "stream_event")
-                        and message.get("parent_tool_use_id") is None
-                    ):
+                    if starts_main_turn(message):
                         self._turn_in_progress = True
                         self._reopen_run()
                         self._clear_run_end_ceiling()

@@ -102,6 +102,7 @@ class ClaudeSDKClient:
         # consistently, matching the value Query uses for streamed prompts.
         self._verbatim_prompts = False
         self._materialized: MaterializedResume | None = None
+        self._disconnecting: anyio.Event | None = None
 
     async def connect(
         self, prompt: str | AsyncIterable[dict[str, Any]] | None = None
@@ -832,14 +833,27 @@ class ClaudeSDKClient:
         A loop still reading messages ends without an error. Messages that it
         has not read yet are dropped.
         """
-        if self._query:
-            await self._query.close()
-            self._query.close_receive_stream()
-            self._query = None
-        self._transport = None
-        if self._materialized is not None:
-            await self._materialized.cleanup()
-            self._materialized = None
+        # The shutdown handler and __aexit__ may race. Only the first caller
+        # should close the transport. If interrupted, leave cleanup retryable.
+        query, materialized = self._query, self._materialized
+        while self._disconnecting is not None:
+            await self._disconnecting.wait()
+            # A completed disconnect may already have been followed by a reconnect.
+            if self._query is not query or self._materialized is not materialized:
+                return
+        done = self._disconnecting = anyio.Event()
+        try:
+            if self._query:
+                await self._query.close()
+                self._query.close_receive_stream()
+                self._query = None
+            self._transport = None
+            if self._materialized is not None:
+                await self._materialized.cleanup()
+                self._materialized = None
+        finally:
+            self._disconnecting = None
+            done.set()
 
     async def __aenter__(self) -> "ClaudeSDKClient":
         """Enter async context - automatically connects with empty stream for interactive use."""

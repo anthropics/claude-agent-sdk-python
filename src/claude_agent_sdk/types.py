@@ -2780,7 +2780,12 @@ class ClaudeAgentOptions:
     """
 
     max_buffer_size: int | None = None
-    """Maximum bytes to buffer when reading the CLI subprocess stdout."""
+    """Longest single message, in characters, to accept from the CLI's stdout.
+
+    Defaults to ``128 * 1024 * 1024``. A longer message ends the session with
+    ``CLIJSONDecodeError``. A ``stderr`` callback gets a longer line in pieces of
+    about this size.
+    """
 
     debug_stderr: Any = sys.stderr
     """Deprecated and no longer read by the transport. Use the ``stderr`` callback."""

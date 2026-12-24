@@ -12,7 +12,7 @@ class CLIConnectionError(ClaudeSDKError):
 
 
 class CLINotFoundError(CLIConnectionError):
-    """Raised when Claude Code is not found or not installed."""
+    """Raised when Claude Code, or a file it needs to launch, is not found."""
 
     def __init__(
         self, message: str = "Claude Code not found", cli_path: str | None = None

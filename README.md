@@ -375,3 +375,6 @@ The workflow tracks both the package version and the bundled CLI version separat
 ## License and terms
 
 Use of this SDK is governed by Anthropic's [Commercial Terms of Service](https://www.anthropic.com/legal/commercial-terms), including when you use it to power products and services that you make available to your own customers and end users, except to the extent a specific component or dependency is covered by a different license as indicated in that component's LICENSE file.
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-L3 -->

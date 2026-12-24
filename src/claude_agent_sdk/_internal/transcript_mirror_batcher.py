@@ -102,11 +102,12 @@ class TranscriptMirrorBatcher:
 
         Shielded so the final batch still reaches the store when ``close()``
         runs under a cancelled scope (client disconnect / Ctrl+C at
-        ``__aexit__``).
+        ``__aexit__``). The flush has its own task because a raw asyncio
+        cancellation gets past the shield, and would drop the batch.
         """
         try:
             with anyio.CancelScope(shield=True):
-                await self.flush()
+                await spawn_detached(self.flush()).wait()
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(f"[TranscriptMirrorBatcher] close flush failed: {e}")
 

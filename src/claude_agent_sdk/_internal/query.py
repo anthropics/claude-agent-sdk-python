@@ -68,6 +68,9 @@ DEFAULT_RUN_END_CEILING_MS = 600_000
 # timers cannot run longer; it also keeps a huge value convertible to float.
 _MAX_RUN_END_CEILING_MS = 2**31 - 1
 
+# How long close() waits for the end of the CLI's output once the CLI has exited.
+_LAST_READ_SECONDS = 1
+
 
 def run_end_ceiling_ms(options_env: Mapping[str, str]) -> int:
     """Read ``CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`` as the CLI will see it.
@@ -379,6 +382,10 @@ class Query:
         self._inflight_requests: dict[str, TaskHandle] = {}
         self._initialized = False
         self._closed = False
+        # Wraps the reader's current send to the message stream.
+        self._send_scope: anyio.CancelScope | None = None
+        # Set once the reader is past the last message from the transport.
+        self._reading_ended = anyio.Event()
         self._initialization_result: dict[str, Any] | None = None
 
         # Set when the run is over, so the stdin-closing waiter can wake; see
@@ -659,10 +666,13 @@ class Query:
         """Read messages from transport and route them."""
         try:
             async for message in self.transport.read_messages():
-                if self._closed:
-                    break
-
                 msg_type = message.get("type")
+
+                # close() keeps this loop running until the CLI has exited, for
+                # the transcript lines it sends after its input ends. Any other
+                # message is dropped, as disconnect() documents.
+                if self._closed and msg_type != "transcript_mirror":
+                    continue
 
                 # Route control messages
                 if msg_type == "control_response":
@@ -774,8 +784,13 @@ class Query:
                         self._reopen_run()
                         self._clear_run_end_ceiling()
 
-                # Regular SDK messages go to the stream
-                await self._message_send.send(message)
+                # Regular SDK messages go to the stream, unless close() began
+                # during the flush above. If it begins during the send, it cancels
+                # the scope, so a full stream cannot hold up the reader.
+                if self._closed:
+                    continue
+                with anyio.CancelScope() as self._send_scope:
+                    await self._message_send.send(message)
 
         except anyio.get_cancelled_exc_class():
             # Task was cancelled - this is expected behavior
@@ -828,6 +843,7 @@ class Query:
                 {"type": "error", "error": error_text, "exception": pending_error}
             )
         finally:
+            self._reading_ended.set()
             # Flush any remaining transcript mirror entries before closing so
             # an early stdout EOF or transport error doesn't drop entries
             # batched this turn. flush() never raises. Shielded so the await
@@ -1496,9 +1512,9 @@ class Query:
         Unlike ``transport.close()``'s shield, this one is not bounded, and it
         covers three awaits that can reach user-supplied code:
 
-        - The final mirror flush below, which reaches a user-supplied
-          ``SessionStore``. That flush was already shielded on its own before
-          this scope existed, so nothing here makes it worse.
+        - The mirror flushes, one below and one as the reader ends, which
+          reach a user-supplied ``SessionStore``. They were already shielded on
+          their own before this scope existed, so nothing here makes it worse.
         - Stopping the in-process MCP servers, which cancels any tool call
           still running. ``SdkMcpBridge`` bounds that wait itself: a tool
           that does not react to cancellation (one blocked in a worker
@@ -1523,22 +1539,40 @@ class Query:
                 await self._close_impl()
             finally:
                 # A raw asyncio cancellation gets past the shield, and must not skip
-                # this.
-                await self.transport.close()
+                # these.
+                try:
+                    await self.transport.close()
+                finally:
+                    await self._stop_reading()
 
     async def _close_impl(self) -> None:
         self._closed = True
-        # Final-flush mirror entries before tearing down so .return()/break
-        # don't drop the current turn when the process exits immediately.
+        if self._send_scope is not None:
+            self._send_scope.cancel()
+        # Flush the mirror entries read so far, in case the rest of the shutdown
+        # is cut short. The reader flushes the last ones when it ends.
         if self._transcript_mirror_batcher is not None:
             await self._transcript_mirror_batcher.close()
         for task in list(self._child_tasks):
             task.cancel()
         for bridge in self._sdk_mcp_bridges.values():
             await bridge.aclose()
-        if self._read_task is not None and not self._read_task.done():
-            self._read_task.cancel()
-            await self._read_task.wait()
+
+    async def _stop_reading(self) -> None:
+        """Stop the reader, after it has read what the CLI wrote while exiting.
+
+        The CLI sends its last transcript lines once its input ends, so a reader
+        stopped any earlier would lose them for the ``SessionStore``.
+        """
+        read_task = self._read_task
+        if read_task is not None and not read_task.done():
+            if self._transcript_mirror_batcher is not None:
+                # Bounded: a process the CLI started can hold its stdout open.
+                with anyio.move_on_after(_LAST_READ_SECONDS):
+                    await self._reading_ended.wait()
+            if not self._reading_ended.is_set():
+                read_task.cancel()
+            await read_task.wait()
         self._read_task = None
         # The read task's finally closed the send side; repeat here for the
         # case where start() was never called. Do NOT close the receive

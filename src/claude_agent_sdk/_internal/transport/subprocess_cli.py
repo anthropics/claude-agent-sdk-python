@@ -1536,6 +1536,7 @@ class SubprocessCLITransport(Transport):
         """Internal implementation of read_messages."""
         if not self._process or not self._stdout_stream:
             raise CLIConnectionError("Not connected")
+        process = self._process
 
         # The CLI writes NDJSON: one message per line. Frame the lines out of
         # the chunks the stream actually yields (see _LineFramer).
@@ -1583,9 +1584,11 @@ class SubprocessCLITransport(Transport):
 
         # Check process completion and handle errors
         try:
-            returncode = await self._process.wait()
+            returncode = await process.wait()
         except Exception:
             returncode = -1
+        if self._process is not process:
+            return  # close() has run, so the exit is no surprise
 
         # Use exit code for error detection
         if returncode is not None and returncode != 0:

@@ -20,7 +20,11 @@ from ..types import (
     SessionStoreEntry,
     SessionSummaryEntry,
 )
-from .sessions import _COMMAND_NAME_RE, _SKIP_FIRST_PROMPT_PATTERN
+from .sessions import (
+    _COMMAND_NAME_RE,
+    _SKIP_FIRST_PROMPT_PATTERN,
+    _normalize_prompt_text,
+)
 
 __all__ = ["fold_session_summary", "summary_entry_to_sdk_info"]
 
@@ -92,7 +96,7 @@ def _fold_first_prompt(data: dict[str, Any], entry: dict[str, Any]) -> None:
             return
 
     for raw in _entry_text_blocks(entry):
-        result = raw.replace("\n", " ").strip()
+        result = _normalize_prompt_text(raw)
         if not result:
             continue
         cmd_match = _COMMAND_NAME_RE.search(result)

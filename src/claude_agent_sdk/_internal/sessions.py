@@ -327,6 +327,11 @@ def _extract_last_json_string_field(text: str, key: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_prompt_text(raw: str) -> str:
+    """Flatten each line ending to one space before matching or truncating."""
+    return raw.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ").strip()
+
+
 def _extract_first_prompt_from_head(head: str) -> str:
     """Extracts the first meaningful user prompt from a JSONL head chunk.
 
@@ -381,7 +386,7 @@ def _extract_first_prompt_from_head(head: str) -> str:
                     texts.append(block["text"])
 
         for raw in texts:
-            result = raw.replace("\n", " ").strip()
+            result = _normalize_prompt_text(raw)
             if not result:
                 continue
 

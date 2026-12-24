@@ -204,6 +204,15 @@ class TestFoldSessionSummary:
         assert s["data"]["first_prompt"] == "real first"
         assert s["data"]["first_prompt_locked"] is True
 
+    def test_first_prompt_normalizes_line_endings(self) -> None:
+        s = fold_session_summary(None, KEY, [_user("one\r\ntwo\rthree\nfour")])
+        assert s["data"]["first_prompt"] == "one two three four"
+
+    def test_first_prompt_normalizes_crlf_before_truncation(self) -> None:
+        prefix = "x" * 198
+        s = fold_session_summary(None, KEY, [_user(prefix + "\r\ny")])
+        assert s["data"]["first_prompt"] == prefix + " y"
+
     def test_first_prompt_command_fallback(self) -> None:
         s = fold_session_summary(
             None,

@@ -130,7 +130,11 @@ async def main() -> None:
         options=ClaudeAgentOptions(session_store=store),
     ):
         # Messages are mirrored to S3 automatically.
-        if isinstance(message, ResultMessage) and message.subtype == "success":
+        if (
+            isinstance(message, ResultMessage)
+            and message.subtype == "success"
+            and not message.is_error
+        ):
             print(message.result)
 
 
@@ -227,7 +231,11 @@ async for message in query(
     prompt="Hello!",
     options=ClaudeAgentOptions(session_store=store),
 ):
-    if isinstance(message, ResultMessage) and message.subtype == "success":
+    if (
+        isinstance(message, ResultMessage)
+        and message.subtype == "success"
+        and not message.is_error
+    ):
         print(message.result)
 ```
 
@@ -327,7 +335,11 @@ async for message in query(
     prompt="Hello!",
     options=ClaudeAgentOptions(session_store=store),
 ):
-    if isinstance(message, ResultMessage) and message.subtype == "success":
+    if (
+        isinstance(message, ResultMessage)
+        and message.subtype == "success"
+        and not message.is_error
+    ):
         print(message.result)
 ```
 

@@ -74,7 +74,8 @@ async def main():
 
             elif isinstance(msg, ResultMessage):
                 print(
-                    f"Result: subtype={msg.subtype}, cost=${msg.total_cost_usd or 0:.4f}"
+                    f"Result: subtype={msg.subtype}, is_error={msg.is_error}, "
+                    f"cost=${msg.total_cost_usd or 0:.4f}"
                 )
 
     print()

@@ -107,12 +107,14 @@ def create_mock_transport(with_init_response=True):
     return mock_transport
 
 
-def _create_mock_transport_with_control_responses():
+def _create_mock_transport_with_control_responses(
+    response: dict[str, object] | None = None,
+):
     """Create a mock transport that responds with success to all control requests.
 
     Useful for testing client methods that send control requests (e.g.
     reconnect_mcp_server, toggle_mcp_server) without needing to special-case
-    each subtype in the mock.
+    each subtype in the mock. ``response`` is the payload of every response.
     """
     mock_transport = AsyncMock()
     mock_transport.connect = AsyncMock()
@@ -144,7 +146,7 @@ def _create_mock_transport_with_control_responses():
                             "response": {
                                 "request_id": msg.get("request_id"),
                                 "subtype": "success",
-                                "response": {},
+                                "response": response or {},
                             },
                         }
                 except (json.JSONDecodeError, KeyError, AttributeError):
@@ -680,6 +682,65 @@ class TestClaudeSDKClientStreaming:
         client = ClaudeSDKClient()
         with pytest.raises(CLIConnectionError, match="Not connected"):
             await client.stop_task("task-abc123")
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("args", "expected_request"),
+        [
+            ((), {"subtype": "background_tasks"}),
+            (
+                ("toolu_abc123",),
+                {"subtype": "background_tasks", "tool_use_id": "toolu_abc123"},
+            ),
+        ],
+    )
+    async def test_background_tasks_request(self, args, expected_request):
+        """Test background_tasks sends tool_use_id only when one is given."""
+
+        with patch(
+            "claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport"
+        ) as mock_transport_class:
+            mock_transport = _create_mock_transport_with_control_responses()
+            mock_transport_class.return_value = mock_transport
+
+            async with ClaudeSDKClient() as client:
+                await client.background_tasks(*args)
+
+                requests = [
+                    json.loads(call[0][0]).get("request", {})
+                    for call in mock_transport.write.call_args_list
+                ]
+                assert expected_request in requests
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            ({"backgrounded": True}, True),
+            ({"backgrounded": False}, False),
+            ({}, True),
+        ],
+    )
+    async def test_background_tasks_result(self, response, expected):
+        """Test background_tasks returns False only when the CLI says so."""
+
+        with patch(
+            "claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport"
+        ) as mock_transport_class:
+            mock_transport_class.return_value = (
+                _create_mock_transport_with_control_responses(response)
+            )
+
+            async with ClaudeSDKClient() as client:
+                assert await client.background_tasks("toolu_abc123") is expected
+
+    @pytest.mark.anyio
+    async def test_background_tasks_not_connected(self):
+        """Test background_tasks when not connected raises error."""
+
+        client = ClaudeSDKClient()
+        with pytest.raises(CLIConnectionError, match="Not connected"):
+            await client.background_tasks()
 
     @pytest.mark.anyio
     async def test_get_mcp_status(self):

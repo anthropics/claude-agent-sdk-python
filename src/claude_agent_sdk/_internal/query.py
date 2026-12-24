@@ -1104,6 +1104,19 @@ class Query:
             }
         )
 
+    async def background_tasks(self, tool_use_id: str | None = None) -> bool:
+        """Move foreground tasks to the background.
+
+        See ``ClaudeSDKClient.background_tasks()``.
+        """
+        request: dict[str, Any] = {"subtype": "background_tasks"}
+        if tool_use_id is not None:
+            request["tool_use_id"] = tool_use_id
+        response = await self._send_control_request(request)
+        # The CLI may leave the field out on success, as the TypeScript SDK
+        # also assumes. A failure arrives as an error response, which raises.
+        return response.get("backgrounded") is not False
+
     def _track_task_lifecycle(self, message: dict[str, Any]) -> None:
         """Track in-flight tasks from ``system`` task lifecycle frames.
 

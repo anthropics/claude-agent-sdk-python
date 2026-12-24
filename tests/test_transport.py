@@ -2153,6 +2153,130 @@ class TestSubprocessCLITransport:
 
         anyio.run(_test, backend="trio")
 
+    @pytest.mark.parametrize("backend", ["asyncio", "trio"])
+    def test_write_cancelled_mid_message_does_not_corrupt_the_next(
+        self, backend, tmp_path
+    ):
+        """A write cancelled partway must not let a later message be appended
+        to the part already sent.
+
+        trio's ``send_all()`` may have sent some, all or none of its data when
+        it is cancelled, so a large message cancelled while stdin is full can
+        leave a partial line in the pipe. The next message then ends up on the
+        same line, and the CLI receives one line that is not valid JSON. Uses
+        a real subprocess with the same stream setup as production; the child
+        takes 4 KiB of the first message and then stops reading until told to
+        go on, so the write blocks partway.
+        """
+        child = (
+            "import json, os, sys, time\n"
+            "if sys.platform == 'win32':\n"
+            "    import msvcrt\n"
+            "    msvcrt.setmode(0, os.O_BINARY)\n"
+            "data = os.read(0, 4096)\n"
+            "print('paused', flush=True)\n"
+            "while not os.path.exists(sys.argv[1]):\n"
+            "    time.sleep(0.01)\n"
+            "while chunk := os.read(0, 65536):\n"
+            "    data += chunk\n"
+            "*lines, tail = data.split(b'\\n')\n"
+            "valid = []\n"
+            "for line in lines:\n"
+            "    try:\n"
+            "        json.loads(line)\n"
+            "        valid.append(True)\n"
+            "    except ValueError:\n"
+            "        valid.append(False)\n"
+            "print(json.dumps({'valid': valid, 'tail': len(tail)}), flush=True)\n"
+        )
+        resume = tmp_path / "resume"
+
+        async def _test():
+            import sys
+            from contextlib import suppress
+            from subprocess import PIPE
+
+            from anyio.streams.text import TextReceiveStream, TextSendStream
+
+            process = await anyio.open_process(
+                [sys.executable, "-c", child, str(resume)],
+                stdin=PIPE,
+                stdout=PIPE,
+                stderr=PIPE,
+            )
+            try:
+                transport = SubprocessCLITransport(
+                    prompt="test",
+                    options=ClaudeAgentOptions(cli_path="/usr/bin/claude"),
+                )
+                # Same setup as production
+                transport._ready = True
+                transport._process = MagicMock(returncode=None)
+                transport._stdin_stream = TextSendStream(process.stdin)
+
+                child_out = TextReceiveStream(process.stdout)
+                pending = ""
+
+                async def child_line() -> str:
+                    nonlocal pending
+                    while "\n" not in pending:
+                        pending += await child_out.receive()
+                    line, _, pending = pending.partition("\n")
+                    return line.strip()
+
+                big = json.dumps({"type": "user", "text": "A" * 2_000_000}) + "\n"
+                follow_up = json.dumps({"type": "user", "text": "next"}) + "\n"
+                scope = anyio.CancelScope()
+                big_write_done = anyio.Event()
+                outcome: dict[str, str] = {}
+
+                async def write_big() -> None:
+                    with scope:
+                        await transport.write(big)
+                    big_write_done.set()
+
+                async def write_follow_up() -> None:
+                    try:
+                        await transport.write(follow_up)
+                        outcome["follow_up"] = "written"
+                    except CLIConnectionError:
+                        outcome["follow_up"] = "refused"
+
+                with anyio.fail_after(30):
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(write_big)
+                        assert await child_line() == "paused"
+                        # The child has part of the message and stopped
+                        # reading, so the write is blocked partway.
+                        assert not big_write_done.is_set()
+                        scope.cancel()
+                    assert scope.cancelled_caught
+
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(write_follow_up)
+                        resume.touch()
+                    await transport.end_input()
+                    report = json.loads(await child_line())
+
+                # Whatever the backend, the CLI never gets a corrupted line.
+                assert all(report["valid"]), report
+                if backend == "asyncio":
+                    # asyncio hands the whole message to the event loop before
+                    # it first awaits, so cancelling the drain cannot split it:
+                    # both messages arrive and the transport stays usable.
+                    assert outcome["follow_up"] == "written"
+                    assert report["valid"] == [True, True]
+                    assert transport.is_ready()
+                else:
+                    assert outcome["follow_up"] == "refused"
+                    assert not transport.is_ready()
+            finally:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+                await process.wait()
+
+        anyio.run(_test, backend=backend)
+
     def test_close_terminates_after_grace_period_timeout(self):
         """Test that SIGTERM and then SIGKILL are sent when process never exits."""
 

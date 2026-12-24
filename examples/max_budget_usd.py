@@ -12,6 +12,13 @@ from claude_agent_sdk import (
 )
 
 
+def format_status(message: ResultMessage) -> str:
+    """API errors can have the subtype 'success'."""
+    if message.is_error:
+        return f"error (subtype={message.subtype})"
+    return message.subtype
+
+
 async def without_budget():
     """Example without budget limit."""
     print("=== Without Budget Limit ===")
@@ -24,7 +31,7 @@ async def without_budget():
         elif isinstance(message, ResultMessage):
             if message.total_cost_usd:
                 print(f"Total cost: ${message.total_cost_usd:.4f}")
-            print(f"Status: {message.subtype}")
+            print(f"Status: {format_status(message)}")
     print()
 
 
@@ -44,7 +51,7 @@ async def with_reasonable_budget():
         elif isinstance(message, ResultMessage):
             if message.total_cost_usd:
                 print(f"Total cost: ${message.total_cost_usd:.4f}")
-            print(f"Status: {message.subtype}")
+            print(f"Status: {format_status(message)}")
     print()
 
 
@@ -66,7 +73,7 @@ async def with_tight_budget():
         elif isinstance(message, ResultMessage):
             if message.total_cost_usd:
                 print(f"Total cost: ${message.total_cost_usd:.4f}")
-            print(f"Status: {message.subtype}")
+            print(f"Status: {format_status(message)}")
 
             # Check if budget was exceeded
             if message.subtype == "error_max_budget_usd":

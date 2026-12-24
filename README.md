@@ -72,6 +72,24 @@ async for message in query(
     pass
 ```
 
+To give Claude web access without built-in tools like `Read` and `Bash`, set `tools=[]` and configure a remote server in `mcp_servers`. Set `strict_mcp_config=True` to ignore other MCP configurations.
+
+[Parallel's MCP server](https://docs.parallel.ai/integrations/mcp/quickstart) supports a `?tools=` filter. This URL exposes only `web_search` and `web_fetch`. Both work without a Parallel API key at lower rate limits. Use `mcp__<server>__<tool>` in `allowed_tools` to let Claude send queries and URLs to Parallel without prompting.
+
+```python
+options = ClaudeAgentOptions(
+    tools=[],
+    strict_mcp_config=True,
+    mcp_servers={
+        "parallel": {
+            "type": "http",
+            "url": "https://mcp.parallel.ai/mcp?tools=web_search,web_fetch",
+        }
+    },
+    allowed_tools=["mcp__parallel__web_search", "mcp__parallel__web_fetch"],
+)
+```
+
 ### Working Directory
 
 ```python

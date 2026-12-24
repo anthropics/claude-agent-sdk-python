@@ -156,6 +156,7 @@ class InternalClient:
             ),
             verbatim_prompts=configured_options.verbatim_prompts,
             run_end_ceiling_ms=run_end_ceiling_ms(configured_options.env),
+            tool_aliases=configured_options.tool_aliases,
         )
 
         if configured_options.session_store is not None:

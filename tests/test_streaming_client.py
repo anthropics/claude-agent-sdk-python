@@ -257,6 +257,32 @@ class TestClaudeSDKClientStreaming:
         assert field not in default
 
     @pytest.mark.anyio
+    async def test_tool_aliases_sent_in_initialize(self):
+        """ClaudeSDKClient sends tool_aliases as toolAliases; omitted by default."""
+
+        async def initialize_request_for(options: ClaudeAgentOptions) -> dict:
+            with patch(
+                "claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport"
+            ) as mock_transport_class:
+                mock_transport = create_mock_transport()
+                mock_transport_class.return_value = mock_transport
+                async with ClaudeSDKClient(options=options):
+                    pass
+            requests = [
+                json.loads(call.args[0].strip())
+                for call in mock_transport.write.call_args_list
+                if '"subtype": "initialize"' in call.args[0]
+            ]
+            assert len(requests) == 1
+            return requests[0]["request"]
+
+        aliased = await initialize_request_for(
+            ClaudeAgentOptions(tool_aliases={"Bash": "mcp__workspace__bash"})
+        )
+        assert aliased["toolAliases"] == {"Bash": "mcp__workspace__bash"}
+        assert "toolAliases" not in await initialize_request_for(ClaudeAgentOptions())
+
+    @pytest.mark.anyio
     async def test_connect_with_async_iterable(self):
         """Test connecting with an async iterable."""
 

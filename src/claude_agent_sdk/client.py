@@ -2,7 +2,7 @@
 
 import json
 import os
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
@@ -98,6 +98,11 @@ class ClaudeSDKClient:
         self._custom_transport = transport
         self._transport: Transport | None = None
         self._query: Any | None = None
+        # Called with the transport as soon as it is connected, before the
+        # handshake: a host that must know which process is running (to stop
+        # it, or to find it again after its own death) cannot wait for the
+        # handshake, during which a resumed turn may already be under way.
+        self._on_transport_connected: Callable[[Transport], None] | None = None
         # Captured at connect() so every prompt in a session is stamped
         # consistently, matching the value Query uses for streamed prompts.
         self._verbatim_prompts = False
@@ -178,6 +183,8 @@ class ClaudeSDKClient:
                 options=options,
             )
         await self._transport.connect()
+        if self._on_transport_connected is not None:
+            self._on_transport_connected(self._transport)
 
         # Extract SDK MCP servers from options
         sdk_mcp_servers = {}
@@ -238,6 +245,7 @@ class ClaudeSDKClient:
             verbatim_prompts=self._verbatim_prompts,
             run_end_ceiling_ms=run_end_ceiling_ms(self.options.env),
             read_until_idle=self.options.wait_for_background_agents,
+            tool_aliases=self.options.tool_aliases,
         )
 
         if self.options.session_store is not None:

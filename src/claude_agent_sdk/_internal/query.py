@@ -277,6 +277,7 @@ class Query:
         verbatim_prompts: bool = False,
         run_end_ceiling_ms: int = DEFAULT_RUN_END_CEILING_MS,
         read_until_idle: bool = False,
+        tool_aliases: dict[str, str] | None = None,
     ):
         """Initialize Query with transport and callbacks.
 
@@ -312,6 +313,9 @@ class Query:
                 (``receive_messages()`` still hides them) and give every
                 prompt a ``uuid`` so results can be matched to prompts. When
                 false, prompts are written unchanged and those frames dropped.
+            tool_aliases: Optional map sent via initialize as ``toolAliases``:
+                a ``tool_use`` Claude emits under a key is resolved as the
+                mapped tool (see ``ClaudeAgentOptions.tool_aliases``)
         """
         self._initialize_timeout = initialize_timeout
         self.transport = transport
@@ -330,6 +334,7 @@ class Query:
         self._forward_subagent_text = forward_subagent_text
         self._ask_when_auto_mode_cannot_check = ask_when_auto_mode_cannot_check
         self._verbatim_prompts = verbatim_prompts
+        self._tool_aliases = dict(tool_aliases) if tool_aliases else None
         self._run_end_ceiling_ms = run_end_ceiling_ms
         self.read_until_idle = read_until_idle
 
@@ -604,6 +609,10 @@ class Query:
             request["forwardSubagentText"] = True
         if self._ask_when_auto_mode_cannot_check:
             request["askWhenAutoModeCannotCheck"] = True
+        # Only a non-empty map: an older CLI ignores the field, and an empty
+        # one would say nothing.
+        if self._tool_aliases:
+            request["toolAliases"] = self._tool_aliases
 
         # Use longer timeout for initialize since MCP servers may take time to start
         response = await self._send_control_request(

@@ -15,6 +15,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -190,6 +191,69 @@ class TestLoad:
 
 
 class TestListSessions:
+    @pytest.mark.anyio
+    async def test_continue_uses_latest_append_in_same_millisecond(
+        self, store: SessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_agent_sdk._internal.session_resume import (
+            _resolve_continue_candidate,
+        )
+
+        monkeypatch.setattr(_module, "time", SimpleNamespace(time=lambda: 1700000000.0))
+        first = "11111111-1111-4111-8111-111111111111"
+        second = "22222222-2222-4222-8222-222222222222"
+        # With equal scores Redis returns the lexicographically smaller ID first.
+        for sid in (first, second, first):
+            await store.append(
+                {"project_key": "proj", "session_id": sid}, [{"type": "user"}]
+            )
+            candidate = await _resolve_continue_candidate(store, "proj", 5)
+            assert candidate is not None and candidate[0] == sid
+
+    @pytest.mark.anyio
+    async def test_other_project_appends_do_not_change_continue(
+        self, client: fakeredis.FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from claude_agent_sdk._internal.session_resume import (
+            _resolve_continue_candidate,
+        )
+
+        writer = RedisSessionStore(client=client, prefix="p")
+        other_writer = RedisSessionStore(client=client, prefix="p")
+        now = 1700000000.0
+        monkeypatch.setattr(_module, "time", SimpleNamespace(time=lambda: now))
+        first = "11111111-1111-4111-8111-111111111111"
+        second = "22222222-2222-4222-8222-222222222222"
+        for _ in range(4):
+            await writer.append(
+                {"project_key": "other", "session_id": first}, [{"type": "user"}]
+            )
+        await writer.append(
+            {"project_key": "target", "session_id": first}, [{"type": "user"}]
+        )
+        now += 0.002
+        await other_writer.append(
+            {"project_key": "target", "session_id": second}, [{"type": "user"}]
+        )
+
+        candidate = await _resolve_continue_candidate(writer, "target", 5)
+        assert candidate is not None and candidate[0] == second
+
+    @pytest.mark.anyio
+    async def test_revisiting_project_preserves_its_order(
+        self, store: SessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_module, "time", SimpleNamespace(time=lambda: 1700000000.0))
+        for project, sid in (("target", "a"), ("other", "x"), ("target", "b")):
+            await store.append(
+                {"project_key": project, "session_id": sid}, [{"type": "user"}]
+            )
+
+        mtimes = {
+            s["session_id"]: s["mtime"] for s in await store.list_sessions("target")
+        }
+        assert mtimes["b"] > mtimes["a"]
+
     @pytest.mark.anyio
     async def test_scoped_by_project_with_mtime(self, store: SessionStore) -> None:
         await store.append({"project_key": "proj", "session_id": "a"}, [{"type": "x"}])

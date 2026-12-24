@@ -129,10 +129,15 @@ class RedisSessionStore(SessionStore):
             # Only main-transcript appends bump the session index — matches
             # InMemorySessionStore.list_sessions()'s "no subpath" filter and
             # the S3 adapter's main-parts-only mtime derivation.
-            pipe.zadd(
-                self._sessions_key(key["project_key"]),
-                {key["session_id"]: int(time.time() * 1000)},
-            )
+            # Redis breaks score ties by session ID. Read only this project's
+            # latest score so sequential appends remain ordered without keeping
+            # per-project clocks on the adapter. Overlapping appends can still tie.
+            index = self._sessions_key(key["project_key"])
+            latest = await self._client.zrange(index, -1, -1, withscores=True)
+            mtime = int(time.time() * 1000)
+            if latest:
+                mtime = max(mtime, int(latest[0][1]) + 1)
+            pipe.zadd(index, {key["session_id"]: mtime})
         await pipe.execute()
 
     async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:

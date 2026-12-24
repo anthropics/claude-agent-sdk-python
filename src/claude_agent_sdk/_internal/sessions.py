@@ -184,18 +184,30 @@ def _read_session_project_path(file_path: Path) -> str | None:
             cwd = entry.get("relocatedCwd")
             if entry.get("type") == "relocated" and isinstance(cwd, str):
                 return cwd
-    # Line by line rather than from lite.head: a long first prompt can push the
-    # first complete entry with a cwd past the head window.
+    # A long first prompt may push the first complete cwd past the head.
+    # Later messages can also push a relocation out of the tail, so keep
+    # scanning for newer stamps after finding the original cwd in a large file.
+    original: str | None = None
+    relocated: str | None = None
     try:
         with file_path.open("rb") as f:
             for raw in f:
-                if b'"cwd"' in raw:
-                    cwd = _parse_entry(raw).get("cwd")
-                    if isinstance(cwd, str):
-                        return cwd
+                if b'"relocatedCwd"' not in raw and (
+                    original is not None or b'"cwd"' not in raw
+                ):
+                    continue
+                entry = _parse_entry(raw)
+                stamp = entry.get("relocatedCwd")
+                if entry.get("type") == "relocated" and isinstance(stamp, str):
+                    relocated = stamp
+                cwd = entry.get("cwd")
+                if original is None and isinstance(cwd, str):
+                    if lite.size <= LITE_READ_BUF_SIZE:
+                        return cwd  # The tail scan covered the whole file.
+                    original = cwd
     except OSError:
-        pass
-    return None
+        return None
+    return relocated if relocated is not None else original
 
 
 def _dir_belongs_to_project(project_dir: Path, project_path: str) -> bool:

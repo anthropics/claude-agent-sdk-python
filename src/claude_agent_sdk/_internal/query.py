@@ -7,6 +7,7 @@ import os
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import anyio
@@ -245,6 +246,13 @@ class _NotifyingSendStream:
         return getattr(object.__getattribute__(self, "_stream"), name)
 
 
+@dataclass
+class _PendingPrompt:
+    # Concurrent writes can carry the same caller-supplied UUID.
+    writes: int = 1
+    finished: bool = False
+
+
 class Query:
     """Handles bidirectional control protocol on top of Transport.
 
@@ -359,11 +367,11 @@ class Query:
         self.consumed_session_state: str | None = None
         # Uuids of prompts written and not yet answered, oldest first. An
         # entry is removed when a result that answers it is taken off the
-        # stream. The value turns True when the CLI reports that it is done
-        # with the prompt; the entry then goes at the next result or idle,
-        # answered or not.
-        self._pending_prompts: dict[str, bool] = {}
+        # stream. A prompt the CLI reports it is done with goes at the next
+        # result or idle, answered or not.
+        self._pending_prompts: dict[str, _PendingPrompt] = {}
         self.prompts_written = 0
+        self._answers_received = 0
         # prompts_written when the last result that answered a prompt was
         # taken off the stream.
         self._written_at_last_answer = 0
@@ -477,10 +485,39 @@ class Query:
             message = {**message, "uuid": prompt_uuid}
         # A message that can't be written must not count as a prompt: raise first.
         json.dumps(message)
-        self._pending_prompts[prompt_uuid] = False
+        pending = self._pending_prompts.get(prompt_uuid)
+        if pending is None or pending.finished:
+            self._pending_prompts[prompt_uuid] = _PendingPrompt()
+        else:
+            pending.writes += 1
         self.prompts_written += 1
         self._notify_message_arrived()
         return message
+
+    async def write_prompt(self, message: dict[str, Any]) -> None:
+        """Register before writing so a fast response can name this prompt."""
+        if not self.read_until_idle or message.get("type") != "user":
+            await self.transport.write(json.dumps(message) + "\n")
+            return
+
+        message = self.track_prompt(message)
+        key = message["uuid"]
+        pending = self._pending_prompts[key]
+        answers = self._answers_received
+        try:
+            await self.transport.write(json.dumps(message) + "\n")
+        except BaseException:
+            # A result or lifecycle frame may have accounted for this prompt
+            # while the write was suspended. Never undo a newer registration.
+            if self._pending_prompts.get(key) is pending and not pending.finished:
+                pending.writes -= 1
+                if not pending.writes:
+                    del self._pending_prompts[key]
+                self.prompts_written -= 1
+                # An intervening answer counted this write in its snapshot.
+                if answers != self._answers_received:
+                    self._written_at_last_answer -= 1
+            raise
 
     @property
     def unanswered_prompts(self) -> int:
@@ -523,6 +560,7 @@ class Query:
                 del self._pending_prompts[next(iter(self._pending_prompts))]
         self.last_result_answered_prompt = answered
         if answered:
+            self._answers_received += 1
             self._written_at_last_answer = self.prompts_written
         self._drop_finished_prompts()
 
@@ -541,13 +579,13 @@ class Query:
             and isinstance(prompt_uuid, str)
             and prompt_uuid in self._pending_prompts
         ):
-            self._pending_prompts[prompt_uuid] = True
+            self._pending_prompts[prompt_uuid].finished = True
 
     def _drop_finished_prompts(self) -> None:
         self._pending_prompts = {
-            prompt_uuid: False
-            for prompt_uuid, finished in self._pending_prompts.items()
-            if not finished
+            prompt_uuid: pending
+            for prompt_uuid, pending in self._pending_prompts.items()
+            if not pending.finished
         }
 
     async def initialize(self) -> dict[str, Any] | None:

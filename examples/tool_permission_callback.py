@@ -83,7 +83,8 @@ async def my_permission_callback(
     # For all other tools, ask the user
     print(f"   ❓ Unknown tool: {tool_name}")
     print(f"      Input: {json.dumps(input_data, indent=6)}")
-    user_input = input("   Allow this tool? (y/N): ").strip().lower()
+    answer = await asyncio.to_thread(input, "   Allow this tool? (y/N): ")
+    user_input = answer.strip().lower()
 
     if user_input in ("y", "yes"):
         return PermissionResultAllow()

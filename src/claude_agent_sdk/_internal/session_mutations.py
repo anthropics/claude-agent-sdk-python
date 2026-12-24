@@ -946,7 +946,8 @@ async def fork_session_via_store(
 
     Raises:
         ValueError: If ``session_id`` or ``up_to_message_id`` is not a
-            valid UUID, or if the session has no messages to fork.
+            valid UUID, if the session has no messages to fork, or if
+            ``up_to_message_id`` is not found in the transcript.
         FileNotFoundError: If the source session is not found in the store.
     """
     if not _validate_uuid(session_id):

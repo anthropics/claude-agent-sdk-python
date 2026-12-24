@@ -189,6 +189,18 @@ class TestFoldSessionSummary:
         # created_at still picks up the first parseable timestamp.
         assert s["data"]["created_at"] == 1704067200000
 
+    def test_sidechain_flag_skips_metadata_prefix(self) -> None:
+        """A metadata-only prefix must not hide a later sidechain marker."""
+        s = fold_session_summary(
+            None,
+            KEY,
+            [
+                {"type": "summary", "summary": "internal"},
+                {"type": "user", "isSidechain": True},
+            ],
+        )
+        assert s["data"]["is_sidechain"] is True
+
     def test_first_prompt_skips_meta_tool_result_and_compact(self) -> None:
         s = fold_session_summary(
             None,

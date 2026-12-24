@@ -60,6 +60,9 @@ logger = logging.getLogger(__name__)
 # or it will hang the query (see Query._track_task_lifecycle).
 DEFERRING_TASK_TYPES = frozenset({"local_agent", "local_workflow"})
 
+# ResultMessage.user_message_uuids is truncated at this size by Claude Code.
+_RESULT_PROMPT_LIMIT = 64
+
 # The CLI's own wait for background work once stdin is closed; the SDK bounds
 # its wait for the CLI's "idle" by the same value (Query._arm_run_end_ceiling).
 _RUN_END_CEILING_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
@@ -359,10 +362,9 @@ class Query:
         self.consumed_session_state: str | None = None
         # Uuids of prompts written and not yet answered, oldest first. An
         # entry is removed when a result that answers it is taken off the
-        # stream. The value turns True when the CLI reports that it is done
-        # with the prompt; the entry then goes at the next result or idle,
-        # answered or not.
-        self._pending_prompts: dict[str, bool] = {}
+        # stream. Track which prompts started this turn as well as those the
+        # CLI is done with (removed at the next result or idle).
+        self._pending_prompts: dict[str, Literal["pending", "started", "finished"]] = {}
         self.prompts_written = 0
         # prompts_written when the last result that answered a prompt was
         # taken off the stream.
@@ -477,7 +479,7 @@ class Query:
             message = {**message, "uuid": prompt_uuid}
         # A message that can't be written must not count as a prompt: raise first.
         json.dumps(message)
-        self._pending_prompts[prompt_uuid] = False
+        self._pending_prompts[prompt_uuid] = "pending"
         self.prompts_written += 1
         self._notify_message_arrived()
         return message
@@ -501,8 +503,7 @@ class Query:
             single = message.get("user_message_uuid")
             listed = [single] if isinstance(single, str) else None
         if listed is not None:
-            # Every prompt the turn consumed: a batch the CLI merged into it
-            # and any prompt folded into it mid-turn.
+            # The prompts the turn consumed, up to the CLI's 64-uuid cap.
             self._results_list_prompts = True
             answered = False
             for prompt_uuid in listed:
@@ -524,10 +525,20 @@ class Query:
         self.last_result_answered_prompt = answered
         if answered:
             self._written_at_last_answer = self.prompts_written
-        self._drop_finished_prompts()
+        # In a large merged turn, some IDs are omitted and their "completed"
+        # frames can arrive after the result. Only count prompts the CLI
+        # actually started this turn. A queued prompt belongs to a later turn.
+        capped = (
+            answered
+            and listed is not None
+            and len(listed) == _RESULT_PROMPT_LIMIT
+            and all(isinstance(item, str) and item for item in listed)
+            and len(set(listed)) == _RESULT_PROMPT_LIMIT
+        )
+        self._drop_finished_prompts(include_started=capped)
 
-    def _note_finished_prompt(self, message: dict[str, Any]) -> None:
-        """Note the prompt a ``command_lifecycle`` frame says the CLI is done with.
+    def _note_prompt_lifecycle(self, message: dict[str, Any]) -> None:
+        """Note a prompt the CLI started or is done with.
 
         No result names a prompt the CLI drops, such as one sent during a turn
         and blocked by a ``UserPromptSubmit`` hook. Left in ``_pending_prompts``,
@@ -536,18 +547,19 @@ class Query:
         a prompt taken in mid-turn comes after this frame.
         """
         prompt_uuid = message.get("command_uuid")
-        if (
-            message.get("state") in ("completed", "cancelled", "discarded")
-            and isinstance(prompt_uuid, str)
-            and prompt_uuid in self._pending_prompts
-        ):
-            self._pending_prompts[prompt_uuid] = True
+        if not isinstance(prompt_uuid, str) or prompt_uuid not in self._pending_prompts:
+            return
+        state = message.get("state")
+        if state in ("completed", "cancelled", "discarded"):
+            self._pending_prompts[prompt_uuid] = "finished"
+        elif state == "started" and self._pending_prompts[prompt_uuid] == "pending":
+            self._pending_prompts[prompt_uuid] = "started"
 
-    def _drop_finished_prompts(self) -> None:
+    def _drop_finished_prompts(self, *, include_started: bool = False) -> None:
         self._pending_prompts = {
-            prompt_uuid: False
-            for prompt_uuid, finished in self._pending_prompts.items()
-            if not finished
+            prompt_uuid: "pending"
+            for prompt_uuid, state in self._pending_prompts.items()
+            if state != "finished" and not (include_started and state == "started")
         }
 
     async def initialize(self) -> dict[str, Any] | None:
@@ -1460,7 +1472,7 @@ class Query:
             self.interrupted = False
             self._account_result(message)
         elif message.get("type") == "command_lifecycle":
-            self._note_finished_prompt(message)
+            self._note_prompt_lifecycle(message)
         return message
 
     async def _receive_before(

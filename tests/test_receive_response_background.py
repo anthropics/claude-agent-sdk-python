@@ -1435,6 +1435,65 @@ def done_with(prompt: int, how: str) -> Callable[[Any], Any]:
     }
 
 
+@pytest.mark.parametrize(
+    ("merged", "completed_before"),
+    [
+        (64, ()),
+        (65, ()),
+        (70, ()),
+        # The result omits prompts 63 and 64. Only 64 has finished when it arrives.
+        pytest.param(66, tuple(range(0, 66, 2)), id="mixed-completions"),
+    ],
+)
+@pytest.mark.parametrize("queued", [False, True])
+def test_capped_prompt_list_preserves_queued_prompts(
+    merged: int, completed_before: tuple[int, ...], queued: bool
+) -> None:
+    """Only a genuinely queued prompt ends the wait before the agent finishes."""
+
+    async def _test() -> None:
+        scripts: list[list[Any]] = [[] for _ in range(merged + int(queued))]
+        frames = scripts[-1]
+        frames.extend(
+            [
+                state("running"),
+                *(done_with(i, "started") for i in range(merged)),
+                *LAUNCH_TURN[:-1],
+            ]
+        )
+        if queued:
+            frames.append(done_with(merged, "queued"))
+        frames.extend(done_with(i, "completed") for i in completed_before)
+        frames.append(echo(LAUNCH_TURN[-1], *range(63), merged - 1))
+        frames.extend(
+            done_with(i, "completed")
+            for i in range(merged)
+            if i not in completed_before
+        )
+        if queued:
+            frames.extend(
+                [
+                    done_with(merged, "started"),
+                    *PROMPT_2_TURN[:-1],
+                    echo(PROMPT_2_TURN[-1], merged),
+                    done_with(merged, "completed"),
+                ]
+            )
+        frames.extend([*BACKGROUND_TURN, state("idle")])
+        transport = ScriptedCLI(*scripts)
+        async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+            for i in range(len(scripts)):
+                await client.query(f"prompt {i}")
+            got = await collect(client)
+            if queued:
+                assert got[-1] == "result:LAUNCHED"
+                got = await collect(client)
+                assert "result:ANSWER_2" in got
+            assert got[-1] == "result:BACKGROUND_FOLLOWUP"
+
+    run_on_both_backends(_test)
+
+
 def test_a_prompt_blocked_during_a_turn_does_not_stop_the_wait() -> None:
     """A UserPromptSubmit hook blocks a prompt sent during a turn. No result
     ever names that prompt."""

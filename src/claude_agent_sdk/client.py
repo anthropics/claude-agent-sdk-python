@@ -830,7 +830,8 @@ class ClaudeSDKClient:
         can then take about 10 seconds; cancelling again stops it at once.
 
         A loop still reading messages ends without an error. Messages that it
-        has not read yet are dropped.
+        has not read yet are dropped. With ``session_store`` set, what Claude
+        Code adds to the transcript before it exits still reaches the store.
         """
         if self._query:
             await self._query.close()

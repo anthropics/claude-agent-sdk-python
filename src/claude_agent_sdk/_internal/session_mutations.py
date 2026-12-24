@@ -26,6 +26,7 @@ import shutil
 import unicodedata
 import uuid as uuid_mod
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ from typing import Any, cast
 
 from ..types import SessionKey, SessionStore, SessionStoreEntry
 from .session_store_validation import _store_implements
+from .session_summary import _fold_first_prompt
 from .sessions import (
     LITE_READ_BUF_SIZE,
     _canonicalize_path,
@@ -326,7 +328,7 @@ def fork_session(
             or None
         )
 
-    forked_session_id, lines = _build_fork_lines(
+    forked_session_id, entries = _build_fork_entries(
         transcript,
         content_replacements,
         session_id,
@@ -335,6 +337,7 @@ def fork_session(
         _derive_title,
     )
 
+    lines = [json.dumps(entry, separators=(",", ":")) for entry in entries]
     fork_path = project_dir / f"{forked_session_id}.jsonl"
     fd = os.open(fork_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -371,19 +374,18 @@ def _remap_compact_metadata(
     return remapped
 
 
-def _build_fork_lines(
+def _build_fork_entries(
     transcript: list[dict[str, Any]],
     content_replacements: list[Any],
     session_id: str,
     up_to_message_id: str | None,
     title: str | None,
     derive_title: Callable[[], str | None],
-) -> tuple[str, list[str]]:
-    """Core fork transform — remap UUIDs and produce serialized JSONL lines.
+) -> tuple[str, list[dict[str, Any]]]:
+    """Remap UUIDs and produce fork entries for both storage backends.
 
-    Shared by the filesystem and SessionStore-backed paths. Returns
-    ``(forked_session_id, lines)`` where each line is a compact JSON string
-    without a trailing newline.
+    Nested message content may still reference the source transcript.
+    The caller must serialize or copy entries before handing them off.
 
     ``derive_title`` is invoked only when no explicit ``title`` is given,
     so the disk path's head/tail byte scan and the store path's entry scan
@@ -426,7 +428,7 @@ def _build_fork_lines(
     forked_session_id = str(uuid_mod.uuid4())
 
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    lines: list[str] = []
+    entries: list[dict[str, Any]] = []
 
     for i, original in enumerate(writable):
         new_uuid = uuid_mapping[original["uuid"]]
@@ -474,21 +476,18 @@ def _build_fork_lines(
         for key in ("teamName", "agentName", "slug", "sourceToolAssistantUUID"):
             forked.pop(key, None)
 
-        lines.append(json.dumps(forked, separators=(",", ":")))
+        entries.append(forked)
 
     # Append content-replacement entry (if any) with the fork's sessionId.
     if content_replacements:
-        lines.append(
-            json.dumps(
-                {
-                    "type": "content-replacement",
-                    "sessionId": forked_session_id,
-                    "replacements": content_replacements,
-                    "uuid": str(uuid_mod.uuid4()),
-                    "timestamp": now,
-                },
-                separators=(",", ":"),
-            )
+        entries.append(
+            {
+                "type": "content-replacement",
+                "sessionId": forked_session_id,
+                "replacements": content_replacements,
+                "uuid": str(uuid_mod.uuid4()),
+                "timestamp": now,
+            }
         )
 
     # Derive title: explicit > original customTitle > original aiTitle > first
@@ -498,20 +497,17 @@ def _build_fork_lines(
     if not fork_title:
         fork_title = f"{derive_title() or 'Forked session'} (fork)"
 
-    lines.append(
-        json.dumps(
-            {
-                "type": "custom-title",
-                "sessionId": forked_session_id,
-                "customTitle": fork_title,
-                "uuid": str(uuid_mod.uuid4()),
-                "timestamp": now,
-            },
-            separators=(",", ":"),
-        )
+    entries.append(
+        {
+            "type": "custom-title",
+            "sessionId": forked_session_id,
+            "customTitle": fork_title,
+            "uuid": str(uuid_mod.uuid4()),
+            "timestamp": now,
+        }
     )
 
-    return forked_session_id, lines
+    return forked_session_id, entries
 
 
 # ---------------------------------------------------------------------------
@@ -611,10 +607,15 @@ def _derive_title_from_entries(raw: list[Any]) -> str | None:
         return custom
     if ai:
         return ai
-    # First-prompt fallback — reuse the head extractor over a re-serialized
-    # JSONL string so skip-patterns/truncation match the disk path exactly.
-    jsonl = "\n".join(json.dumps(e, separators=(",", ":")) for e in raw) + "\n"
-    return _extract_first_prompt_from_head(jsonl) or None
+    # Reuse the store's parsed-entry prompt rules, including command fallback.
+    data: dict[str, Any] = {}
+    for entry in raw:
+        if isinstance(entry, dict):
+            _fold_first_prompt(data, entry)
+            if data.get("first_prompt_locked"):
+                break
+    prompt = data.get("first_prompt") or data.get("command_fallback")
+    return prompt if isinstance(prompt, str) else None
 
 
 def _parse_fork_transcript(
@@ -977,7 +978,7 @@ async def fork_session_via_store(
         ):
             content_replacements.extend(entry["replacements"])
 
-    forked_session_id, lines = _build_fork_lines(
+    forked_session_id, entries = _build_fork_entries(
         transcript,
         content_replacements,
         session_id,
@@ -987,8 +988,13 @@ async def fork_session_via_store(
     )
 
     dst_key: SessionKey = {"project_key": project_key, "session_id": forked_session_id}
-    # _build_fork_lines emits compact JSON strings; re-parse to objects so the
-    # store receives the same shape it would from the mirror path. All entries
-    # satisfy the SessionStoreEntry structural supertype ({type: str, ...}).
-    await session_store.append(dst_key, [json.loads(line) for line in lines])
+    # In-memory stores may retain references. Isolate mutable containers
+    # without encoding and parsing large immutable tool results.
+    try:
+        isolated = deepcopy(entries)
+    except RecursionError:
+        # Deep JSON trees can fit the original codec's recursion budget
+        # but exceed deepcopy's. Preserve the prior behavior in that case.
+        isolated = [json.loads(json.dumps(entry)) for entry in entries]
+    await session_store.append(dst_key, cast(list[SessionStoreEntry], isolated))
     return ForkSessionResult(session_id=forked_session_id)

@@ -15,6 +15,7 @@ from ..types import (
     MirrorErrorMessage,
     RateLimitEvent,
     RateLimitInfo,
+    RawContentBlock,
     ResultMessage,
     ServerToolResultBlock,
     ServerToolUseBlock,
@@ -129,6 +130,10 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                                         is_error=block.get("is_error"),
                                     )
                                 )
+                            case _:
+                                user_content_blocks.append(
+                                    RawContentBlock(type=block["type"], data=block)
+                                )
                     return UserMessage(
                         content=user_content_blocks,
                         uuid=uuid,
@@ -205,6 +210,10 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                                     tool_use_id=block["tool_use_id"],
                                     content=block["content"],
                                 )
+                            )
+                        case _:
+                            content_blocks.append(
+                                RawContentBlock(type=block["type"], data=block)
                             )
 
                 return AssistantMessage(

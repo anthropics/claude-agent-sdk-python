@@ -1511,6 +1511,17 @@ class ServerToolResultBlock:
     content: dict[str, Any]
 
 
+@dataclass
+class RawContentBlock:
+    """Content block of a type this SDK version has no class for.
+
+    `data` is the raw dict from the CLI, unchanged, including its `type` key.
+    """
+
+    type: str
+    data: dict[str, Any]
+
+
 ContentBlock = (
     TextBlock
     | ThinkingBlock
@@ -1518,6 +1529,7 @@ ContentBlock = (
     | ToolResultBlock
     | ServerToolUseBlock
     | ServerToolResultBlock
+    | RawContentBlock
 )
 
 

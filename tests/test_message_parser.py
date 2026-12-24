@@ -14,6 +14,7 @@ from claude_agent_sdk.types import (
     DeferredToolUse,
     HookEventMessage,
     RateLimitEvent,
+    RawContentBlock,
     ResultMessage,
     ServerToolResultBlock,
     ServerToolUseBlock,
@@ -1449,3 +1450,48 @@ class TestMessageParser:
         assert message.hook_event_name == "Stop"
         assert message.session_id is None
         assert message.uuid is None
+
+    def test_parse_user_message_keeps_unrecognized_content_block(self):
+        """A pasted image has no typed block, so it is kept as raw data."""
+        image = {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgo=",
+            },
+        }
+        message = parse_message(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "What is in this screenshot?"},
+                        image,
+                    ]
+                },
+            }
+        )
+        assert isinstance(message, UserMessage)
+        assert message.content == [
+            TextBlock(text="What is in this screenshot?"),
+            RawContentBlock(type="image", data=image),
+        ]
+
+    def test_parse_assistant_message_keeps_unrecognized_content_block(self):
+        """Unrecognized blocks keep their position among the typed ones."""
+        redacted = {"type": "redacted_thinking", "data": "EmwKAhgBEgy"}
+        message = parse_message(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [redacted, {"type": "text", "text": "Done."}],
+                    "model": "claude-opus-4-6",
+                },
+            }
+        )
+        assert isinstance(message, AssistantMessage)
+        assert message.content == [
+            RawContentBlock(type="redacted_thinking", data=redacted),
+            TextBlock(text="Done."),
+        ]

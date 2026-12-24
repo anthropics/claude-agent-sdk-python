@@ -200,6 +200,24 @@ class TestListSessions:
         assert all(isinstance(s["mtime"], int) and s["mtime"] > 1e12 for s in sessions)
         assert await store.list_sessions("never-seen") == []
 
+    @pytest.mark.anyio
+    async def test_separator_fields_do_not_collide_and_lists_round_trip(
+        self, store: SessionStore
+    ) -> None:
+        first: SessionKey = {"project_key": "a:b", "session_id": "c"}
+        second: SessionKey = {"project_key": "a", "session_id": "b:c"}
+        await store.append(first, [{"type": "x", "owner": "first"}])
+        await store.append(second, [{"type": "x", "owner": "second"}])
+        await store.append(
+            {**first, "subpath": "sub:agent"}, [{"type": "x", "owner": "sub"}]
+        )
+
+        assert await store.load(first) == [{"type": "x", "owner": "first"}]
+        assert await store.load(second) == [{"type": "x", "owner": "second"}]
+        assert (await store.list_sessions("a:b"))[0]["session_id"] == "c"
+        assert (await store.list_sessions("a"))[0]["session_id"] == "b:c"
+        assert await store.list_subkeys(first) == ["sub:agent"]
+
 
 class TestDelete:
     @pytest.mark.anyio

@@ -28,8 +28,8 @@ Usage::
     ):
         ...  # messages are mirrored to Redis as they stream
 
-Key scheme (``:`` separator; ``project_key``/``session_id`` are opaque so
-collisions with the SDK's ``/``-based ``project_key`` are avoided)::
+Key scheme (``:`` separator; delimiter-containing fields are percent-encoded
+so they cannot alias other project/session/subpath combinations)::
 
     {prefix}:{project_key}:{session_id}             list   main transcript (JSON each)
     {prefix}:{project_key}:{session_id}:{subpath}   list   subagent transcript
@@ -39,6 +39,10 @@ collisions with the SDK's ``/``-based ``project_key`` are avoided)::
 Index keys (``__subkeys``, ``__sessions``) live in reserved positions; the SDK
 never emits a ``session_id`` of ``__sessions`` or a ``subpath`` of
 ``__subkeys``.
+
+Fields without ``:`` keep their existing Redis keys. Existing data whose
+project, session, or subpath contains ``:`` uses the new encoded key format and
+must be migrated if it needs to remain accessible.
 
 Retention: this adapter never expires keys on its own. Configure Redis key
 expiration on your prefix or call :meth:`RedisSessionStore.delete` according to
@@ -54,6 +58,7 @@ import json
 import re
 import time
 from typing import TYPE_CHECKING
+from urllib.parse import quote, unquote
 
 from claude_agent_sdk import (
     SessionKey,
@@ -99,19 +104,23 @@ class RedisSessionStore(SessionStore):
 
     def _entry_key(self, key: SessionKey) -> str:
         """Redis key for a transcript list (main or subpath)."""
-        parts = [key["project_key"], key["session_id"]]
+        parts = [quote(key["project_key"], safe=""), quote(key["session_id"], safe="")]
         subpath = key.get("subpath")
         if subpath:
-            parts.append(subpath)
+            parts.append(
+                "/".join(quote(segment, safe="") for segment in subpath.split("/"))
+            )
         return self._prefix + ":".join(parts)
 
     def _subkeys_key(self, key: SessionListSubkeysKey) -> str:
         """Redis key for the per-session subpath set."""
-        return f"{self._prefix}{key['project_key']}:{key['session_id']}:{_SUBKEYS}"
+        project_key = quote(key["project_key"], safe="")
+        session_id = quote(key["session_id"], safe="")
+        return f"{self._prefix}{project_key}:{session_id}:{_SUBKEYS}"
 
     def _sessions_key(self, project_key: str) -> str:
         """Redis key for the per-project session index (sorted set, score=mtime)."""
-        return f"{self._prefix}{project_key}:{_SESSIONS}"
+        return f"{self._prefix}{quote(project_key, safe='')}:{_SESSIONS}"
 
     # ------------------------------------------------------------------
     # SessionStore protocol
@@ -124,14 +133,17 @@ class RedisSessionStore(SessionStore):
         pipe.rpush(self._entry_key(key), *(json.dumps(e) for e in entries))
         subpath = key.get("subpath")
         if subpath:
-            pipe.sadd(self._subkeys_key(key), subpath)
+            encoded_subpath = "/".join(
+                quote(segment, safe="") for segment in subpath.split("/")
+            )
+            pipe.sadd(self._subkeys_key(key), encoded_subpath)
         else:
             # Only main-transcript appends bump the session index — matches
             # InMemorySessionStore.list_sessions()'s "no subpath" filter and
             # the S3 adapter's main-parts-only mtime derivation.
             pipe.zadd(
                 self._sessions_key(key["project_key"]),
-                {key["session_id"]: int(time.time() * 1000)},
+                {quote(key["session_id"], safe=""): int(time.time() * 1000)},
             )
         await pipe.execute()
 
@@ -151,7 +163,7 @@ class RedisSessionStore(SessionStore):
             self._sessions_key(project_key), 0, -1, withscores=True
         )
         return [
-            {"session_id": session_id, "mtime": int(score)}
+            {"session_id": unquote(session_id), "mtime": int(score)}
             for session_id, score in pairs
         ]
 
@@ -175,4 +187,7 @@ class RedisSessionStore(SessionStore):
         await pipe.execute()
 
     async def list_subkeys(self, key: SessionListSubkeysKey) -> list[str]:
-        return list(await self._client.smembers(self._subkeys_key(key)))
+        return [
+            "/".join(unquote(segment) for segment in subpath.split("/"))
+            for subpath in await self._client.smembers(self._subkeys_key(key))
+        ]

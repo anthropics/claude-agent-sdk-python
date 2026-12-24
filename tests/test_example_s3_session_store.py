@@ -358,6 +358,25 @@ async def test_list_sessions_extracts_mtime() -> None:
 
 
 @pytest.mark.anyio
+async def test_separator_fields_do_not_collide_and_lists_round_trip() -> None:
+    client = _RecordingClient()
+    store = _make_store(client)
+    first: SessionKey = {"project_key": "a/b", "session_id": "c"}
+    second: SessionKey = {"project_key": "a", "session_id": "b/c"}
+    await store.append(first, [{"type": "x", "owner": "first"}])
+    await store.append(second, [{"type": "x", "owner": "second"}])
+    await store.append(
+        {**first, "subpath": "agents/a%2Fb"}, [{"type": "x", "owner": "sub"}]
+    )
+
+    assert await store.load(first) == [{"type": "x", "owner": "first"}]
+    assert await store.load(second) == [{"type": "x", "owner": "second"}]
+    assert (await store.list_sessions("a/b"))[0]["session_id"] == "c"
+    assert (await store.list_sessions("a"))[0]["session_id"] == "b/c"
+    assert await store.list_subkeys(first) == ["agents/a%2Fb"]
+
+
+@pytest.mark.anyio
 async def test_list_sessions_ignores_subagent_parts() -> None:
     # Regression: without a depth filter, {session_id}/subagents/*/part-*
     # matched the part-regex, surfacing phantom session_ids and skewing mtime.

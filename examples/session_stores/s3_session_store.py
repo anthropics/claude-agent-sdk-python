@@ -10,8 +10,8 @@ Transcripts are stored as JSONL part files::
 
 Each :meth:`S3SessionStore.append` writes a new part; :meth:`load` lists,
 sorts, and concatenates them. The 13-digit zero-padded epoch-ms prefix means
-lexical key order == chronological order. A per-instance monotonic millisecond
-counter orders same-instance same-ms appends; the random hex suffix
+lexical key order == chronological order. A per-instance, per-transcript
+monotonic millisecond counter orders same-ms appends; the random hex suffix
 disambiguates concurrent instances.
 
 Requires ``boto3`` (not a dependency of ``claude-agent-sdk`` — install it
@@ -92,7 +92,7 @@ class S3SessionStore(SessionStore):
     ``append()`` = ``PutObject`` of a new part file
     ``{prefix}{project_key}/{session_id}/part-{epochMs13}-{rand6}.jsonl``;
     ``load()`` = ``ListObjectsV2`` + sort + bounded-parallel ``GetObject`` +
-    concat. Monotonic ms orders same-instance same-ms appends; rand suffix
+    concat. Monotonic ms orders same-instance same-transcript same-ms appends; rand suffix
     disambiguates instances.
 
     All ``boto3`` calls are wrapped in :func:`anyio.to_thread.run_sync` so the event
@@ -118,7 +118,7 @@ class S3SessionStore(SessionStore):
         # stays empty.
         self._prefix = (prefix.rstrip("/") + "/") if prefix else ""
         self._client = client
-        self._last_ms = 0
+        self._last_ms: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     # Key helpers
@@ -136,15 +136,17 @@ class S3SessionStore(SessionStore):
         """Directory prefix for a project. Always ends in ``/``."""
         return self._prefix + project_key + "/"
 
-    def _next_part_name(self) -> str:
+    def _next_part_name(self, prefix: str) -> str:
         """Fixed-width epoch ms → lexical sort = chronological.
 
-        ``last_ms + 1`` makes same-instance same-ms appends deterministic;
-        ``rand`` disambiguates instances.
+        ``last_ms + 1`` makes same-instance same-transcript same-ms appends
+        deterministic; ``rand`` disambiguates instances. Scope the counter
+        to the full transcript prefix so unrelated writes cannot advance
+        another session's mtime and affect continue-conversation selection.
         """
         now = int(time.time() * 1000)
-        ms = max(now, self._last_ms + 1)
-        self._last_ms = ms
+        ms = max(now, self._last_ms.get(prefix, 0) + 1)
+        self._last_ms[prefix] = ms
         rand = secrets.token_hex(3)  # 6 lowercase hex chars
         return f"part-{ms:013d}-{rand}.jsonl"
 
@@ -179,7 +181,8 @@ class S3SessionStore(SessionStore):
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
         if not entries:
             return
-        object_key = self._key_prefix(key) + self._next_part_name()
+        prefix = self._key_prefix(key)
+        object_key = prefix + self._next_part_name(prefix)
         body = "\n".join(json.dumps(e, separators=(",", ":")) for e in entries) + "\n"
         await self._put_object(
             Bucket=self._bucket,

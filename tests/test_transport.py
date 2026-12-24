@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import traceback
 import uuid
 from collections.abc import AsyncIterator
@@ -2528,6 +2529,123 @@ class TestSubprocessCLITransport:
                 tg.cancel_scope.cancel()
 
             assert received == ["Error: model overloaded"]
+
+        anyio.run(_test)
+
+    def test_stderr_invalid_utf8_does_not_stop_reader_or_block_cli(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression for issue #1650: invalid UTF-8 bytes on stderr must not
+        terminate ``_handle_stderr`` or leave the OS pipe undrained."""
+        if sys.platform == "win32":
+            pytest.skip("spawns a shebang script")
+
+        fake_cli = tmp_path / "fake_cli.py"
+        fake_cli.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if '-v' in sys.argv or '--version' in sys.argv:\n"
+            "    print('2.1.347 (Claude Code)')\n"
+            "    sys.exit(0)\n"
+            "sys.stderr.buffer.write(b'warn \\xff\\xfe bad bytes\\n')\n"
+            "sys.stderr.buffer.write(b'line after bad bytes\\n')\n"
+            "sys.stderr.buffer.write((b'x' * 1024 + b'\\n') * 250)\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.stdout.write(json.dumps({'type': 'result', 'subtype': 'success', "
+            "'is_error': False, 'duration_ms': 1, 'duration_api_ms': 1, "
+            "'num_turns': 1, 'session_id': 's1'}) + '\\n')\n"
+            "sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+
+        async def _test() -> None:
+            received: list[str] = []
+            transport = SubprocessCLITransport(
+                prompt="hi",
+                options=ClaudeAgentOptions(
+                    cli_path=str(fake_cli), stderr=received.append
+                ),
+            )
+            await transport.connect()
+            try:
+                with anyio.fail_after(10):
+                    messages = [msg async for msg in transport.read_messages()]
+            finally:
+                await transport.close()
+
+            assert len(messages) == 1
+            assert messages[0]["type"] == "result"
+            assert len(received) == 252
+            assert received[0] == "warn \ufffd\ufffd bad bytes"
+            assert received[1] == "line after bad bytes"
+
+        anyio.run(_test)
+
+    def test_stdout_invalid_utf8_is_replaced_without_crashing(
+        self, tmp_path: Path
+    ) -> None:
+        """Invalid UTF-8 bytes on stdout should be replaced rather than raising
+        ``UnicodeDecodeError`` out of ``read_messages``."""
+        if sys.platform == "win32":
+            pytest.skip("spawns a shebang script")
+
+        fake_cli = tmp_path / "fake_cli_stdout.py"
+        fake_cli.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if '-v' in sys.argv or '--version' in sys.argv:\n"
+            "    print('2.1.347 (Claude Code)')\n"
+            "    sys.exit(0)\n"
+            "payload = json.dumps({'type': 'result', 'subtype': 'success', "
+            "'result': 'ok __BAD__', 'is_error': False, 'duration_ms': 1, "
+            "'duration_api_ms': 1, 'num_turns': 1, 'session_id': 's1'}).encode('utf-8')\n"
+            "sys.stdout.buffer.write(payload.replace(b'__BAD__', b'\\xff\\xfe') + b'\\n')\n"
+            "sys.stdout.buffer.flush()\n",
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+
+        async def _test() -> None:
+            transport = SubprocessCLITransport(
+                prompt="hi",
+                options=ClaudeAgentOptions(cli_path=str(fake_cli)),
+            )
+            await transport.connect()
+            try:
+                with anyio.fail_after(10):
+                    messages = [msg async for msg in transport.read_messages()]
+            finally:
+                await transport.close()
+
+            assert len(messages) == 1
+            assert messages[0]["result"] == "ok \ufffd\ufffd"
+
+        anyio.run(_test)
+
+    def test_stderr_stream_read_failure_logs_warning(self) -> None:
+        """Unexpected failures in ``_handle_stderr`` should log at WARNING so a
+        stopped reader is visible rather than silently suppressed at DEBUG."""
+
+        async def _test() -> None:
+            transport = SubprocessCLITransport(
+                prompt="x", options=ClaudeAgentOptions(stderr=lambda _line: None)
+            )
+
+            async def failing_iter() -> AsyncIterator[str]:
+                raise RuntimeError("boom")
+                yield ""
+
+            transport._stderr_stream = failing_iter()  # type: ignore[assignment]
+            with patch(
+                "claude_agent_sdk._internal.transport.subprocess_cli.logger"
+            ) as mock_logger:
+                await transport._handle_stderr()
+
+            mock_logger.warning.assert_called_once()
+            args, kwargs = mock_logger.warning.call_args
+            assert "stderr stream read failed" in args[0]
+            assert kwargs.get("exc_info") is True
 
         anyio.run(_test)
 

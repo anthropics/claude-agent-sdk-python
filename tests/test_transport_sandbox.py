@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY
@@ -429,6 +430,146 @@ class TestSandboxAllowRead:
             {"filesystem": {"denyRead": ["~/p"], "allowRead": ["~/p/a"]}},
         )
         assert result["filesystem"]["allowRead"] == ["~/p/a"]
+
+    def test_windows_env_var_in_deny_read_drops_matching_allow_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("platform.system", lambda: "Windows")
+        result = settings_arg(
+            settings=json.dumps(
+                {"sandbox": {"filesystem": {"allowRead": ["/srv/alice/.ssh/id_rsa"]}}}
+            ),
+            sandbox={"filesystem": {"denyRead": ["%USERPROFILE%/.ssh"]}},
+            env={"userprofile": "/srv/alice"},
+        )
+        assert result["sandbox"]["filesystem"]["allowRead"] == []
+
+    def test_windows_env_var_in_allow_read_respects_deny_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("platform.system", lambda: "Windows")
+        monkeypatch.delenv("UNSET_SANDBOX_VAR", raising=False)
+        result = settings_arg(
+            settings=json.dumps(
+                {
+                    "sandbox": {
+                        "filesystem": {
+                            "allowRead": [
+                                "%APPDATA%/public",
+                                "%USERPROFILE%/.ssh/id_rsa",
+                                "%UNSET_SANDBOX_VAR%/public",
+                            ]
+                        }
+                    }
+                }
+            ),
+            sandbox={"filesystem": {"denyRead": ["/srv/alice/.ssh"]}},
+            env={
+                "APPDATA": "/srv/alice/appdata",
+                "USERPROFILE": "/srv/alice",
+            },
+        )
+        assert result["sandbox"]["filesystem"]["allowRead"] == ["%APPDATA%/public"]
+
+    def test_env_var_expansion_is_gated_to_windows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("platform.system", lambda: "Linux")
+        result = settings_arg(
+            settings=json.dumps(
+                {"sandbox": {"filesystem": {"allowRead": ["/srv/alice/.ssh/id_rsa"]}}}
+            ),
+            sandbox={"filesystem": {"denyRead": ["%USERPROFILE%/.ssh"]}},
+            env={"USERPROFILE": "/srv/alice"},
+        )
+        assert result["sandbox"]["filesystem"]["allowRead"] == [
+            "/srv/alice/.ssh/id_rsa"
+        ]
+
+    def test_windows_mixed_case_userprofile_drives_tilde_expansion(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("platform.system", lambda: "Windows")
+        result = settings_arg(
+            settings=json.dumps(
+                {"sandbox": {"filesystem": {"allowRead": ["/srv/alice/.ssh/id_rsa"]}}}
+            ),
+            sandbox={"filesystem": {"denyRead": ["~/.ssh"]}},
+            env={"UserProfile": "/srv/alice"},
+        )
+        assert result["sandbox"]["filesystem"]["allowRead"] == []
+
+    def test_windows_env_var_falls_back_to_environ_and_options_overrides(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("platform.system", lambda: "Windows")
+        monkeypatch.setenv("SANDBOX_BASE", "/srv/from_environ")
+        monkeypatch.setenv("USERPROFILE", "/srv/old_home")
+        result = settings_arg(
+            settings=json.dumps(
+                {
+                    "sandbox": {
+                        "filesystem": {
+                            "allowRead": [
+                                "%sandbox_base%/public",
+                                "%USERPROFILE%/.ssh/id_rsa",
+                            ]
+                        }
+                    }
+                }
+            ),
+            sandbox={"filesystem": {"denyRead": ["/srv/new_home/.ssh"]}},
+            env={"userprofile": "/srv/new_home"},
+        )
+        assert result["sandbox"]["filesystem"]["allowRead"] == ["%sandbox_base%/public"]
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="Windows drive-root Path semantics"
+    )
+    @pytest.mark.parametrize(
+        ("deny", "allow", "env", "kept"),
+        [
+            (
+                r"%USERPROFILE%\.ssh",
+                r"C:\Users\alice\.ssh\id_rsa",
+                {"UserProfile": r"C:\Users\alice"},
+                False,
+            ),
+            (
+                r"%ProgramFiles(x86)%\Secret",
+                r"C:\Program Files (x86)\Secret\key.txt",
+                {"ProgramFiles(x86)": r"C:\Program Files (x86)"},
+                False,
+            ),
+            (
+                r"C:\Users\alice\.ssh",
+                r"%APPDATA%\public",
+                {"APPDATA": r"C:\Users\alice\AppData\Roaming"},
+                True,
+            ),
+            (
+                r"C:\Users\alice\.ssh",
+                r"%USERPROFILE%\.ssh\id_rsa",
+                {"USERPROFILE": r"C:\Users\alice"},
+                False,
+            ),
+            (
+                r"~\.ssh",
+                r"C:\Users\alice\.ssh\id_rsa",
+                {"UserProfile": r"C:\Users\alice"},
+                False,
+            ),
+        ],
+    )
+    def test_windows_backslash_env_var_deny_wins(
+        self, deny: str, allow: str, env: dict[str, str], kept: bool
+    ):
+        result = settings_arg(
+            settings=json.dumps({"sandbox": {"filesystem": {"allowRead": [allow]}}}),
+            sandbox={"filesystem": {"denyRead": [deny]}},
+            env=env,
+        )
+        assert result["sandbox"]["filesystem"]["allowRead"] == ([allow] if kept else [])
 
 
 class TestSandboxProxyPorts:

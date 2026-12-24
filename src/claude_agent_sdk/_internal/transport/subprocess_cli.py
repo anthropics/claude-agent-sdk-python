@@ -9,7 +9,7 @@ import platform
 import re
 import shutil
 import signal
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from contextlib import suppress
 from pathlib import Path, PurePath
 from subprocess import PIPE
@@ -154,11 +154,29 @@ def _merge_sandbox_block(
     return merged
 
 
-def _comparable_path(path: str, home: str) -> str:
+_WINDOWS_ENV_VAR_RE = re.compile(r"%([^%\\/\r\n]+)%")
+
+
+def _windows_case_folded_env(options_env: Mapping[str, str]) -> dict[str, str]:
+    """Merge process and option env vars with uppercase keys for Windows lookup."""
+    merged = {key.upper(): value for key, value in os.environ.items()}
+    merged.update({key.upper(): value for key, value in options_env.items()})
+    return merged
+
+
+def _comparable_path(
+    path: str, home: str, windows_env: Mapping[str, str] | None = None
+) -> str:
     """Make a sandbox path normal and lowercase, without ``~`` or a last ``/**``."""
-    path = re.sub(r"^~(?=$|[\\/])", lambda _: home, path.strip())
-    path = os.path.normpath(re.sub(r"[\\/]\*\*$", "/", path))
-    return re.sub(r"^//+", "/", path).lower()
+    stripped = path.strip()
+    if windows_env is not None:
+        stripped = _WINDOWS_ENV_VAR_RE.sub(
+            lambda match: windows_env.get(match.group(1).upper(), match.group(0)),
+            stripped,
+        )
+    expanded = re.sub(r"^~(?=$|[\\/])", lambda _: home, stripped)
+    normalized = os.path.normpath(re.sub(r"[\\/]\*\*$", "/", expanded))
+    return re.sub(r"^//+", "/", normalized).lower()
 
 
 def _reopens_any(allowed: str, denied_paths: list[str]) -> bool:
@@ -178,12 +196,16 @@ def _reopens_any(allowed: str, denied_paths: list[str]) -> bool:
 
 
 def _merge_sandbox_settings(
-    base: Any, sandbox: dict[str, Any], home: str
+    base: Any,
+    sandbox: dict[str, Any],
+    home: str,
+    windows_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Combine the settings' ``sandbox`` block with the sandbox option.
 
     ``sandbox`` is the caller's dict and is not changed; ``base`` was parsed
-    for this call, so it may be changed. ``home`` is what ``~`` stands for.
+    for this call, so it may be changed. ``home`` is what ``~`` stands for,
+    and ``windows_env`` holds uppercase-keyed variables for ``%VAR%`` paths.
     """
     option = _without_none(sandbox)
     merged = _merge_sandbox_block(base, option)
@@ -220,14 +242,28 @@ def _merge_sandbox_settings(
             and isinstance(deny_read, list)
             and isinstance(allow_read, list)
         ):
-            denied_paths = [
-                _comparable_path(p, home) for p in deny_read if isinstance(p, str)
-            ]
+            denied_paths: list[str] = []
+            seen_denied: set[str] = set()
+            for entry in deny_read:
+                if not isinstance(entry, str):
+                    continue
+                candidates: tuple[str, ...] = (_comparable_path(entry, home),)
+                if windows_env is not None:
+                    candidates = (
+                        *candidates,
+                        _comparable_path(entry, home, windows_env),
+                    )
+                for candidate in candidates:
+                    if candidate not in seen_denied:
+                        seen_denied.add(candidate)
+                        denied_paths.append(candidate)
             merged_filesystem["allowRead"] = [
                 entry
                 for entry in allow_read
                 if not isinstance(entry, str)
-                or not _reopens_any(_comparable_path(entry, home), denied_paths)
+                or not _reopens_any(
+                    _comparable_path(entry, home, windows_env), denied_paths
+                )
             ]
 
     option_network = option.get("network")
@@ -320,7 +356,11 @@ def _make_paths_absolute(settings: dict[str, Any], folder: Path, sandbox: Any) -
             return path
         stripped = path.strip()
         # Claude Code expands a leading ~, and on Windows variables like %APPDATA%.
-        expanded = r"~($|[\\/])|%\w+%" if platform.system() == "Windows" else "~($|/)"
+        expanded = (
+            rf"~($|[\\/])|{_WINDOWS_ENV_VAR_RE.pattern}"
+            if platform.system() == "Windows"
+            else "~($|/)"
+        )
         if Path(stripped).anchor or re.match(expanded, stripped):
             return path
         return f"{folder}{os.sep}{stripped}"
@@ -862,14 +902,21 @@ class SubprocessCLITransport(Transport):
                 if settings_file is not None:
                     _make_paths_absolute(parsed, settings_file.parent, sandbox)
                 settings_obj = parsed
-            home_variable = "USERPROFILE" if os.name == "nt" else "HOME"
+            is_windows = platform.system() == "Windows"
+            windows_env = (
+                _windows_case_folded_env(self._options.env) if is_windows else None
+            )
+            home_value = (
+                windows_env.get("USERPROFILE")
+                if windows_env is not None
+                else self._options.env.get("HOME")
+            )
             settings_obj["sandbox"] = _merge_sandbox_settings(
                 settings_obj.get("sandbox"),
                 cast(dict[str, Any], sandbox),
                 # Unlike Path.home(), expanduser doesn't raise without a home folder.
-                os.fsdecode(
-                    self._options.env.get(home_variable) or os.path.expanduser("~")  # noqa: PTH111
-                ),
+                os.fsdecode(home_value or os.path.expanduser("~")),  # noqa: PTH111
+                windows_env=windows_env,
             )
             if settings_file is not None:
                 _protect_settings_file(settings_obj, settings_file, self._options)

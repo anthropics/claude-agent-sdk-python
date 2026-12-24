@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -168,9 +169,49 @@ class TestRelativePaths:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         monkeypatch.setattr("platform.system", lambda: "Windows")
-        paths = [r"%USERPROFILE%\.ssh", r"~\a"]
+        paths = [r"%USERPROFILE%\.ssh", r"%ProgramFiles(x86)%\Vendor\app", r"~\a"]
         sent = sent_settings(tmp_path, {"sandbox": {"filesystem": {"denyRead": paths}}})
         assert sent["sandbox"]["filesystem"]["denyRead"] == paths
+
+    def test_percent_with_separator_is_not_treated_as_windows_env_var(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("platform.system", lambda: "Windows")
+        sent = sent_settings(
+            tmp_path,
+            {"sandbox": {"filesystem": {"denyRead": [r"%50\foo%20"]}}},
+        )
+        assert sent["sandbox"]["filesystem"]["denyRead"] == [
+            f"{tmp_path}{os.sep}%50\\foo%20"
+        ]
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="Windows drive-root Path semantics"
+    )
+    def test_settings_file_env_var_allow_read_filtered_by_sandbox_deny_read(
+        self, tmp_path: Path
+    ):
+        sent = sent_settings(
+            tmp_path,
+            {
+                "sandbox": {
+                    "filesystem": {
+                        "allowRead": [
+                            r"%ProgramFiles(x86)%\Vendor\app",
+                            r"%USERPROFILE%\.ssh\id_rsa",
+                        ]
+                    }
+                }
+            },
+            sandbox={"filesystem": {"denyRead": [r"%userprofile%\.ssh"]}},
+            env={
+                "ProgramFiles(x86)": r"C:\Program Files (x86)",
+                "USERPROFILE": r"C:\Users\alice",
+            },
+        )
+        assert sent["sandbox"]["filesystem"]["allowRead"] == [
+            r"%ProgramFiles(x86)%\Vendor\app"
+        ]
 
     def test_paths_in_the_sandbox_option_are_kept(self, tmp_path: Path):
         sent = sent_settings(tmp_path, {}, {"filesystem": {"denyRead": ["a"]}})

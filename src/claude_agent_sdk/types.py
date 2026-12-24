@@ -3258,6 +3258,11 @@ class SDKControlStopTaskRequest(TypedDict):
     task_id: str
 
 
+class SDKControlBackgroundTasksRequest(TypedDict):
+    subtype: Literal["background_tasks"]
+    tool_use_id: NotRequired[str]
+
+
 class SDKControlRequest(TypedDict):
     type: Literal["control_request"]
     request_id: str
@@ -3272,6 +3277,7 @@ class SDKControlRequest(TypedDict):
         | SDKControlMcpReconnectRequest
         | SDKControlMcpToggleRequest
         | SDKControlStopTaskRequest
+        | SDKControlBackgroundTasksRequest
     )
 
 

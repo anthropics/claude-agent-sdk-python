@@ -514,6 +514,47 @@ class ClaudeSDKClient:
             raise CLIConnectionError("Not connected. Call connect() first.")
         await self._query.stop_task(task_id)
 
+    async def background_tasks(self, tool_use_id: str | None = None) -> bool:
+        """Move running foreground tasks to the background (only works with streaming mode).
+
+        Applies to Bash commands and subagents that Claude is waiting for, like
+        pressing Ctrl+B in the terminal. Each blocked tool call returns at once
+        with a result saying that it runs in the background, and Claude's turn
+        continues. The task keeps running, and a `TaskNotificationMessage`
+        reports when it settles.
+
+        A task can be moved once its `TaskStartedMessage` has arrived. A call
+        made earlier, such as right after the `ToolUseBlock`, may not find it.
+
+        Args:
+            tool_use_id: The `id` of the `ToolUseBlock` that started the task,
+                to move only that task. If omitted, moves every foreground task.
+
+        Returns:
+            `False` if `tool_use_id` was given and matched no foreground task,
+            otherwise `True`. Without `tool_use_id`, `True` does not tell
+            whether there was a task to move.
+
+        Raises:
+            Exception: If background tasks are disabled for the session
+                (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`). Nothing is moved.
+
+        Example:
+            ```python
+            async with ClaudeSDKClient() as client:
+                await client.query("Run the full test suite")
+
+                async for message in client.receive_response():
+                    if isinstance(message, TaskStartedMessage):
+                        # Claude carries on without waiting for the command
+                        await client.background_tasks(message.tool_use_id)
+            ```
+        """
+        if not self._query:
+            raise CLIConnectionError("Not connected. Call connect() first.")
+        backgrounded: bool = await self._query.background_tasks(tool_use_id)
+        return backgrounded
+
     async def get_mcp_status(self) -> McpStatusResponse:
         """Get current MCP server connection status (only works with streaming mode).
 

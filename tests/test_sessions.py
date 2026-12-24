@@ -20,6 +20,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk._internal.sessions import (
     _build_conversation_chain,
+    _build_subagent_chain,
     _extract_first_prompt_from_head,
     _extract_json_string_field,
     _extract_last_json_string_field,
@@ -1507,6 +1508,59 @@ class TestBuildConversationChain:
             "no-message",
             "odd",
             "odd-result",
+        ]
+
+
+class TestBuildSubagentChain:
+    """Unit tests for the _build_subagent_chain helper.
+
+    A subagent transcript is simpler than a main session's (no compaction,
+    no sidechains), but the CLI still writes a turn's parallel tool calls
+    the same forked way for either, so this needs the same
+    _recover_orphaned_parallel_tool_results step _build_conversation_chain
+    already has.
+    """
+
+    def test_empty_input(self):
+        assert _build_subagent_chain([]) == []
+
+    def test_single_entry(self):
+        entry = {"type": "user", "uuid": "a", "parentUuid": None}
+        result = _build_subagent_chain([entry])
+        assert result == [entry]
+
+    def test_linear_chain(self):
+        entries = [
+            {"type": "user", "uuid": "a", "parentUuid": None},
+            {"type": "assistant", "uuid": "b", "parentUuid": "a"},
+            {"type": "user", "uuid": "c", "parentUuid": "b"},
+        ]
+        result = _build_subagent_chain(entries)
+        assert [e["uuid"] for e in result] == ["a", "b", "c"]
+
+    def test_recovers_sibling_calls_dropped_by_the_walk(self):
+        """Same scenario as TestBuildConversationChain's test of the same
+        name: a result's parentUuid is its own call's assistant entry, so
+        walking back from the first-answered call's result skips the later
+        calls. Before this fix, _build_subagent_chain had no recovery step
+        and returned only ["prompt", "call-0", "result-0", "answer"]."""
+        calls, results = _parallel_tool_turn("s", "prompt", 3, [1, 2, 0])
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            *results,
+            {"type": "assistant", "uuid": "answer", "parentUuid": "result-0"},
+        ]
+        result = _build_subagent_chain(entries)
+        assert [e["uuid"] for e in result] == [
+            "prompt",
+            "call-0",
+            "call-1",
+            "call-2",
+            "result-1",
+            "result-2",
+            "result-0",
+            "answer",
         ]
 
 

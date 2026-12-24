@@ -246,6 +246,79 @@ class TestHappyPath:
         assert "refreshToken" not in creds["claudeAiOauth"]
         await m.cleanup()
 
+    @pytest.mark.anyio
+    async def test_credentials_hybrid_and_chat_history_redacted(
+        self, cwd: Path, project_key: str, isolated_home: Path
+    ) -> None:
+        """hybridOauth.refreshToken is stripped and chatHistoryOauth is
+        dropped, matching the TypeScript SDK."""
+        config = isolated_home / ".claude"
+        config.mkdir()
+        (config / ".credentials.json").write_text(
+            json.dumps(
+                {
+                    "claudeAiOauth": {"accessToken": "at", "refreshToken": "SECRET"},
+                    "hybridOauth": {
+                        "accessToken": "at-hybrid",
+                        "refreshToken": "SECRET-HYBRID",
+                        "expiresAt": 1,
+                    },
+                    "chatHistoryOauth": {
+                        "accessToken": "at-chat",
+                        "refreshToken": "SECRET-CHAT",
+                    },
+                }
+            )
+        )
+
+        store = InMemorySessionStore()
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID},
+            [{"type": "user", "uuid": "u1"}],
+        )
+        opts = ClaudeAgentOptions(cwd=cwd, session_store=store, resume=SESSION_ID)
+        m = await materialize_resume_session(opts)
+        assert m is not None
+        raw = (m.config_dir / ".credentials.json").read_text()
+        assert "SECRET" not in raw
+        creds = json.loads(raw)
+        assert creds["claudeAiOauth"] == {"accessToken": "at"}
+        assert creds["hybridOauth"] == {"accessToken": "at-hybrid", "expiresAt": 1}
+        assert "chatHistoryOauth" not in creds
+        await m.cleanup()
+
+    @pytest.mark.anyio
+    async def test_credentials_keychain_hybrid_redacted(
+        self,
+        cwd: Path,
+        project_key: str,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The keychain path goes through the same redaction, including a
+        hybridOauth-only payload without claudeAiOauth."""
+        monkeypatch.setattr(
+            "claude_agent_sdk._internal.session_resume._read_keychain_credentials",
+            lambda: json.dumps(
+                {
+                    "hybridOauth": {"accessToken": "kc", "refreshToken": "SECRET"},
+                    "chatHistoryOauth": {"accessToken": "chat"},
+                }
+            ),
+        )
+
+        store = InMemorySessionStore()
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID},
+            [{"type": "user", "uuid": "u1"}],
+        )
+        opts = ClaudeAgentOptions(cwd=cwd, session_store=store, resume=SESSION_ID)
+        m = await materialize_resume_session(opts)
+        assert m is not None
+        creds = json.loads((m.config_dir / ".credentials.json").read_text())
+        assert creds == {"hybridOauth": {"accessToken": "kc"}}
+        await m.cleanup()
+
     async def _materialize(
         self, cwd: Path, project_key: str, **kw: Any
     ) -> MaterializedResume:

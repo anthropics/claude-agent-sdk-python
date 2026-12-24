@@ -42,6 +42,24 @@ class TestInMemorySessionStore:
         await run_session_store_conformance(make)
 
     @pytest.mark.anyio
+    async def test_append_empty_entries_is_noop(self) -> None:
+        """Appending an empty list must not create a phantom session."""
+        store = InMemorySessionStore()
+        key = {"project_key": "proj", "session_id": "never-written"}
+
+        await store.append(key, [])
+
+        assert await store.load(key) is None
+        assert await store.list_sessions("proj") == []
+        assert store.size == 0
+        assert await store.list_session_summaries("proj") == []
+
+        # A real append after the empty no-op still works normally.
+        await store.append(key, [{"n": 1}])
+        assert await store.load(key) == [{"n": 1}]
+        assert store.size == 1
+
+    @pytest.mark.anyio
     async def test_skip_optional_suppresses_contracts(self) -> None:
         """A store implementing only required methods passes when optionals are skipped."""
 

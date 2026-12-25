@@ -20,7 +20,11 @@ from ..types import (
     SessionStoreEntry,
     SessionSummaryEntry,
 )
-from .sessions import _COMMAND_NAME_RE, _SKIP_FIRST_PROMPT_PATTERN
+from .sessions import (
+    _BASH_INPUT_RE,
+    _COMMAND_NAME_RE,
+    _SKIP_FIRST_PROMPT_PATTERN,
+)
 
 __all__ = ["fold_session_summary", "summary_entry_to_sdk_info"]
 
@@ -100,6 +104,11 @@ def _fold_first_prompt(data: dict[str, Any], entry: dict[str, Any]) -> None:
             if not data.get("command_fallback"):
                 data["command_fallback"] = cmd_match.group(1)
             continue
+        bash_match = _BASH_INPUT_RE.search(result)
+        if bash_match:
+            data["first_prompt"] = f"! {bash_match.group(1).strip()}"
+            data["first_prompt_locked"] = True
+            return
         if _SKIP_FIRST_PROMPT_PATTERN.match(result):
             continue
         if len(result) > 200:

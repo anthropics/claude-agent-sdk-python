@@ -57,6 +57,9 @@ _SKIP_FIRST_PROMPT_PATTERN = re.compile(
 
 _COMMAND_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>")
 
+# A prompt run as a shell command (`!cmd`), shown as "! cmd" like Claude Code does.
+_BASH_INPUT_RE = re.compile(r"<bash-input>([\s\S]*?)</bash-input>")
+
 _SANITIZE_RE = re.compile(r"[^a-zA-Z0-9]")
 
 
@@ -391,6 +394,10 @@ def _extract_first_prompt_from_head(head: str) -> str:
                 if not command_fallback:
                     command_fallback = cmd_match.group(1)
                 continue
+
+            bash_match = _BASH_INPUT_RE.search(result)
+            if bash_match:
+                return f"! {bash_match.group(1).strip()}"
 
             if _SKIP_FIRST_PROMPT_PATTERN.match(result):
                 continue

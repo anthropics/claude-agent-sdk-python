@@ -239,6 +239,19 @@ class TestHelpers:
         )
         assert _extract_first_prompt_from_head(head) == "/help"
 
+    def test_extract_first_prompt_bash_input(self):
+        """A session started with `!cmd` shows the command, not the markup."""
+        head = (
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {"content": "<bash-input>git status</bash-input>"},
+                }
+            )
+            + "\n"
+        )
+        assert _extract_first_prompt_from_head(head) == "! git status"
+
     def test_extract_first_prompt_empty(self):
         assert _extract_first_prompt_from_head("") == ""
         assert _extract_first_prompt_from_head('{"type":"assistant"}\n') == ""

@@ -8,6 +8,7 @@ verify that both the string prompt and AsyncIterable prompt paths defer
 closing stdin until the CLI's run is over.
 """
 
+import asyncio
 import json
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -1768,14 +1769,26 @@ class TestCanUseToolKeepsStdinOpen:
         assert [type(m) for m in messages] == [AssistantMessage, ResultMessage]
         assert state["ended"] is True
 
-    def test_prompt_iterable_that_raises_after_a_message_still_closes_stdin(self):
+    @staticmethod
+    async def _fail_prompt(cancelled: bool) -> None:
+        if cancelled:
+            # A cancelled upstream producer, not cancellation of query() itself.
+            future = asyncio.get_running_loop().create_future()
+            future.cancel()
+            await future
+        raise RuntimeError("caller's generator blew up")
+
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_prompt_iterable_that_raises_after_a_message_still_closes_stdin(
+        self, cancelled: bool
+    ):
         """If the caller's prompt iterable fails after sending a message, the
         turn already sent still completes (permission round-trip included)
         and stdin is closed afterwards instead of being left open forever."""
 
         async def prompt_stream():
             yield {"type": "user", "message": {"role": "user", "content": "write it"}}
-            raise RuntimeError("caller's generator blew up")
+            await self._fail_prompt(cancelled)
 
         messages, state = self._run_query(prompt_stream)
 
@@ -1783,7 +1796,10 @@ class TestCanUseToolKeepsStdinOpen:
         assert [type(m) for m in messages] == [AssistantMessage, ResultMessage]
         assert state["ended"] is True
 
-    def test_prompt_iterable_that_raises_immediately_closes_stdin(self):
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_prompt_iterable_that_raises_immediately_closes_stdin(
+        self, cancelled: bool
+    ):
         """Nothing was sent, so no result can release the hold: stdin must be
         closed right away or the CLI (and the consumer) would wait forever."""
 
@@ -1805,7 +1821,7 @@ class TestCanUseToolKeepsStdinOpen:
             transport.read_messages = read_messages
 
             async def prompt_stream():
-                raise RuntimeError("caller's generator blew up")
+                await self._fail_prompt(cancelled)
                 yield  # pragma: no cover
 
             async def allow_all(tool_name, tool_input, context):
@@ -1831,6 +1847,40 @@ class TestCanUseToolKeepsStdinOpen:
                     ]
             assert messages == []
             assert ended.is_set()
+
+        anyio.run(_test)
+
+    def test_cancelled_consumer_leaves_teardown_to_close(self):
+        async def _test():
+            started = asyncio.Event()
+            transport = _make_mock_transport(messages=[])
+
+            async def prompt_stream():
+                started.set()
+                await asyncio.Event().wait()
+                yield  # pragma: no cover
+
+            async def read_messages():
+                await asyncio.Event().wait()
+                yield  # pragma: no cover
+
+            transport.read_messages = read_messages
+
+            async def consume():
+                async for _ in query(prompt=prompt_stream(), transport=transport):
+                    pass
+
+            with patch(
+                "claude_agent_sdk._internal.query.Query.initialize", AsyncMock()
+            ):
+                with anyio.fail_after(5):
+                    task = asyncio.create_task(consume())
+                    await started.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            transport.close.assert_awaited_once()
+            transport.end_input.assert_not_awaited()
 
         anyio.run(_test)
 

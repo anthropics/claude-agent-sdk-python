@@ -266,6 +266,8 @@ from claude_agent_sdk import (
     ProcessError,        # Process failed
     ResultError,         # Run ended with an error result (subclass of ProcessError)
     CLIJSONDecodeError,  # JSON parsing issues
+    ControlRequestError, # The CLI refused a client call such as set_model()
+    ControlRequestTimeoutError,  # The CLI did not answer such a call in time
 )
 
 try:

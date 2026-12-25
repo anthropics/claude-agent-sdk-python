@@ -132,3 +132,28 @@ class MessageParseError(ClaudeSDKError):
     def __init__(self, message: str, data: dict[str, Any] | None = None):
         self.data = data
         super().__init__(message)
+
+
+class ControlRequestError(ClaudeSDKError):
+    """Raised when the CLI answers a control request with an error.
+
+    Control requests are what :class:`ClaudeSDKClient` methods such as
+    ``set_model()``, ``set_permission_mode()``, ``interrupt()``,
+    ``toggle_mcp_server()`` and ``get_context_usage()`` send to the CLI. The
+    message is the CLI's error text, unchanged.
+
+    Attributes:
+        request_subtype: The subtype of the control request that failed
+            (for example ``"set_model"`` or ``"mcp_toggle"``), if known.
+    """
+
+    def __init__(self, message: str, request_subtype: str | None = None):
+        # `request_subtype` is optional so the default exception
+        # reconstruction protocol (``type(e)(*e.args)``, used by pickle/copy)
+        # still works; the attribute is restored from ``__dict__`` afterwards.
+        self.request_subtype = request_subtype
+        super().__init__(message)
+
+
+class ControlRequestTimeoutError(ControlRequestError):
+    """Raised when the CLI does not answer a control request in time."""

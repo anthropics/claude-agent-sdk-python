@@ -1889,21 +1889,26 @@ async def _derive_infos_via_load(
     that row to an empty summary instead of failing the whole list. Sidechain
     and no-summary sessions are dropped.
     """
-    limiter = anyio.CapacityLimiter(_STORE_LIST_LOAD_CONCURRENCY)
+    # Each worker claims the next row before awaiting. This bounds the number
+    # of tasks as well as the number of loads, even for very large listings.
+    pending = enumerate(listing)
     settled: list[str | None | Exception] = [None] * len(listing)
 
-    async def _bounded_load(i: int, sid: str) -> None:
-        async with limiter:
+    async def _worker() -> None:
+        for i, entry in pending:
+            sid = entry["session_id"]
             try:
                 settled[i] = await _load_store_entries_as_jsonl(
                     session_store, sid, directory
                 )
             except Exception as e:  # noqa: BLE001 - adapter is user code
                 settled[i] = e
+            # An in-memory adapter may return without a checkpoint.
+            await anyio.lowlevel.checkpoint()
 
     async with anyio.create_task_group() as tg:
-        for i, e in enumerate(listing):
-            tg.start_soon(_bounded_load, i, e["session_id"])
+        for _ in range(min(len(listing), _STORE_LIST_LOAD_CONCURRENCY)):
+            tg.start_soon(_worker)
 
     results: list[SDKSessionInfo] = []
     for entry, outcome in zip(listing, settled, strict=True):
@@ -1972,6 +1977,11 @@ async def list_sessions_from_store(
         falls back to one ``store.load()`` per session (bounded at 16
         concurrent), which on remote backends with many or large sessions
         can be expensive (e.g., S3 egress, Postgres large-row reads).
+
+        Load tasks are reused across sessions during listing and gap-fill.
+        Adapters should scope per-load state to the call and clean it up,
+        rather than rely on a fresh task or isolated context variables for
+        each session.
 
         Gap-fill requires ``list_sessions``: if the store implements
         ``list_session_summaries`` but not ``list_sessions``, sessions

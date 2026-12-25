@@ -431,6 +431,61 @@ class TestSandboxAllowRead:
         assert result["filesystem"]["allowRead"] == ["~/p/a"]
 
 
+class TestSandboxOptionRelativePaths:
+    """Claude Code would resolve these from a temporary folder, not from cwd."""
+
+    @pytest.mark.parametrize(
+        "key", ["allowRead", "allowWrite", "denyRead", "denyWrite"]
+    )
+    @pytest.mark.parametrize("path", ["a", "./a", "../a", "a/**", "~a"])
+    def test_starts_from_cwd(self, tmp_path: Path, key: str, path: str):
+        sent = settings_arg(cwd=tmp_path, sandbox={"filesystem": {key: [path]}})
+        entry = Path(sent["sandbox"]["filesystem"][key][0])
+        assert entry == tmp_path.resolve() / path
+
+    def test_credentials_file_starts_from_cwd(self, tmp_path: Path):
+        files = [{"path": ".env", "mode": "deny"}, {"path": "~/a", "mode": "deny"}]
+        sent = settings_arg(cwd=tmp_path, sandbox={"credentials": {"files": files}})
+        assert sent["sandbox"]["credentials"]["files"] == [
+            {"path": str(tmp_path.resolve() / ".env"), "mode": "deny"},
+            {"path": "~/a", "mode": "deny"},
+        ]
+
+    def test_starts_from_process_folder_without_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        sent = settings_arg(sandbox={"filesystem": {"denyRead": ("a",)}})
+        assert sent["sandbox"]["filesystem"]["denyRead"] == [
+            str(tmp_path.resolve() / "a")
+        ]
+
+    def test_other_paths_are_kept(self, tmp_path: Path):
+        paths = ["/a", "//a", "~", "~/a", str(tmp_path)]
+        sent = settings_arg(cwd=tmp_path, sandbox={"filesystem": {"denyRead": paths}})
+        assert sent["sandbox"]["filesystem"]["denyRead"] == paths
+
+    def test_caller_option_is_not_changed(self, tmp_path: Path):
+        option: SandboxSettings = {
+            "filesystem": {"denyRead": ["a"]},
+            "credentials": {"files": [{"path": "b", "mode": "deny"}]},
+        }
+        before = copy.deepcopy(option)
+        settings_arg(cwd=tmp_path, sandbox=option)
+        assert option == before
+
+    def test_relative_deny_drops_an_allow_inside_it(self, tmp_path: Path):
+        inside = str(tmp_path.resolve() / "a" / "b")
+        sent = settings_arg(
+            cwd=tmp_path,
+            settings=json.dumps(
+                {"sandbox": {"filesystem": {"allowRead": [inside, "/c"]}}}
+            ),
+            sandbox={"filesystem": {"denyRead": ["a"]}},
+        )
+        assert sent["sandbox"]["filesystem"]["allowRead"] == ["/c"]
+
+
 class TestSandboxProxyPorts:
     INLINE = {"network": {"httpProxyPort": 8080, "socksProxyPort": 1080}}
 

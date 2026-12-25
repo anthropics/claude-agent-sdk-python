@@ -305,6 +305,37 @@ def _list_at(node: Any, *keys: str) -> list[Any]:
     return node if isinstance(node, list) else []
 
 
+def _absolute_sandbox_path(path: Any, folder: Path) -> Any:
+    """Start a relative sandbox path from ``folder``. Other values are returned as is."""
+    if not isinstance(path, str):
+        return path
+    stripped = path.strip()
+    # Claude Code expands a leading ~, and on Windows variables like %APPDATA%.
+    expanded = r"~($|[\\/])|%\w+%" if platform.system() == "Windows" else "~($|/)"
+    if Path(stripped).anchor or re.match(expanded, stripped):
+        return path
+    return f"{folder}{os.sep}{stripped}"
+
+
+def _make_credential_paths_absolute(sandbox: Any, folder: Path) -> None:
+    """Rewrite, in place, the relative ``credentials.files`` paths."""
+    for entry in _list_at(sandbox, "credentials", "files"):
+        if isinstance(entry, dict) and "path" in entry:
+            entry["path"] = _absolute_sandbox_path(entry["path"], folder)
+
+
+def _make_option_paths_absolute(sandbox: dict[str, Any], folder: Path) -> None:
+    """Rewrite, in place, the sandbox option's paths that are relative to ``folder``.
+
+    Sent as they are, Claude Code would resolve them from a temporary folder, so
+    a denied path would stay open without any warning.
+    """
+    for key in ("allowRead", "allowWrite", "denyRead", "denyWrite"):
+        entries = _list_at(sandbox, "filesystem", key)
+        entries[:] = [_absolute_sandbox_path(entry, folder) for entry in entries]
+    _make_credential_paths_absolute(sandbox, folder)
+
+
 def _make_paths_absolute(settings: dict[str, Any], folder: Path, sandbox: Any) -> None:
     """Rewrite, in place, the paths that are relative to a settings file's folder.
 
@@ -316,14 +347,7 @@ def _make_paths_absolute(settings: dict[str, Any], folder: Path, sandbox: Any) -
     drop_allows = bool(_list_at(_without_none(sandbox), "filesystem", "denyRead"))
 
     def absolute_path(path: Any) -> Any:
-        if not isinstance(path, str):
-            return path
-        stripped = path.strip()
-        # Claude Code expands a leading ~, and on Windows variables like %APPDATA%.
-        expanded = r"~($|[\\/])|%\w+%" if platform.system() == "Windows" else "~($|/)"
-        if Path(stripped).anchor or re.match(expanded, stripped):
-            return path
-        return f"{folder}{os.sep}{stripped}"
+        return _absolute_sandbox_path(path, folder)
 
     def absolute_rule(rule: Any) -> Any:
         # In a rule, /a starts from the file's folder, and //a is absolute.
@@ -345,9 +369,7 @@ def _make_paths_absolute(settings: dict[str, Any], folder: Path, sandbox: Any) -
             entries[:] = [entry for entry in entries if absolute(entry) == entry]
         else:
             entries[:] = map(absolute, entries)
-    for entry in _list_at(settings, "sandbox", "credentials", "files"):
-        if isinstance(entry, dict) and "path" in entry:
-            entry["path"] = absolute_path(entry["path"])
+    _make_credential_paths_absolute(settings.get("sandbox"), folder)
 
 
 # Track live CLI subprocesses so we can terminate them when the parent Python
@@ -862,10 +884,12 @@ class SubprocessCLITransport(Transport):
                 if settings_file is not None:
                     _make_paths_absolute(parsed, settings_file.parent, sandbox)
                 settings_obj = parsed
+            option = _without_none(sandbox)
+            _make_option_paths_absolute(option, Path(self._cwd or "").resolve())
             home_variable = "USERPROFILE" if os.name == "nt" else "HOME"
             settings_obj["sandbox"] = _merge_sandbox_settings(
                 settings_obj.get("sandbox"),
-                cast(dict[str, Any], sandbox),
+                option,
                 # Unlike Path.home(), expanduser doesn't raise without a home folder.
                 os.fsdecode(
                     self._options.env.get(home_variable) or os.path.expanduser("~")  # noqa: PTH111

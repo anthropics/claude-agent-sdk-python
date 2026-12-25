@@ -1,5 +1,6 @@
 """Query class for handling bidirectional control protocol."""
 
+import asyncio
 import json
 import logging
 import math
@@ -1355,6 +1356,7 @@ class Query:
         resume.
         """
         written = 0
+        writing = False
         try:
             async for message in stream:
                 if self._closed:
@@ -1373,14 +1375,27 @@ class Query:
                 self._reopen_run()
                 self._result_received = False
                 self._clear_run_end_ceiling()
+                writing = True
                 await self.transport.write(line)
+                writing = False
                 written += 1
+        except asyncio.CancelledError:
+            # Awaiting a cancelled Future can end the prompt iterator while
+            # the query is still live. Finish stdin as for a failed producer,
+            # without delaying cancellation or touching a partial write.
+            # Query.close() sets _closed before cancelling this task.
+            if not self._closed and not writing:
+                self.spawn_task(self._finish_stream_input(written))
+            raise
         except Exception as e:
             # A user-supplied prompt iterable (or the write) failed. Don't
             # leave stdin open — the CLI would wait for input forever and the
             # consumer's `async for` would never finish — fall through and
             # close it like a normal end of input.
             logger.error("Prompt stream failed; closing stdin: %s", e)
+        await self._finish_stream_input(written)
+
+    async def _finish_stream_input(self, written: int) -> None:
         try:
             if written or self._cli_has_run_under_way():
                 self._waits_without_prompt = not written

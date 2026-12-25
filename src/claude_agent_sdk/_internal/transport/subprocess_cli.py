@@ -1688,3 +1688,14 @@ class SubprocessCLITransport(Transport):
     def is_ready(self) -> bool:
         """Check if transport is ready for communication."""
         return self._ready
+
+
+    @property
+    def pid(self) -> int | None:
+        """OS process id of the running CLI subprocess, or ``None`` before ``connect()``."""
+        return self._process.pid if self._process is not None else None
+
+    @property
+    def process(self) -> Process | None:
+        """The underlying CLI process handle, or ``None`` before ``connect()``."""
+        return self._process

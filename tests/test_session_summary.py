@@ -228,6 +228,14 @@ class TestFoldSessionSummary:
         )
         assert s["data"]["first_prompt"] == "hello"
 
+    def test_first_prompt_bash_input(self) -> None:
+        s = fold_session_summary(
+            None,
+            KEY,
+            [_user("<bash-input>git status</bash-input>"), _user("hello")],
+        )
+        assert s["data"]["first_prompt"] == "! git status"
+
     def test_first_prompt_truncated(self) -> None:
         s = fold_session_summary(None, KEY, [_user("x" * 300)])
         assert len(s["data"]["first_prompt"]) <= 201

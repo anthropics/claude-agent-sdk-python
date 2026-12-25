@@ -4,6 +4,7 @@ import logging
 import sys
 import types as builtin_types
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -370,8 +371,31 @@ def tool(
     return decorator
 
 
+_aliases_being_expanded: ContextVar[frozenset[int]] = ContextVar(
+    "_aliases_being_expanded", default=frozenset()
+)
+
+
 def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
     """Convert a Python type annotation to a JSON Schema dict."""
+    # A NewType, or an alias made with `type X = ...` (TypeAliasType), stands
+    # for the type it wraps. Neither has an origin, so without this both fall
+    # through to the string fallback below.
+    supertype = getattr(py_type, "__supertype__", None)
+    if supertype is not None:
+        return _python_type_to_json_schema(supertype)
+    if type(py_type).__name__ == "TypeAliasType" and hasattr(py_type, "__value__"):
+        expanding = _aliases_being_expanded.get()
+        if id(py_type) in expanding:
+            # A recursive alias (`type Json = str | list[Json]`) refers to
+            # itself; accept any value at that point instead of recursing.
+            return {}
+        token = _aliases_being_expanded.set(expanding | {id(py_type)})
+        try:
+            return _python_type_to_json_schema(py_type.__value__)
+        finally:
+            _aliases_being_expanded.reset(token)
+
     origin = get_origin(py_type)
 
     # NotRequired/Required/ReadOnly survive include_extras=True; unwrap them

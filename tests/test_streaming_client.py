@@ -1174,6 +1174,34 @@ class TestClaudeSDKClientEdgeCases:
             assert mock_transport_class.call_count == 2
 
     @pytest.mark.anyio
+    async def test_custom_transport_used_even_if_falsy(self):
+        """A custom transport is chosen by identity, not truthiness: one that
+        is falsy (e.g. defines __len__) must not be swapped for a subprocess."""
+
+        mock_transport = create_mock_transport()
+        mock_transport.__bool__.return_value = False
+
+        with patch(
+            "claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport"
+        ) as mock_transport_class:
+            mock_transport_class.side_effect = AssertionError("spawned a subprocess")
+            client = ClaudeSDKClient(transport=mock_transport)
+            await client.connect()
+            try:
+                mock_transport_class.assert_not_called()
+                mock_transport.connect.assert_awaited_once()
+
+                await client.query("Hello")
+                user_writes = [
+                    json.loads(call[0][0])
+                    for call in mock_transport.write.call_args_list
+                    if '"type": "user"' in call[0][0]
+                ]
+                assert user_writes[-1]["message"]["content"] == "Hello"
+            finally:
+                await client.disconnect()
+
+    @pytest.mark.anyio
     async def test_disconnect_without_connect(self):
         """Test disconnecting without connecting first."""
 

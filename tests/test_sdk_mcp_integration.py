@@ -1018,6 +1018,39 @@ async def test_json_schema_constraints_are_enforced():
 
 
 @pytest.mark.anyio
+async def test_tool_schema_is_snapshotted_when_the_server_is_created():
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"name": {"type": "string", "minLength": 2}},
+        "required": ["name"],
+    }
+    calls: list[dict[str, Any]] = []
+
+    @tool("validate", "Validate input", schema)
+    async def validate(args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(args)
+        return {"content": [{"type": "text", "text": "OK"}]}
+
+    config = create_sdk_mcp_server(name="srv", tools=[validate])
+    # Reuse the schema for another server with more permissive inputs.
+    schema["required"] = []
+    schema["properties"]["name"]["minLength"] = 1
+
+    async with connected(config) as client:
+        [listed] = await client.list_tools("srv")
+        missing = await client.call_tool("srv", "validate", {})
+        short = await client.call_tool("srv", "validate", {"name": "x"})
+        ok = await client.call_tool("srv", "validate", {"name": "xy"})
+
+    assert listed["inputSchema"]["required"] == ["name"]
+    assert listed["inputSchema"]["properties"]["name"]["minLength"] == 2
+    assert missing["isError"] is True
+    assert short["isError"] is True
+    assert texts(ok) == ["OK"]
+    assert calls == [{"name": "xy"}]
+
+
+@pytest.mark.anyio
 async def test_invalid_tool_schema_is_an_error_result():
     """A schema jsonschema cannot use fails the call the same way on every mcp
     version: as an error result, not a protocol error."""

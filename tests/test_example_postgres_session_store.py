@@ -187,6 +187,40 @@ class TestJsonbOrdering:
 
 class TestRoundTrip:
     @pytest.mark.anyio
+    async def test_continue_breaks_mtime_ties_by_last_append(
+        self,
+        store: SessionStore,
+        pool: asyncpg.Pool,
+        live_table: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        project = project_key_for_directory(tmp_path)
+        opts = ClaudeAgentOptions(
+            cwd=tmp_path, session_store=store, continue_conversation=True
+        )
+        other = "550e8400-e29b-41d4-a716-446655440001"
+
+        await store.append(
+            {"project_key": project, "session_id": SESSION_ID}, [{"type": "user"}]
+        )
+        for latest in (other, SESSION_ID):
+            await store.append(
+                {"project_key": project, "session_id": latest}, [{"type": "user"}]
+            )
+            # Force a tie without relying on the speed of the database.
+            await pool.execute(f"UPDATE {live_table} SET mtime = 100")
+
+            result = await materialize_resume_session(opts)
+            assert result is not None
+            try:
+                assert result.resume_session_id == latest
+            finally:
+                await result.cleanup()
+
+    @pytest.mark.anyio
     async def test_mirror_then_resume(
         self,
         store: SessionStore,

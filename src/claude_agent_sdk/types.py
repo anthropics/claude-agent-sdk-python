@@ -1205,6 +1205,8 @@ class SandboxNetworkConfig(TypedDict, total=False):
 class SandboxFilesystemConfig(TypedDict, total=False):
     """Filesystem access for sandboxed commands.
 
+    Relative paths start from ``ClaudeAgentOptions.cwd``.
+
     Attributes:
         allowWrite: Extra paths sandboxed commands may write. Combined with
             paths from Edit allow rules.
@@ -1233,7 +1235,8 @@ class SandboxCredentialFileEntry(TypedDict, total=False):
     """A credential file or directory to protect from sandboxed commands.
 
     Attributes:
-        path: Path to the file or directory.
+        path: Path to the file or directory. A relative path starts from
+            ``ClaudeAgentOptions.cwd``.
         mode: "deny" blocks reads; "mask" shows sandboxed commands a
             placeholder that the proxy swaps for the real value on the way out.
             On macOS and Windows, "mask" works like "deny".
@@ -3004,7 +3007,8 @@ class ClaudeAgentOptions:
 
     When enabled, Bash commands run in a sandbox that limits what they can
     read, write and reach; the ``filesystem``, ``network`` and
-    ``credentials`` keys set those limits. Claude Code's own tools, such as
+    ``credentials`` keys set those limits. Relative paths in this option start
+    from ``cwd``. Claude Code's own tools, such as
     Read, Edit and WebFetch, follow permission rules instead. See
     :class:`SandboxSettings`.
 

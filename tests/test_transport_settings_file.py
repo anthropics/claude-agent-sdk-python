@@ -172,6 +172,20 @@ class TestRelativePaths:
         sent = sent_settings(tmp_path, {"sandbox": {"filesystem": {"denyRead": paths}}})
         assert sent["sandbox"]["filesystem"]["denyRead"] == paths
 
-    def test_paths_in_the_sandbox_option_are_kept(self, tmp_path: Path):
-        sent = sent_settings(tmp_path, {}, {"filesystem": {"denyRead": ["a"]}})
-        assert sent["sandbox"]["filesystem"]["denyRead"] == ["a"]
+    def test_paths_in_the_sandbox_option_start_from_cwd(self, tmp_path: Path):
+        (tmp_path / "config").mkdir()
+        (tmp_path / "config" / "app.json").write_text(
+            json.dumps({"sandbox": {"filesystem": {"denyRead": ["a"]}}})
+        )
+        options = ClaudeAgentOptions(
+            cli_path="/usr/bin/claude",
+            cwd=tmp_path,
+            settings="config/app.json",
+            sandbox={"filesystem": {"denyRead": ["a"]}},
+        )
+        cmd = SubprocessCLITransport(prompt="test", options=options)._build_command()
+        sent = json.loads(cmd[cmd.index("--settings") + 1])
+        assert [Path(p) for p in sent["sandbox"]["filesystem"]["denyRead"]] == [
+            tmp_path.resolve() / "config" / "a",
+            tmp_path.resolve() / "a",
+        ]

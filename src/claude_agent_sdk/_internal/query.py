@@ -15,6 +15,8 @@ from anyio.streams.memory import MemoryObjectSendStream
 
 from .._errors import (
     CLIConnectionError,
+    ControlRequestError,
+    ControlRequestTimeoutError,
     ProcessError,
     ResultError,
     _normalize_result_errors,
@@ -670,12 +672,9 @@ class Query:
                     request_id = response.get("request_id")
                     if request_id in self.pending_control_responses:
                         event = self.pending_control_responses[request_id]
-                        if response.get("subtype") == "error":
-                            self.pending_control_results[request_id] = Exception(
-                                response.get("error", "Unknown error")
-                            )
-                        else:
-                            self.pending_control_results[request_id] = response
+                        # An error response is turned into ControlRequestError
+                        # by _send_control_request, which knows the request.
+                        self.pending_control_results[request_id] = response
                         event.set()
                     continue
 
@@ -970,12 +969,22 @@ class Query:
             if isinstance(result, Exception):
                 raise result
 
+            if result.get("subtype") == "error":
+                error = result.get("error")
+                raise ControlRequestError(
+                    error if isinstance(error, str) and error else "Unknown error",
+                    request_subtype=request.get("subtype"),
+                )
+
             response_data = result.get("response", {})
             return response_data if isinstance(response_data, dict) else {}
         except TimeoutError as e:
             self.pending_control_responses.pop(request_id, None)
             self.pending_control_results.pop(request_id, None)
-            raise Exception(f"Control request timeout: {request.get('subtype')}") from e
+            raise ControlRequestTimeoutError(
+                f"Control request timeout: {request.get('subtype')}",
+                request_subtype=request.get("subtype"),
+            ) from e
 
     async def _handle_sdk_mcp_request(
         self, server_name: str, message: dict[str, Any]

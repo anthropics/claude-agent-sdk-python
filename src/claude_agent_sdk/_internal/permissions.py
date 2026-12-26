@@ -69,6 +69,13 @@ async def answer_permission_request(
         display_name=request.get("display_name"),
         description=request.get("description"),
         auto_mode_unchecked=(request.get("auto_mode_unchecked") is True),
+        mcp_server=request.get("mcp_server"),
+        default_to_no=request.get("default_to_no"),
+        suppress_always_allow_rule=request.get("suppress_always_allow_rule"),
+        matched_ask_rule=request.get("matched_ask_rule"),
+        decision_reason_type=request.get("decision_reason_type"),
+        classifier_approvable=request.get("classifier_approvable"),
+        requires_user_interaction=request.get("requires_user_interaction"),
     )
 
     tool_name = request["tool_name"]

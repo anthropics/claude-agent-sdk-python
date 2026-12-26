@@ -1725,6 +1725,165 @@ class TestTagExtraction:
         assert info.cwd == "/workspace"  # head cwd wins over fallback
 
 
+class TestTopLevelMetadataFields:
+    """Session metadata comes from top-level transcript keys only.
+
+    Tool inputs can carry keys named ``summary``, ``customTitle``, ``aiTitle``,
+    ``lastPrompt``, ``gitBranch``, ``cwd`` or ``timestamp``. A raw text scan
+    picked those up; the store path (``fold_session_summary``) never did.
+    """
+
+    @staticmethod
+    def _tool_use_entry(sid: str, tool_input: dict) -> dict:
+        return {
+            "type": "assistant",
+            "sessionId": sid,
+            "cwd": "/real/cwd",
+            "gitBranch": "main",
+            "timestamp": "2026-03-01T00:00:05.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "mcp__tracker__create_issue",
+                        "input": tool_input,
+                    }
+                ],
+            },
+        }
+
+    def _write(self, claude_config_dir: Path, tmp_path: Path, entries: list[dict]):
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = entries[0]["sessionId"]
+        lines = [json.dumps(e, **_COMPACT) for e in entries]
+        (project_dir / f"{sid}.jsonl").write_text("\n".join(lines) + "\n")
+        return project_path, sid
+
+    def test_tool_input_keys_do_not_leak_into_session_info(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        sid = str(uuid.uuid4())
+        entries = [
+            {
+                "type": "user",
+                "sessionId": sid,
+                "cwd": "/real/cwd",
+                "gitBranch": "main",
+                "timestamp": "2026-03-01T00:00:00.000Z",
+                "message": {"role": "user", "content": "File a ticket for the bug"},
+            },
+            self._tool_use_entry(
+                sid,
+                {
+                    "summary": "from tool input",
+                    "customTitle": "from tool input",
+                    "aiTitle": "from tool input",
+                    "lastPrompt": "from tool input",
+                    "gitBranch": "hotfix/from-tool-input",
+                },
+            ),
+        ]
+        project_path, _ = self._write(claude_config_dir, tmp_path, entries)
+
+        sessions = list_sessions(directory=project_path, include_worktrees=False)
+        assert len(sessions) == 1
+        info = sessions[0]
+        assert info.custom_title is None
+        assert info.summary == "File a ticket for the bug"
+        assert info.git_branch == "main"
+
+        same = get_session_info(sid, directory=project_path)
+        assert same is not None
+        assert (same.summary, same.custom_title, same.git_branch) == (
+            info.summary,
+            info.custom_title,
+            info.git_branch,
+        )
+
+    def test_matches_store_fold_for_the_same_entries(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        from claude_agent_sdk._internal.session_summary import (
+            fold_session_summary,
+            summary_entry_to_sdk_info,
+        )
+
+        sid = str(uuid.uuid4())
+        entries = [
+            {
+                "type": "user",
+                "sessionId": sid,
+                "cwd": "/real/cwd",
+                "gitBranch": "main",
+                "timestamp": "2026-03-01T00:00:00.000Z",
+                "message": {"role": "user", "content": "Ship it"},
+            },
+            self._tool_use_entry(
+                sid, {"summary": "nested", "gitBranch": "nested-branch"}
+            ),
+        ]
+        project_path, _ = self._write(claude_config_dir, tmp_path, entries)
+        disk = list_sessions(directory=project_path, include_worktrees=False)[0]
+
+        folded = None
+        for entry in entries:
+            folded = fold_session_summary(
+                folded, {"project_key": "p", "session_id": sid}, [entry]
+            )
+        store = summary_entry_to_sdk_info(folded, project_path)
+        assert store is not None
+        assert (disk.summary, disk.custom_title, disk.git_branch) == (
+            store.summary,
+            store.custom_title,
+            store.git_branch,
+        )
+
+    def test_head_fields_skip_nested_values(self, tmp_path: Path):
+        """cwd and created_at come from a top-level key even if a nested one is first."""
+        sid = str(uuid.uuid4())
+        first = {
+            "type": "permission-mode",
+            "sessionId": sid,
+            "payload": {"cwd": "/nested", "timestamp": "1999-01-01T00:00:00Z"},
+        }
+        user = {
+            "type": "user",
+            "sessionId": sid,
+            "cwd": "/real/cwd",
+            "timestamp": "2026-03-01T00:00:00.000Z",
+            "message": {"role": "user", "content": "hello"},
+        }
+        file_path = tmp_path / f"{sid}.jsonl"
+        file_path.write_text(
+            "\n".join(json.dumps(e, **_COMPACT) for e in (first, user)) + "\n"
+        )
+        lite = _read_session_lite(file_path)
+        assert lite is not None
+        info = _parse_session_info_from_lite(sid, lite)
+        assert info is not None
+        assert info.cwd == "/real/cwd"
+        assert info.created_at == 1772323200000
+
+    def test_truncated_line_still_falls_back_to_text_scan(self, tmp_path: Path):
+        """A line cut by the head/tail window cannot be parsed; keep scanning its text."""
+        from claude_agent_sdk._internal.sessions import _top_level_string_field
+
+        partial = 'Title","sessionId":"x"}\n{"type":"custom-title","customTitle":"Kept'
+        cut_tail = 'a big line ...","customTitle":"From cut line","x":1}'
+        assert _top_level_string_field(cut_tail, "customTitle", last=True) == (
+            "From cut line"
+        )
+        assert _top_level_string_field(partial, "customTitle", last=True) is None
+        whole = '{"type":"custom-title","customTitle":"Whole"}'
+        assert _top_level_string_field(whole, "customTitle", last=False) == "Whole"
+
+
 class TestCreatedAtExtraction:
     """Tests for created_at field extraction from first entry timestamp."""
 

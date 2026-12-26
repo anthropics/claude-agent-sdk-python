@@ -742,6 +742,43 @@ class TestForkSession:
         assert fork_info.custom_title is not None
         assert fork_info.custom_title.endswith("(fork)")
 
+    def test_fork_default_title_ignores_tool_input_keys(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """A ``customTitle`` key inside a tool input is not the session's title."""
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid, file_path, uuids = _make_transcript_session(project_dir, num_turns=1)
+        tool_entry = {
+            "type": "assistant",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": uuids[-1],
+            "sessionId": sid,
+            "timestamp": "2026-03-01T00:00:02Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "mcp__cms__publish",
+                        "input": {"customTitle": "Draft post", "aiTitle": "x"},
+                    }
+                ],
+            },
+        }
+        with file_path.open("a") as f:
+            f.write(json.dumps(tool_entry, separators=(",", ":")) + "\n")
+
+        result = fork_session(sid, directory=project_path)
+
+        sessions = list_sessions(directory=project_path)
+        fork_info = next(s for s in sessions if s.session_id == result.session_id)
+        assert fork_info.custom_title == "Turn 1 question (fork)"
+
     def test_fork_session_id_in_entries(self, claude_config_dir: Path, tmp_path: Path):
         """Every entry in the fork has the new session ID."""
         project_path = str(tmp_path / "proj")

@@ -1796,8 +1796,12 @@ def _entries_to_jsonl(entries: list[Any]) -> str:
             return {"type": e["type"], **e}
         return e
 
+    # ASCII escapes can push an otherwise short record past the 64 KiB window.
     return (
-        "\n".join(json.dumps(_type_first(e), separators=(",", ":")) for e in entries)
+        "\n".join(
+            json.dumps(_type_first(e), ensure_ascii=False, separators=(",", ":"))
+            for e in entries
+        )
         + "\n"
     )
 
@@ -1809,7 +1813,8 @@ def _jsonl_to_lite(jsonl: str, mtime: int) -> _LiteSessionFile:
     the same slice to ``_parse_session_info_from_lite`` as the disk path
     would for the same transcript.
     """
-    buf = jsonl.encode("utf-8")
+    # Keep lone surrogates as JSON \uXXXX escapes; they have no UTF-8 encoding.
+    buf = jsonl.encode("utf-8", errors="backslashreplace")
     size = len(buf)
     head = buf[:LITE_READ_BUF_SIZE].decode("utf-8", errors="replace")
     tail = (

@@ -60,9 +60,7 @@ def test_required_field_none_names_agent():
     with pytest.raises(
         TypeError, match=r"agents\['reviewer'\]: required field 'prompt' is None"
     ):
-        _serialize_agents(
-            {"reviewer": {"description": "Reviews code", "prompt": None}}
-        )
+        _serialize_agents({"reviewer": {"description": "Reviews code", "prompt": None}})
 
 
 def test_dict_of_agent_definition_typechecks(tmp_path):

@@ -1,6 +1,9 @@
 """Tests for message parser error handling."""
 
+from typing import get_type_hints
+
 import pytest
+from pydantic import TypeAdapter
 
 from claude_agent_sdk._errors import MessageParseError
 from claude_agent_sdk._internal.message_parser import parse_message
@@ -261,6 +264,17 @@ class TestMessageParser:
         assert isinstance(message, UserMessage)
         assert message.content == "Simple string content"
         assert message.tool_use_result == tool_result_data
+
+    @pytest.mark.parametrize(
+        "result", [[{"type": "text", "text": "hi"}], "Error: denied", {"a": 1}]
+    )
+    def test_tool_use_result_matches_its_declared_type(self, result):
+        message = parse_message(
+            {"type": "user", "message": {"content": "x"}, "tool_use_result": result}
+        )
+        assert message.tool_use_result == result
+        declared = get_type_hints(UserMessage)["tool_use_result"]
+        TypeAdapter(declared).validate_python(message.tool_use_result)
 
     def test_parse_valid_assistant_message(self):
         """Test parsing a valid assistant message."""

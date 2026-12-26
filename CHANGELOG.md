@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.196
+## 0.2.206
 
 ### Bug Fixes
 

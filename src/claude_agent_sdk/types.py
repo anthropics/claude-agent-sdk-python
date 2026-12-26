@@ -150,9 +150,7 @@ def _serialize_agents(
         if isinstance(agent, AgentDefinition):
             for key in required:
                 if getattr(agent, key) is None:
-                    raise TypeError(
-                        f"agents[{name!r}]: required field {key!r} is None"
-                    )
+                    raise TypeError(f"agents[{name!r}]: required field {key!r} is None")
             definition = agent
         elif isinstance(agent, Mapping):
             for key in agent:
@@ -162,9 +160,7 @@ def _serialize_agents(
                 if key not in agent:
                     raise TypeError(f"agents[{name!r}]: missing required field {key!r}")
                 if agent[key] is None:
-                    raise TypeError(
-                        f"agents[{name!r}]: required field {key!r} is None"
-                    )
+                    raise TypeError(f"agents[{name!r}]: required field {key!r} is None")
             definition = AgentDefinition(**agent)
         else:
             raise TypeError(
@@ -1373,6 +1369,9 @@ class SandboxCredentialsConfig(TypedDict, total=False):
     """Credentials to hide from sandboxed commands.
 
     Attributes:
+        preset: "standard" keeps sandboxed commands from reading well-known
+            credential stores, such as ~/.ssh and ~/.aws; "none" turns that
+            off. Needs Claude Code 2.1.341 or later. Default: "standard"
         files: Credential files or directories to protect.
         envVars: Environment variables to protect.
         allowPlaintextInject: Allow the real value to be sent over plain HTTP.
@@ -1382,6 +1381,7 @@ class SandboxCredentialsConfig(TypedDict, total=False):
         sigv4: How to handle AWS requests the proxy cannot re-sign.
     """
 
+    preset: Literal["standard", "none"]
     files: list[SandboxCredentialFileEntry]
     envVars: list[SandboxCredentialEnvVarEntry]
     allowPlaintextInject: bool
@@ -1671,7 +1671,10 @@ class UserMessage:
     content: str | list[ContentBlock]
     uuid: str | None = None
     parent_tool_use_id: str | None = None
-    tool_use_result: dict[str, Any] | None = None
+    tool_use_result: Any = None
+    """The tool's own result, passed through as the CLI sent it. Often a dict
+    for built-in tools, but it can be a list (MCP tools) or a string (failed or
+    denied calls), so check its type before reading keys."""
     origin: MessageOrigin | None = None
     """Provenance of this message — see :class:`MessageOrigin`. ``None`` when
     the CLI did not attribute it. Populated on injected turns (task
@@ -3062,16 +3065,30 @@ class ClaudeAgentOptions:
     ``network.tlsTerminate`` are replaced whole. Some values from
     ``settings`` are dropped when this option would otherwise lose its
     effect: ``filesystem.disabled: true``, when this option sets
-    ``filesystem`` or any ``credentials.files`` entry but not
-    ``filesystem.disabled``; and ``network.httpProxyPort`` or
+    ``filesystem``, any ``credentials.files`` entry or
+    ``credentials.preset: "standard"``, but not
+    ``filesystem.disabled``; a ``filesystem.allowRead`` path at or
+    inside one in this option's ``filesystem.denyRead``, unless this option
+    sets ``allowRead``; and ``network.httpProxyPort`` or
     ``network.socksProxyPort``, when this option sets
     ``network.allowedDomains`` (even an empty list), a non-empty
     ``network.deniedDomains`` or ``network.strictAllowlist: true``, but
-    not that port.
+    not that port. To keep a dropped ``allowRead`` path readable, list it in
+    this option's ``allowRead``. A wildcard entry is also dropped if it could
+    match something there, except a trailing ``/**``, which counts as the
+    folder. Links are not followed, and wildcards in ``denyRead`` are not
+    expanded.
 
     With this option set, ``extra_args["settings"]`` is used in place of
     ``settings`` when ``settings`` is unset, and is never sent as a second
     ``--settings`` flag, which would replace the merged value.
+
+    When the settings come from a file, that file is added to
+    ``filesystem.denyWrite`` and gets an Edit ask rule, unless the options or the
+    file start the session in ``bypassPermissions`` mode. The file's relative
+    sandbox paths, and its ``Read(/path)`` and ``Edit(/path)`` rules, start from
+    the file's folder. Those that allow access are dropped when this option lists
+    any ``filesystem.denyRead`` path.
 
     See https://docs.anthropic.com/en/docs/claude-code/settings#sandbox-settings.
     """

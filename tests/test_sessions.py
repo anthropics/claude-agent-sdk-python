@@ -346,6 +346,22 @@ class TestListSessions:
         assert sessions[1].last_modified == 2_000_000
         assert sessions[2].last_modified == 1_000_000
 
+    def test_listing_old_session_does_not_delete_it(
+        self, claude_config_dir: Path, tmp_path: Path
+    ):
+        """Listing reports old timestamps without enforcing a retention policy."""
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        session_id, transcript = _make_session_file(project_dir, mtime=1.0)
+
+        sessions = list_sessions(directory=project_path, include_worktrees=False)
+
+        assert any(session.session_id == session_id for session in sessions)
+        assert transcript.is_file()
+
     def test_limit(self, claude_config_dir: Path, tmp_path: Path):
         """Limit option restricts number of results."""
         project_path = str(tmp_path / "proj")

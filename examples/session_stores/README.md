@@ -55,6 +55,10 @@ through the relevant items below.
 - `append()` failures are logged and emit a `MirrorErrorMessage`; they never
   block the conversation. Monitor for these so silent mirror gaps don't go
   unnoticed.
+- The SDK's session-store adapter does not apply age-based deletion. The CLI's
+  local retention sweep is separate and is not controlled by the adapter or
+  `delete_session_via_store()`; configure local CLI retention and external-store
+  retention separately if your application has a continuity policy.
 
 ### S3
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.206
+
+### Bug Fixes
+
+- **Fixed dict `agents` crashing after the CLI starts**: `ClaudeAgentOptions.agents` accepts an `AgentDefinition` or a plain mapping. An invalid agent raises `TypeError` naming that agent before the CLI subprocess starts (#1599)
+
 ## 0.2.194
 
 ### New Features

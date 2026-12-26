@@ -2,8 +2,8 @@
 
 import sys
 import warnings
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 
@@ -124,6 +124,53 @@ class AgentDefinition:
     background: bool | None = None
     effort: EffortLevel | int | None = None
     permissionMode: PermissionMode | None = None  # noqa: N815
+
+
+def _serialize_agents(
+    agents: Mapping[str, AgentDefinition | Mapping[str, Any]] | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Serialize agents for the initialize request.
+
+    ``AgentDefinition`` values pass through ``asdict``. A mapping is converted
+    with ``AgentDefinition(**value)``. ``None`` fields are omitted. An unknown
+    key, a missing required field, a required field set to ``None``, or any
+    other value type raises ``TypeError`` naming the agent.
+    """
+    if not agents:
+        return None
+    agent_fields = fields(AgentDefinition)
+    known = {f.name for f in agent_fields}
+    required = [
+        f.name
+        for f in agent_fields
+        if f.default is MISSING and f.default_factory is MISSING
+    ]
+    serialized: dict[str, dict[str, Any]] = {}
+    for name, agent in agents.items():
+        if isinstance(agent, AgentDefinition):
+            for key in required:
+                if getattr(agent, key) is None:
+                    raise TypeError(f"agents[{name!r}]: required field {key!r} is None")
+            definition = agent
+        elif isinstance(agent, Mapping):
+            for key in agent:
+                if key not in known:
+                    raise TypeError(f"agents[{name!r}]: unexpected key {key!r}")
+            for key in required:
+                if key not in agent:
+                    raise TypeError(f"agents[{name!r}]: missing required field {key!r}")
+                if agent[key] is None:
+                    raise TypeError(f"agents[{name!r}]: required field {key!r} is None")
+            definition = AgentDefinition(**agent)
+        else:
+            raise TypeError(
+                f"agents[{name!r}]: expected AgentDefinition or mapping, "
+                f"got {type(agent).__name__}"
+            )
+        serialized[name] = {
+            k: v for k, v in asdict(definition).items() if v is not None
+        }
+    return serialized
 
 
 # Permission Update types (matching TypeScript SDK)
@@ -2958,10 +3005,11 @@ class ClaudeAgentOptions:
     assistant UUID is refused by design.
     """
 
-    agents: dict[str, AgentDefinition] | None = None
+    agents: Mapping[str, AgentDefinition | Mapping[str, Any]] | None = None
     """Programmatically define custom subagents invokable via the Agent tool.
 
-    Keys are agent names, values are agent definitions.
+    Keys are agent names. Values are :class:`AgentDefinition` instances or
+    mappings with the same fields (``description`` and ``prompt`` required).
     """
 
     setting_sources: list[SettingSource] | None = None

@@ -303,6 +303,7 @@ class TestGetSessionInfoFromStore:
         assert info is not None
         assert info.session_id == sid
         assert info.summary == "prompt 0"
+        assert info.file_size is None
         # created_at parsed from first entry's timestamp.
         assert info.created_at is not None
 

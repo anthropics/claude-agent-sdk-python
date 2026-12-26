@@ -662,12 +662,34 @@ class Query:
                 if self._closed:
                     break
 
+                raw_message: Any = message
+                if not isinstance(raw_message, dict):
+                    logger.warning(
+                        "Dropping non-dict frame of type %s",
+                        type(raw_message).__name__,
+                    )
+                    continue
+
                 msg_type = message.get("type")
+                if not isinstance(msg_type, str) or not msg_type:
+                    logger.warning("Dropping frame with missing or invalid type")
+                    continue
 
                 # Route control messages
                 if msg_type == "control_response":
-                    response = message.get("response", {})
+                    response = message.get("response")
+                    if not isinstance(response, dict):
+                        logger.warning(
+                            "Dropping control_response with non-dict response: %s",
+                            type(response).__name__,
+                        )
+                        continue
                     request_id = response.get("request_id")
+                    if not isinstance(request_id, str) or not request_id:
+                        logger.warning(
+                            "Dropping control_response with invalid request_id"
+                        )
+                        continue
                     if request_id in self.pending_control_responses:
                         event = self.pending_control_responses[request_id]
                         if response.get("subtype") == "error":
@@ -681,6 +703,12 @@ class Query:
 
                 elif msg_type == "control_request":
                     # Handle incoming control requests from CLI
+                    req_id = message.get("request_id")
+                    if not isinstance(req_id, str) or not req_id:
+                        logger.warning(
+                            "Dropping control_request with invalid request_id"
+                        )
+                        continue
                     # Cast message to SDKControlRequest for type safety
                     request: SDKControlRequest = message  # type: ignore[assignment]
                     if not self._closed:
@@ -689,26 +717,39 @@ class Query:
 
                 elif msg_type == "control_cancel_request":
                     cancel_id = message.get("request_id")
-                    if cancel_id:
+                    if isinstance(cancel_id, str) and cancel_id:
                         inflight = self._inflight_requests.pop(cancel_id, None)
                         if inflight:
                             inflight.cancel()
+                    else:
+                        logger.warning(
+                            "Dropping control_cancel_request with invalid request_id"
+                        )
                     continue
 
                 elif msg_type == "transcript_mirror":
                     # SessionStore write path: peel mirror frames off stdout
                     # and hand to the batcher; do NOT yield to consumers.
                     if self._transcript_mirror_batcher is not None:
-                        self._transcript_mirror_batcher.enqueue(
-                            message["filePath"], message["entries"]
-                        )
+                        file_path = message.get("filePath")
+                        entries = message.get("entries")
+                        if (
+                            not isinstance(file_path, str)
+                            or not file_path
+                            or not isinstance(entries, list)
+                        ):
+                            logger.warning("Dropping malformed transcript_mirror frame")
+                            continue
+                        self._transcript_mirror_batcher.enqueue(file_path, entries)
                     continue
 
                 # Track task lifecycle frames so results can tell "one turn
                 # ended" apart from "the run is done" (see #1088).
                 if msg_type == "system":
                     had_tasks_in_flight = bool(self._inflight_tasks)
-                    self._track_task_lifecycle(message)
+                    if not self._track_task_lifecycle(message):
+                        logger.warning("Dropping malformed system frame")
+                        continue
                     if had_tasks_in_flight and not self._inflight_tasks:
                         # The ceiling left the last tracked agent alone; the
                         # wait between turns starts over now that it settled.
@@ -851,11 +892,25 @@ class Query:
 
     async def _handle_control_request(self, request: SDKControlRequest) -> None:
         """Handle incoming control request from CLI."""
-        request_id = request["request_id"]
-        request_data = request["request"]
-        subtype = request_data["subtype"]
+        raw_request: Any = request
+        request_id = (
+            raw_request.get("request_id") if isinstance(raw_request, dict) else None
+        )
+        if not isinstance(request_id, str) or not request_id:
+            logger.warning("Dropping control_request with invalid request_id")
+            return
 
         try:
+            raw_data = raw_request.get("request")
+            if not isinstance(raw_data, dict):
+                raise ValueError(
+                    "Missing or invalid 'request' payload in control_request"
+                )
+            request_data: dict[str, Any] = raw_data
+            subtype = request_data.get("subtype")
+            if not isinstance(subtype, str) or not subtype:
+                raise ValueError("Missing or invalid 'subtype' in control_request")
+
             response_data: dict[str, Any] = {}
 
             if subtype == "can_use_tool":
@@ -1104,8 +1159,11 @@ class Query:
             }
         )
 
-    def _track_task_lifecycle(self, message: dict[str, Any]) -> None:
+    def _track_task_lifecycle(self, message: dict[str, Any]) -> bool:
         """Track in-flight tasks from ``system`` task lifecycle frames.
+
+        Return False for a malformed frame so the reader also keeps it
+        out of the message parser.
 
         ``task_started`` marks a task in flight; ``task_notification`` or a
         ``task_updated`` patch with a terminal status clears it. Terminal
@@ -1144,19 +1202,30 @@ class Query:
         are the only self-consistent source here (see #1088).
         """
         subtype = message.get("subtype")
+        if not isinstance(subtype, str) or not subtype:
+            return False
+        if subtype not in ("task_started", "task_notification", "task_updated"):
+            return True
+
         task_id = message.get("task_id")
-        if not task_id:
-            return
+        if not isinstance(task_id, str) or not task_id:
+            return False
         if subtype == "task_started":
-            if message.get("task_type") in DEFERRING_TASK_TYPES:
+            task_type = message.get("task_type")
+            if task_type is not None and not isinstance(task_type, str):
+                return False
+            if task_type in DEFERRING_TASK_TYPES:
                 self._inflight_tasks.add(task_id)
         elif subtype == "task_notification":
             self._inflight_tasks.discard(task_id)
         elif subtype == "task_updated":
             patch = message.get("patch")
             status = patch.get("status") if isinstance(patch, dict) else None
+            if status is not None and not isinstance(status, str):
+                return False
             if status in TERMINAL_TASK_STATUSES:
                 self._inflight_tasks.discard(task_id)
+        return True
 
     def _on_session_state(self, state: Any) -> None:
         """Track the CLI's ``session_state_changed`` state (#1190)."""

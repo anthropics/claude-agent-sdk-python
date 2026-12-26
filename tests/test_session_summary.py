@@ -485,6 +485,7 @@ class TestListSessionsFromStoreFastPath:
         sessions = await list_sessions_from_store(store, directory=DIR)
         assert len(sessions) == 1
         assert sessions[0].summary == "hi"
+        assert sessions[0].file_size is None
 
     async def test_mixed_sessions_gap_filled(self) -> None:
         """A store with summaries for only SOME sessions (e.g. adopted the
@@ -519,6 +520,8 @@ class TestListSessionsFromStoreFastPath:
         assert set(by_id) == {sid_with, sid_without}
         assert by_id[sid_with].summary == "has sidecar"
         assert by_id[sid_without].summary == "no sidecar"
+        assert by_id[sid_with].file_size is None
+        assert by_id[sid_without].file_size is None
         # Only the missing session should have been load()ed.
         assert store.load_calls == [sid_without]
         # Merged result sorts on a single clock (storage write time). In
@@ -864,8 +867,6 @@ class TestParityWithLiteParse:
         )
 
         assert incremental is not None and batch is not None
-        # file_size is a byte count only meaningful for the JSONL path.
-        batch.file_size = None
         assert incremental == batch
 
     def test_parity_first_prompt_only(self) -> None:
@@ -881,5 +882,4 @@ class TestParityWithLiteParse:
             sid, _jsonl_to_lite(jsonl, folded["mtime"]), "/w"
         )
         assert incremental is not None and batch is not None
-        batch.file_size = None
         assert incremental == batch

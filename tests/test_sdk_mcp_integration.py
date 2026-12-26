@@ -1088,6 +1088,67 @@ async def test_cancelled_tool_call_is_ended():
 
 
 @pytest.mark.anyio
+async def test_cancelling_one_call_preserves_its_in_flight_sibling():
+    """Cancel one request while another is blocked on the same MCP session."""
+    started = {tag: anyio.Event() for tag in ("a", "b")}
+    cancelled = anyio.Event()
+    release = anyio.Event()
+    answered = anyio.Event()
+
+    @tool("echo", "Returns the request tag", {"tag": str})
+    async def echo(args: dict[str, Any]) -> dict[str, Any]:
+        tag = args["tag"]
+        if tag in started:
+            started[tag].set()
+            try:
+                await release.wait()
+            except anyio.get_cancelled_exc_class():
+                if tag == "a":
+                    cancelled.set()
+                raise
+        return {"content": [{"type": "text", "text": tag}]}
+
+    config = create_sdk_mcp_server(name="srv", tools=[echo])
+    replies: dict[int, dict[str, Any]] = {}
+    async with connected(config) as client:
+
+        async def send(request_id: int, tag: str) -> None:
+            call = {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/call",
+                "params": {"name": "echo", "arguments": {"tag": tag}},
+            }
+            response = await client.send("srv", call)
+            assert response is not None
+            replies[request_id] = response
+            if request_id == 77:
+                answered.set()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(send, 77, "a")
+                tg.start_soon(send, 78, "b")
+                for event in started.values():
+                    await event.wait()
+                await client.notify("srv", "notifications/cancelled", {"requestId": 77})
+                await cancelled.wait()
+                await answered.wait()
+                assert 78 not in replies
+                release.set()
+
+            assert replies[77]["id"] == 77
+            assert "cancelled" in replies[77]["error"]["message"].lower()
+            assert replies[78]["id"] == 78
+            assert replies[78]["result"]["isError"] is False
+            assert texts(replies[78]["result"]) == ["b"]
+
+            follow_up = await client.call_tool("srv", "echo", {"tag": "c"})
+            assert follow_up["isError"] is False
+            assert texts(follow_up) == ["c"]
+
+
+@pytest.mark.anyio
 async def test_reusing_an_in_flight_request_id_is_refused_without_reaching_the_server():
     release = anyio.Event()
     calls = 0

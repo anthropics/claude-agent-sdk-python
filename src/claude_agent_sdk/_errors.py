@@ -125,15 +125,16 @@ class CLIJSONDecodeError(ClaudeSDKError):
         self.original_error = original_error
         super().__init__(f"Failed to decode JSON: {line[:100]}...")
 
-    def __reduce__(self) -> tuple[type, tuple[str, Exception]]:
+    def __reduce__(self) -> tuple[type, tuple[str, Exception], dict[str, Any]]:
         # The default exception reconstruction protocol (``type(e)(*e.args)``,
         # used by pickle/copy and therefore by multiprocessing) can't rebuild
         # this error: ``args`` holds only the formatted message, one
         # positional argument short of ``__init__``. Reconstructing from that
         # message would also double-format it (see ``__init__`` above), so
         # route pickling through the original ``(line, original_error)`` pair
-        # instead.
-        return (self.__class__, (self.line, self.original_error))
+        # instead. The third item restores ``__dict__`` afterwards, so state
+        # set outside ``__init__`` (e.g. ``add_note()``) survives too.
+        return (self.__class__, (self.line, self.original_error), self.__dict__.copy())
 
 
 class MessageParseError(ClaudeSDKError):

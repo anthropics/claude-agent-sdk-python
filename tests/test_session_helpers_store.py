@@ -355,6 +355,27 @@ class TestGetSessionMessagesFromStore:
         assert msgs[0].type == "user"
         assert msgs[1].type == "assistant"
 
+    @pytest.mark.parametrize(
+        "fields",
+        [{"type": []}, {"type": {}}, {}, {"type": None}, {"type": "unknown"}],
+        ids=["array", "object", "missing", "null", "unknown"],
+    )
+    async def test_skips_invalid_entry_type(self, fields: dict[str, Any]) -> None:
+        store = InMemorySessionStore()
+        sid = str(uuid_mod.uuid4())
+        key: SessionKey = {"project_key": PROJECT_KEY, "session_id": sid}
+        await store.append(
+            key,
+            [
+                _user("hi", "prompt", None, sid),
+                {"uuid": "invalid", **fields},
+                _assistant("hello", "reply", "prompt", sid),
+            ],
+        )
+
+        messages = await get_session_messages_from_store(store, sid, directory=DIR)
+        assert [m.uuid for m in messages] == ["prompt", "reply"]
+
     async def test_ignores_metadata_entries(self) -> None:
         """custom-title/tag entries from rename/tag don't appear as messages."""
         store = InMemorySessionStore()

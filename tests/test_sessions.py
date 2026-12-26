@@ -1049,6 +1049,28 @@ class TestGetSessionMessages:
         messages = get_session_messages(sid, directory=project_path)
         assert len(messages) == 2
 
+    @pytest.mark.parametrize(
+        "fields",
+        [{"type": []}, {"type": {}}, {}, {"type": None}, {"type": "unknown"}],
+        ids=["array", "object", "missing", "null", "unknown"],
+    )
+    def test_skips_invalid_entry_type(
+        self, claude_config_dir: Path, tmp_path: Path, fields: dict
+    ):
+        project_dir = _make_project_dir(claude_config_dir, str(tmp_path.resolve()))
+        sid = str(uuid.uuid4())
+        entries = [
+            _make_transcript_entry("user", "prompt", None, sid, content="hi"),
+            {"uuid": "invalid", **fields},
+            _make_transcript_entry(
+                "assistant", "reply", "prompt", sid, content="hello"
+            ),
+        ]
+        _write_transcript(project_dir, sid, entries)
+
+        messages = get_session_messages(sid, directory=str(tmp_path))
+        assert [m.uuid for m in messages] == ["prompt", "reply"]
+
     def test_search_all_projects_when_no_dir(self, claude_config_dir: Path):
         """When no directory given, searches all project directories."""
         proj1 = _make_project_dir(claude_config_dir, "/path/one")

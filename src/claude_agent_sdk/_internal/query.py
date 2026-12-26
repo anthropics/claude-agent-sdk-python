@@ -74,9 +74,9 @@ def run_end_ceiling_ms(options_env: Mapping[str, str]) -> int:
 
     ``options_env`` (``ClaudeAgentOptions.env``) overrides the inherited
     environment, as it does for the CLI subprocess. ``0`` means no limit;
-    anything that is not a plain non-negative integer falls back to the CLI's
-    default of 10 minutes (the CLI itself also reads spellings such as
-    ``1e6``).
+    anything that is not a plain non-negative integer, or a non-negative
+    numeric spelling the CLI also reads such as ``1e6``, falls back to the
+    CLI's default of 10 minutes.
     """
     if _RUN_END_CEILING_ENV in options_env:
         raw: Any = options_env[_RUN_END_CEILING_ENV]
@@ -87,7 +87,24 @@ def run_end_ceiling_ms(options_env: Mapping[str, str]) -> int:
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        return DEFAULT_RUN_END_CEILING_MS
+        try:
+            # The CLI also accepts spellings like "1e6"; int() rejects those
+            # outright, so fall back to float() before giving up.
+            parsed = float(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_RUN_END_CEILING_MS
+        # Check the sign before truncating: int() truncates toward zero, so
+        # a small negative float (e.g. -0.5) would otherwise round to 0 and
+        # read as "no limit" instead of falling back to the default. "nan"
+        # is never < 0, so it still reaches int() below and is caught there.
+        if parsed < 0:
+            return DEFAULT_RUN_END_CEILING_MS
+        try:
+            value = int(parsed)
+        except (ValueError, OverflowError):
+            # int(float("nan")) raises ValueError; int(float("inf")) raises
+            # OverflowError. Both are unparsable like any other bad value.
+            return DEFAULT_RUN_END_CEILING_MS
     return value if value >= 0 else DEFAULT_RUN_END_CEILING_MS
 
 

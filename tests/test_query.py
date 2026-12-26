@@ -1418,6 +1418,13 @@ class TestRunEndCeilingFromEnv:
             ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "soon"}, None, 600_000),
             ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "-1"}, None, 600_000),
             ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": ""}, "1234", 600_000),
+            ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "1e6"}, None, 1_000_000),
+            ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "1e2"}, None, 100),
+            ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "-1e6"}, None, 600_000),
+            ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "nan"}, None, 600_000),
+            ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "inf"}, None, 600_000),
+            ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "-5e-1"}, None, 600_000),
+            ({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "-0.5"}, None, 600_000),
         ],
         ids=[
             "default",
@@ -1428,6 +1435,13 @@ class TestRunEndCeilingFromEnv:
             "not_a_number",
             "negative",
             "empty_option_wins",
+            "scientific_notation",
+            "scientific_notation_small",
+            "negative_scientific_notation",
+            "not_a_number_float_spelling",
+            "infinity",
+            "negative_fraction_scientific_notation",
+            "negative_fraction",
         ],
     )
     def test_parse(self, monkeypatch, options_env, ambient, expected):

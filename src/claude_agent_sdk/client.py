@@ -170,7 +170,7 @@ class ClaudeSDKClient:
             options = apply_materialized_options(options, self._materialized)
 
         # Use provided custom transport or create subprocess transport
-        if self._custom_transport:
+        if self._custom_transport is not None:
             self._transport = self._custom_transport
         else:
             self._transport = SubprocessCLITransport(
@@ -297,7 +297,7 @@ class ClaudeSDKClient:
             prompt: Either a string message or an async iterable of message dictionaries
             session_id: Session identifier for the conversation
         """
-        if not self._query or not self._transport:
+        if not self._query or self._transport is None:
             raise CLIConnectionError("Not connected. Call connect() first.")
 
         from ._internal.query import stamp_user_message

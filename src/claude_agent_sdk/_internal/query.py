@@ -89,12 +89,21 @@ def run_end_ceiling_ms(options_env: Mapping[str, str]) -> int:
     except (TypeError, ValueError):
         try:
             # The CLI also accepts spellings like "1e6"; int() rejects those
-            # outright, so fall back to float() before giving up. This also
-            # catches "nan"/"inf" (int(float("nan")) raises ValueError, and
-            # int(float("inf")) raises OverflowError), which the except below
-            # turns into the same default as any other unparsable value.
-            value = int(float(raw))
-        except (TypeError, ValueError, OverflowError):
+            # outright, so fall back to float() before giving up.
+            parsed = float(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_RUN_END_CEILING_MS
+        # Check the sign before truncating: int() truncates toward zero, so
+        # a small negative float (e.g. -0.5) would otherwise round to 0 and
+        # read as "no limit" instead of falling back to the default. "nan"
+        # is never < 0, so it still reaches int() below and is caught there.
+        if parsed < 0:
+            return DEFAULT_RUN_END_CEILING_MS
+        try:
+            value = int(parsed)
+        except (ValueError, OverflowError):
+            # int(float("nan")) raises ValueError; int(float("inf")) raises
+            # OverflowError. Both are unparsable like any other bad value.
             return DEFAULT_RUN_END_CEILING_MS
     return value if value >= 0 else DEFAULT_RUN_END_CEILING_MS
 

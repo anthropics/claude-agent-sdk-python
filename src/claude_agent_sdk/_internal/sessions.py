@@ -953,7 +953,11 @@ def _parse_transcript_entries(content: str) -> list[_TranscriptEntry]:
         if not isinstance(entry, dict):
             continue
         entry_type = entry.get("type")
-        if entry_type in _TRANSCRIPT_ENTRY_TYPES and isinstance(entry.get("uuid"), str):
+        if (
+            isinstance(entry_type, str)
+            and entry_type in _TRANSCRIPT_ENTRY_TYPES
+            and isinstance(entry.get("uuid"), str)
+        ):
             entries.append(entry)
 
     return entries
@@ -1853,6 +1857,7 @@ def _filter_transcript_entries(entries: list[Any]) -> list[_TranscriptEntry]:
     for e in entries:
         if (
             isinstance(e, dict)
+            and isinstance(e.get("type"), str)
             and e.get("type") in _TRANSCRIPT_ENTRY_TYPES
             and isinstance(e.get("uuid"), str)
         ):

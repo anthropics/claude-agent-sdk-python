@@ -1,5 +1,9 @@
 """Tests for Claude SDK error handling."""
 
+import sys
+
+import pytest
+
 from claude_agent_sdk import (
     ClaudeSDKError,
     CLIConnectionError,
@@ -110,3 +114,46 @@ class TestErrorTypes:
             assert error.line == "{invalid json}"
             assert error.original_error == e
             assert "Failed to decode JSON" in str(error)
+
+    def test_cli_json_decode_error_survives_pickle_and_copy(self):
+        """Exceptions cross process boundaries via pickle (multiprocessing,
+        ProcessPoolExecutor); CLIJSONDecodeError must round-trip without
+        double-formatting its message (`args` holds only the formatted
+        message, one positional argument short of `__init__`)."""
+        import copy
+        import json
+        import pickle
+
+        try:
+            json.loads("{bad")
+        except json.JSONDecodeError as e:
+            original_error = e
+
+        error = CLIJSONDecodeError("{bad", original_error)
+        for clone in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+            assert type(clone) is CLIJSONDecodeError
+            assert str(clone) == str(error)
+            assert clone.line == "{bad"
+            assert type(clone.original_error) is type(original_error)
+            assert str(clone.original_error) == str(original_error)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 11), reason="Exception.add_note() needs 3.11+"
+    )
+    def test_cli_json_decode_error_pickle_and_copy_keep_notes(self):
+        """`__reduce__` restores `__dict__`, so state attached after
+        construction (e.g. via `add_note()`) survives pickle/copy too, not
+        just the constructor's own `line`/`original_error`."""
+        import copy
+        import json
+        import pickle
+
+        try:
+            json.loads("{bad")
+        except json.JSONDecodeError as e:
+            original_error = e
+
+        error = CLIJSONDecodeError("{bad", original_error)
+        error.add_note("batch 7, row 3")
+        for clone in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+            assert clone.__notes__ == ["batch 7, row 3"]

@@ -70,6 +70,31 @@ async def check_bash_command(
     return {}
 
 
+def is_env_file_path(file_path: str) -> bool:
+    """Match .env files regardless of Windows or POSIX path separators."""
+    return file_path.replace("\\\\", "/").rsplit("/", 1)[-1] == ".env"
+
+
+async def protect_env_file(
+    input_data: HookInput, tool_use_id: str | None, context: HookContext
+) -> HookJSONOutput:
+    """Deny writes to .env files on Windows and POSIX."""
+    if input_data.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
+        return {}
+
+    file_path = input_data.get("tool_input", {}).get("file_path")
+    if not isinstance(file_path, str) or not is_env_file_path(file_path):
+        return {}
+
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "Cannot modify .env files",
+        }
+    }
+
+
 async def add_custom_instructions(
     input_data: HookInput, tool_use_id: str | None, context: HookContext
 ) -> HookJSONOutput:
@@ -192,6 +217,23 @@ async def example_pretooluse() -> None:
     print("\n")
 
 
+async def example_env_guard() -> None:
+    """Demonstrate a cross-platform .env write guard."""
+    print("=== Cross-platform .env Protection Example ===")
+    options = ClaudeAgentOptions(
+        allowed_tools=["Write", "Edit"],
+        hooks={
+            "PreToolUse": [
+                HookMatcher(matcher="Write|Edit|MultiEdit", hooks=[protect_env_file]),
+            ],
+        },
+    )
+    async with ClaudeSDKClient(options=options) as client:
+        await client.query("Write a sample value to .env")
+        async for msg in client.receive_response():
+            display_message(msg)
+
+
 async def example_userpromptsubmit() -> None:
     """Demonstrate context retention across conversation."""
     print("=== UserPromptSubmit Example ===")
@@ -304,6 +346,7 @@ async def main() -> None:
     """Run all examples or a specific example based on command line argument."""
     examples = {
         "PreToolUse": example_pretooluse,
+        "EnvGuard": example_env_guard,
         "UserPromptSubmit": example_userpromptsubmit,
         "PostToolUse": example_posttooluse,
         "DecisionFields": example_decision_fields,
@@ -319,6 +362,7 @@ async def main() -> None:
             print(f"  {name}")
         print("\nExample descriptions:")
         print("  PreToolUse       - Block commands using PreToolUse hook")
+        print("  EnvGuard         - Deny .env writes on Windows and POSIX")
         print("  UserPromptSubmit - Add context at prompt submission")
         print("  PostToolUse      - Review tool output with reason and systemMessage")
         print("  DecisionFields   - Use permissionDecision='allow'/'deny' with reason")

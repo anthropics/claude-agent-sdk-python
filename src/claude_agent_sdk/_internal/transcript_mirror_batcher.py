@@ -78,12 +78,15 @@ class TranscriptMirrorBatcher:
         """Buffer a frame; schedule an eager flush if thresholds are exceeded."""
         # Approximate wire size — one stringify per frame (not per entry) keeps
         # this cheap relative to the json.loads the transport already did.
-        size = len(json.dumps(entries))
+        # Skip encoding when the byte threshold is zero (eager mode), where
+        # every frame already schedules a flush.
+        size = len(json.dumps(entries)) if self.max_pending_bytes > 0 else 0
         self._pending.append(_MirrorEntry(file_path, entries, size))
         self._pending_entries += len(entries)
         self._pending_bytes += size
         if (
             self._pending_entries > self.max_pending_entries
+            or self.max_pending_bytes <= 0
             or self._pending_bytes > self.max_pending_bytes
         ):
             # Fire-and-forget on the current backend via the SDK's sniffio-

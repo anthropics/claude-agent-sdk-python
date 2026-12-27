@@ -5,9 +5,10 @@ in the receive loop.
 
 from __future__ import annotations
 
+import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -22,6 +23,7 @@ from claude_agent_sdk import (
     MirrorErrorMessage,
     ResultMessage,
     SessionKey,
+    Transport,
     query,
 )
 from claude_agent_sdk._internal.query import Query
@@ -260,6 +262,57 @@ class TestTranscriptMirrorBatcher:
         )
         batcher.enqueue(_main_path(), [{"type": "x", "blob": "a" * 200}])
         await _wait_until(lambda: len(store.append_calls) == 1)
+
+    @pytest.mark.anyio
+    async def test_zero_byte_threshold_skips_encoding_and_still_flushes(self) -> None:
+        """When ``max_pending_bytes == 0``, ``enqueue()`` skips ``json.dumps``
+        size estimation while still scheduling an eager flush (even when
+        ``max_pending_entries`` remains at its default)."""
+        store = _RecordingStore()
+        batcher = TranscriptMirrorBatcher(
+            store=store,
+            projects_dir=PROJECTS_DIR,
+            on_error=_noop_error,
+            max_pending_bytes=0,
+        )
+        with patch(
+            "claude_agent_sdk._internal.transcript_mirror_batcher.json.dumps",
+            wraps=json.dumps,
+        ) as dumps_spy:
+            batcher.enqueue(_main_path("proj", "empty"), [])
+            batcher.enqueue(_main_path(), [{"type": "user", "n": 1}])
+            await _wait_until(lambda: len(store.append_calls) == 1)
+            batcher.enqueue(_main_path(), [{"type": "assistant", "n": 2}])
+            await _wait_until(lambda: len(store.append_calls) == 2)
+
+        assert dumps_spy.call_count == 0
+        assert batcher._pending == []
+        assert [k["session_id"] for k, _ in store.append_calls] == ["sess", "sess"]
+        assert [e["n"] for _, entries in store.append_calls for e in entries] == [1, 2]
+
+    @pytest.mark.anyio
+    async def test_positive_byte_threshold_estimates_size_when_entry_threshold_zero(
+        self,
+    ) -> None:
+        """Size estimation is skipped only when the byte threshold itself is
+        zero — a non-zero ``max_pending_bytes`` still estimates frame size even
+        if ``max_pending_entries == 0``."""
+        store = _RecordingStore()
+        batcher = TranscriptMirrorBatcher(
+            store=store,
+            projects_dir=PROJECTS_DIR,
+            on_error=_noop_error,
+            max_pending_entries=0,
+            max_pending_bytes=100,
+        )
+        with patch(
+            "claude_agent_sdk._internal.transcript_mirror_batcher.json.dumps",
+            wraps=json.dumps,
+        ) as dumps_spy:
+            batcher.enqueue(_main_path(), [{"type": "x"}])
+            await _wait_until(lambda: len(store.append_calls) == 1)
+
+        assert dumps_spy.call_count == 1
 
     @pytest.mark.anyio
     async def test_default_thresholds(self) -> None:
@@ -851,6 +904,118 @@ class TestReceiveLoopFramePeeling:
             assert store.append_calls[1][1] == [{"type": "assistant", "uuid": "a1"}]
 
         anyio.run(_test)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("flush_mode", "want_dumps_calls"),
+        [
+            ("eager", 0),
+            ("batched", 20),
+        ],
+    )
+    async def test_query_large_frames_skips_size_encoding_only_in_eager_mode(
+        self, flush_mode: Any, want_dumps_calls: int
+    ) -> None:
+        """Regression test for #1636: with ``session_store_flush="eager"``,
+        ``query()`` over 20 × 800 KiB ``transcript_mirror`` frames performs zero
+        batcher size-estimation ``json.dumps`` calls and stores all entries in
+        order; ``"batched"`` continues to estimate size once per frame."""
+        payload = "x" * (800 * 1024)
+        expected_entries: list[dict[str, Any]] = [
+            {
+                "type": "user",
+                "uuid": f"tool-{i}",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": f"tu-{i}",
+                            "content": payload,
+                        }
+                    ],
+                },
+            }
+            for i in range(20)
+        ]
+        frames: list[dict[str, Any]] = [
+            {
+                "type": "transcript_mirror",
+                "filePath": _main_path("proj", "sess"),
+                "entries": [entry],
+            }
+            for entry in expected_entries
+        ]
+
+        class _LocalMirrorTransport(Transport):
+            def __init__(self) -> None:
+                self._send, self._receive = anyio.create_memory_object_stream[
+                    dict[str, Any]
+                ](max_buffer_size=64)
+
+            async def connect(self) -> None:
+                pass
+
+            async def write(self, data: str) -> None:
+                line = json.loads(data)
+                if line["type"] == "control_request":
+                    await self._send.send(
+                        {
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": line["request_id"],
+                                "response": {},
+                            },
+                        }
+                    )
+                elif line["type"] == "user":
+                    for frame in frames:
+                        await self._send.send(frame)
+                    await self._send.send(_RESULT_MSG)
+
+            def read_messages(self) -> AsyncIterator[dict[str, Any]]:
+                return self._read()
+
+            async def _read(self) -> AsyncIterator[dict[str, Any]]:
+                async for msg in self._receive:
+                    yield msg
+
+            async def close(self) -> None:
+                self._send.close()
+
+            def is_ready(self) -> bool:
+                return True
+
+            async def end_input(self) -> None:
+                self._send.close()
+
+        store = InMemorySessionStore()
+        options = ClaudeAgentOptions(
+            session_store=store,
+            session_store_flush=flush_mode,
+            env={"CLAUDE_CONFIG_DIR": str(Path(PROJECTS_DIR).parent)},
+        )
+
+        dumps_spy = Mock(wraps=json.dumps)
+        with patch(
+            "claude_agent_sdk._internal.transcript_mirror_batcher.json",
+            Mock(dumps=dumps_spy),
+        ):
+            results = [
+                m
+                async for m in query(
+                    prompt="Hello",
+                    options=options,
+                    transport=_LocalMirrorTransport(),
+                )
+            ]
+
+        assert len(results) == 1
+        assert isinstance(results[0], ResultMessage)
+        assert dumps_spy.call_count == want_dumps_calls
+        stored = await store.load({"project_key": "proj", "session_id": "sess"})
+        assert stored == expected_entries
 
     def test_mirror_frames_dropped_when_no_session_store(self) -> None:
         """Without a session_store the batcher isn't attached; frames are

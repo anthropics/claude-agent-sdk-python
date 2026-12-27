@@ -13,6 +13,7 @@ import pytest
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    CLIConnectionError,
     HookContext,
     HookInput,
     HookJSONOutput,
@@ -497,4 +498,284 @@ class TestPromptWritten:
         )
 
         assert cli.events == ["call answered", "result end_turn", "input closed"]
+        assert _stop_reasons(messages) == ["end_turn"]
+
+    @pytest.mark.parametrize("backend", ["asyncio", "trio"])
+    @pytest.mark.parametrize("first_state", [None, "running"])
+    def test_write_failure_after_result_closes_input(
+        self, backend: str, first_state: str | None
+    ) -> None:
+        class _FailSecondWriteCli(_ResumedCli):
+            def __init__(self) -> None:
+                super().__init__(NOT_DEFERRED, stream_done, first_state=first_state)
+                self._user_writes = 0
+
+            async def write(self, data: str) -> None:
+                for line in data.splitlines():
+                    if json.loads(line)["type"] == "user":
+                        self._user_writes += 1
+                        if self._user_writes == 2:
+                            raise CLIConnectionError("stdin closed")
+                await super().write(data)
+
+        stream_done = anyio.Event()
+        cli = _FailSecondWriteCli()
+
+        async def prompt_stream() -> AsyncIterator[dict[str, Any]]:
+            yield {
+                "type": "user",
+                "message": {"role": "user", "content": "turn 1"},
+                "parent_tool_use_id": None,
+                "session_id": "",
+            }
+            stream_done.set()
+            await cli.result_sent.wait()
+            await _settle()
+            yield {
+                "type": "user",
+                "message": {"role": "user", "content": "turn 2"},
+                "parent_tool_use_id": None,
+                "session_id": "",
+            }
+
+        async def _test() -> list[Any]:
+            opts = ClaudeAgentOptions(resume="session", **_hooks())
+            with anyio.fail_after(1.5):
+                return [
+                    m
+                    async for m in query(
+                        prompt=prompt_stream(), options=opts, transport=cli
+                    )
+                ]
+
+        messages = anyio.run(_test, backend=backend)
+
+        assert cli.events == ["call answered", "result end_turn", "input closed"]
+        assert _stop_reasons(messages) == ["end_turn"]
+
+    @pytest.mark.parametrize("backend", ["asyncio", "trio"])
+    def test_write_failure_while_running_rearms_run_end_ceiling(
+        self, backend: str
+    ) -> None:
+        class _RunningAfterResultCli(Transport):
+            def __init__(self) -> None:
+                self.events: list[str] = []
+                self.result_sent = anyio.Event()
+                self._turn1_written = anyio.Event()
+                self._input_closed = anyio.Event()
+                self._user_writes = 0
+                self._send, self._receive = anyio.create_memory_object_stream[
+                    dict[str, Any]
+                ](max_buffer_size=16)
+
+            async def connect(self) -> None:
+                pass
+
+            def is_ready(self) -> bool:
+                return True
+
+            async def write(self, data: str) -> None:
+                for line in data.splitlines():
+                    frame = json.loads(line)
+                    if (
+                        frame["type"] == "control_request"
+                        and frame["request"]["subtype"] == "initialize"
+                    ):
+                        await self._send.send(
+                            {
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": frame["request_id"],
+                                    "response": RUNNING_AT_CONNECT,
+                                },
+                            }
+                        )
+                    elif frame["type"] == "user":
+                        self._user_writes += 1
+                        if self._user_writes == 1:
+                            self._turn1_written.set()
+                        elif self._user_writes == 2:
+                            raise CLIConnectionError("stdin closed")
+
+            async def end_input(self) -> None:
+                self.events.append("input closed")
+                self._input_closed.set()
+
+            async def close(self) -> None:
+                self._input_closed.set()
+
+            def read_messages(self) -> AsyncIterator[dict[str, Any]]:
+                return self._run()
+
+            async def _run(self) -> AsyncIterator[dict[str, Any]]:
+                yield await self._receive.receive()
+                yield _state("running")
+                await self._turn1_written.wait()
+                await _settle()
+                self.events.append("result end_turn")
+                self.result_sent.set()
+                yield _result("end_turn")
+                await self._input_closed.wait()
+
+        cli = _RunningAfterResultCli()
+
+        async def prompt_stream() -> AsyncIterator[dict[str, Any]]:
+            yield {
+                "type": "user",
+                "message": {"role": "user", "content": "turn 1"},
+                "parent_tool_use_id": None,
+                "session_id": "",
+            }
+            await cli.result_sent.wait()
+            await _settle()
+            yield {
+                "type": "user",
+                "message": {"role": "user", "content": "turn 2"},
+                "parent_tool_use_id": None,
+                "session_id": "",
+            }
+
+        async def _test() -> list[Any]:
+            opts = ClaudeAgentOptions(
+                resume="session",
+                env={"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "100"},
+                **_hooks(),
+            )
+            with anyio.fail_after(1.5):
+                return [
+                    m
+                    async for m in query(
+                        prompt=prompt_stream(), options=opts, transport=cli
+                    )
+                ]
+
+        messages = anyio.run(_test, backend=backend)
+
+        assert cli.events == ["result end_turn", "input closed"]
+        assert _stop_reasons(messages) == ["end_turn"]
+
+    @pytest.mark.parametrize("backend", ["asyncio", "trio"])
+    @pytest.mark.parametrize("mid_write_event", ["result", "idle"])
+    def test_write_failure_preserves_concurrent_read_updates(
+        self, backend: str, mid_write_event: str
+    ) -> None:
+        class _ConcurrentMidWriteCli(Transport):
+            def __init__(self) -> None:
+                self.events: list[str] = []
+                self.turn1_ready = anyio.Event()
+                self.write2_started = anyio.Event()
+                self.write2_may_fail = anyio.Event()
+                self.write2_failed = anyio.Event()
+                self._turn1_written = anyio.Event()
+                self._input_closed = anyio.Event()
+                self._user_writes = 0
+                self._send, self._receive = anyio.create_memory_object_stream[
+                    dict[str, Any]
+                ](max_buffer_size=16)
+
+            async def connect(self) -> None:
+                pass
+
+            def is_ready(self) -> bool:
+                return True
+
+            async def write(self, data: str) -> None:
+                for line in data.splitlines():
+                    frame = json.loads(line)
+                    if (
+                        frame["type"] == "control_request"
+                        and frame["request"]["subtype"] == "initialize"
+                    ):
+                        await self._send.send(
+                            {
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": frame["request_id"],
+                                    "response": RUNNING_AT_CONNECT,
+                                },
+                            }
+                        )
+                    elif frame["type"] == "user":
+                        self._user_writes += 1
+                        if self._user_writes == 1:
+                            self._turn1_written.set()
+                        elif self._user_writes == 2:
+                            self.write2_started.set()
+                            await self.write2_may_fail.wait()
+                            await _settle()
+                            self.write2_failed.set()
+                            raise CLIConnectionError("stdin closed")
+
+            async def end_input(self) -> None:
+                self.events.append("input closed")
+                self._input_closed.set()
+
+            async def close(self) -> None:
+                self._input_closed.set()
+
+            def read_messages(self) -> AsyncIterator[dict[str, Any]]:
+                return self._run()
+
+            async def _run(self) -> AsyncIterator[dict[str, Any]]:
+                yield await self._receive.receive()
+                yield _state("running")
+                await self._turn1_written.wait()
+                await _settle()
+                if mid_write_event == "result":
+                    # Turn 1 result arrives while turn 2 write() is suspended,
+                    # then idle arrives after write() raises.
+                    self.turn1_ready.set()
+                    await self.write2_started.wait()
+                    self.events.append("result end_turn")
+                    yield _result("end_turn")
+                    self.write2_may_fail.set()
+                    await self.write2_failed.wait()
+                    await _settle()
+                    self.events.append("idle")
+                    yield _state("idle")
+                else:
+                    # Turn 1 result arrived while running; idle lands while
+                    # turn 2 write() is suspended before write() raises.
+                    self.events.append("result end_turn")
+                    yield _result("end_turn")
+                    self.turn1_ready.set()
+                    await self.write2_started.wait()
+                    self.events.append("idle")
+                    yield _state("idle")
+                    self.write2_may_fail.set()
+                await self._input_closed.wait()
+
+        cli = _ConcurrentMidWriteCli()
+
+        async def prompt_stream() -> AsyncIterator[dict[str, Any]]:
+            yield {
+                "type": "user",
+                "message": {"role": "user", "content": "turn 1"},
+                "parent_tool_use_id": None,
+                "session_id": "",
+            }
+            await cli.turn1_ready.wait()
+            await _settle()
+            yield {
+                "type": "user",
+                "message": {"role": "user", "content": "turn 2"},
+                "parent_tool_use_id": None,
+                "session_id": "",
+            }
+
+        async def _test() -> list[Any]:
+            opts = ClaudeAgentOptions(resume="session", **_hooks())
+            with anyio.fail_after(1.5):
+                return [
+                    m
+                    async for m in query(
+                        prompt=prompt_stream(), options=opts, transport=cli
+                    )
+                ]
+
+        messages = anyio.run(_test, backend=backend)
+
+        assert cli.events == ["result end_turn", "idle", "input closed"]
         assert _stop_reasons(messages) == ["end_turn"]

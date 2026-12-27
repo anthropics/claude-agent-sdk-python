@@ -258,6 +258,20 @@ class TestHelpers:
         head = json.dumps({"type": "user", "message": {"content": text}}) + "\n"
         assert _extract_first_prompt_from_head(head) == text
 
+    def test_extract_first_prompt_bash_input_containing_command_name(self):
+        """Markup inside the command is part of the command, not a slash tag."""
+        cmd = 'grep "<command-name>test</command-name>" sample.txt'
+        head = (
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {"content": f"<bash-input>{cmd}</bash-input>"},
+                }
+            )
+            + "\n"
+        )
+        assert _extract_first_prompt_from_head(head) == f"! {cmd}"
+
     def test_extract_first_prompt_bash_input_truncated(self):
         cmd = "echo " + "x" * 260
         head = (

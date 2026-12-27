@@ -99,16 +99,17 @@ def _fold_first_prompt(data: dict[str, Any], entry: dict[str, Any]) -> None:
         result = raw.replace("\n", " ").strip()
         if not result:
             continue
-        cmd_match = _COMMAND_NAME_RE.search(result)
-        if cmd_match:
-            if not data.get("command_fallback"):
-                data["command_fallback"] = cmd_match.group(1)
-            continue
         bash_match = _BASH_INPUT_RE.fullmatch(result)
         if bash_match:
             result = f"! {bash_match.group(1).strip()}"
-        elif _SKIP_FIRST_PROMPT_PATTERN.match(result):
-            continue
+        else:
+            cmd_match = _COMMAND_NAME_RE.search(result)
+            if cmd_match:
+                if not data.get("command_fallback"):
+                    data["command_fallback"] = cmd_match.group(1)
+                continue
+            if _SKIP_FIRST_PROMPT_PATTERN.match(result):
+                continue
         if len(result) > 200:
             result = result[:200].rstrip() + "\u2026"
         data["first_prompt"] = result

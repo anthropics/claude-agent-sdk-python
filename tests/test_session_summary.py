@@ -241,6 +241,12 @@ class TestFoldSessionSummary:
         s = fold_session_summary(None, KEY, [_user(text)])
         assert s["data"]["first_prompt"] == text
 
+    def test_first_prompt_bash_input_containing_command_name(self) -> None:
+        cmd = 'grep "<command-name>test</command-name>" sample.txt'
+        s = fold_session_summary(None, KEY, [_user(f"<bash-input>{cmd}</bash-input>")])
+        assert s["data"]["first_prompt"] == f"! {cmd}"
+        assert "command_fallback" not in s["data"]
+
     def test_first_prompt_bash_input_truncated(self) -> None:
         cmd = "echo " + "x" * 260
         s = fold_session_summary(None, KEY, [_user(f"<bash-input>{cmd}</bash-input>")])

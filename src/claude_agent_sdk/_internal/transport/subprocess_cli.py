@@ -92,6 +92,47 @@ _SANDBOX_COMBINED_LISTS = frozenset(
 _SANDBOX_REPLACED_WHOLE = frozenset({"ripgrep", "network.tlsTerminate"})
 
 
+# The sandbox keys that the merge below was written for. A list or object under
+# any other key may limit something that the merge would drop, so it is refused.
+_SANDBOX_MERGEABLE_KEYS = frozenset(
+    {
+        "excludedCommands",
+        "ignoreViolations",
+        "ripgrep",
+        "network.allowedDomains",
+        "network.deniedDomains",
+        "network.allowUnixSockets",
+        "network.allowMachLookup",
+        "network.tlsTerminate",
+        "filesystem.allowWrite",
+        "filesystem.denyWrite",
+        "filesystem.denyRead",
+        "filesystem.allowRead",
+        "credentials.files",
+        "credentials.envVars",
+        "credentials.awsPairs",
+        "credentials.sigv4",
+    }
+)
+_SANDBOX_GROUPS = frozenset({"network", "filesystem", "credentials"})
+
+
+def _unmergeable_keys(block: dict[str, Any], path: str = "") -> list[str]:
+    """Return the dotted paths of the lists and objects that can't be merged."""
+    found: list[str] = []
+    for key, value in block.items():
+        key_path = f"{path}{key}"
+        if key_path in _SANDBOX_GROUPS:
+            # Claude Code reports a group that isn't an object.
+            if isinstance(value, dict):
+                found += _unmergeable_keys(value, f"{key_path}.")
+        elif (
+            isinstance(value, (dict, list)) and key_path not in _SANDBOX_MERGEABLE_KEYS
+        ):
+            found.append(key_path)
+    return found
+
+
 def _without_none(value: Any) -> Any:
     """Copy a value from the sandbox option, leaving out every None.
 
@@ -186,6 +227,14 @@ def _merge_sandbox_settings(
     for this call, so it may be changed. ``home`` is what ``~`` stands for.
     """
     option = _without_none(sandbox)
+    if isinstance(base, dict) and base:
+        keys = sorted({*_unmergeable_keys(base), *_unmergeable_keys(option)})
+        if keys:
+            raise CLIConnectionError(
+                "The settings and sandbox options both configure the sandbox, and "
+                f"the SDK can't combine {', '.join(keys)} without risking the loss "
+                "of a limit. Put the whole sandbox configuration in one of the two."
+            )
     merged = _merge_sandbox_block(base, option)
 
     option_filesystem = option.get("filesystem")

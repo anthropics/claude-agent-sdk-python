@@ -311,6 +311,77 @@ class TestSandboxMerge:
         assert "failIfUnavailable" not in result
 
 
+class TestKeysTheMergeDoesNotKnow:
+    @pytest.mark.parametrize(
+        ("inline", "option", "named"),
+        [
+            (
+                {"network": {"deny": ["a.com"]}},
+                {"network": {"deny": ["b.com"]}},
+                "network.deny",
+            ),
+            (
+                {"filesystem": {"deny": ["~/a"]}},
+                {"filesystem": {"denyRead": ["~/b"]}},
+                "filesystem.deny",
+            ),
+            (
+                {"filesystem": {"disabled": True}},
+                {"future": {"files": [{"path": "~/b", "mode": "deny"}]}},
+                "future",
+            ),
+            (
+                {"network": {"httpProxyPort": 8080}},
+                {"network": {"ask": ["b.com"]}},
+                "network.ask",
+            ),
+            ({"filesystem": {"deny": ["./a"]}}, {"enabled": True}, "filesystem.deny"),
+            ({"enabled": True}, {"future": ("x",)}, "future"),
+            (
+                {"network": {"httpProxyPort": 1}},
+                {"network": {"allow": []}},
+                "network.allow",
+            ),
+            ({"filesystem": {"deny": ["./a"]}}, {}, "filesystem.deny"),
+        ],
+    )
+    def test_combining_them_raises(self, inline: Any, option: Any, named: str):
+        with pytest.raises(CLIConnectionError, match=f"can't combine {named} "):
+            merged_sandbox(inline, option)
+
+    def test_every_one_is_named(self):
+        with pytest.raises(CLIConnectionError, match=r"future, network\.deny "):
+            merged_sandbox(
+                {"future": {"names": ["A"]}},
+                {"network": {"deny": ["b.com"]}},
+            )
+
+    @pytest.mark.parametrize("settings", [None, "{}", '{"sandbox": {}}'])
+    def test_option_alone_is_sent_as_written(self, settings: str | None):
+        option: Any = {"network": {"deny": ["b.com"]}, "future": {"names": ["A"]}}
+        assert settings_arg(settings=settings, sandbox=option)["sandbox"] == option
+
+    def test_settings_alone_are_sent_as_written(self):
+        sandbox = {"network": {"deny": ["a.com"]}}
+        sent = settings_arg(settings=json.dumps({"sandbox": sandbox}))
+        assert sent["sandbox"] == sandbox
+
+    def test_switches_are_merged(self):
+        assert merged_sandbox(
+            {"futureSwitch": True, "network": {"futureMode": "all"}},
+            {"network": {"allowedDomains": ["b.com"]}},
+        ) == {
+            "futureSwitch": True,
+            "network": {"futureMode": "all", "allowedDomains": ["b.com"]},
+        }
+
+    def test_file_with_them_raises(self, tmp_path: Path):
+        file = tmp_path / "settings.json"
+        file.write_text('{"sandbox": {"filesystem": {"deny": ["./private"]}}}')
+        with pytest.raises(CLIConnectionError, match=r"filesystem\.deny"):
+            settings_arg(settings=str(file), sandbox={"enabled": True})
+
+
 class TestSandboxFilesystemDisabled:
     @pytest.mark.parametrize(
         "option",

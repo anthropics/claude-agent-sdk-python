@@ -55,10 +55,14 @@ def parse_message(data: dict[str, Any]) -> Message | None:
         data: Raw message dictionary from CLI output
 
     Returns:
-        Parsed Message object
+        Parsed Message object, or ``None`` when the message ``type`` is not one
+        this SDK version recognizes. Unknown types are skipped (logged at debug
+        level) so that a newer CLI does not break an older SDK.
 
     Raises:
-        MessageParseError: If parsing fails or message type is unrecognized
+        MessageParseError: If ``data`` is not a dict or has no ``type`` field,
+            or if a message of a recognized type is missing a required field or
+            has malformed content blocks
     """
     if not isinstance(data, dict):
         raise MessageParseError(

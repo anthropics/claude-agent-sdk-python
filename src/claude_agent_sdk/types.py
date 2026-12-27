@@ -1,5 +1,6 @@
 """Type definitions for Claude SDK."""
 
+import json
 import sys
 import warnings
 from collections.abc import Awaitable, Callable, Mapping
@@ -134,7 +135,9 @@ def _serialize_agents(
     ``AgentDefinition`` values pass through ``asdict``. A mapping is converted
     with ``AgentDefinition(**value)``. ``None`` fields are omitted. An unknown
     key, a missing required field, a required field set to ``None``, or any
-    other value type raises ``TypeError`` naming the agent.
+    other value type raises ``TypeError`` naming the agent. So does a field
+    value that ``json.dumps`` cannot encode, such as a ``set`` for ``tools``;
+    that error also names the field.
     """
     if not agents:
         return None
@@ -167,9 +170,15 @@ def _serialize_agents(
                 f"agents[{name!r}]: expected AgentDefinition or mapping, "
                 f"got {type(agent).__name__}"
             )
-        serialized[name] = {
-            k: v for k, v in asdict(definition).items() if v is not None
-        }
+        payload = {k: v for k, v in asdict(definition).items() if v is not None}
+        for key, value in payload.items():
+            try:
+                json.dumps(value)
+            except (TypeError, ValueError) as e:
+                raise TypeError(
+                    f"agents[{name!r}]: field {key!r} is not JSON serializable: {e}"
+                ) from e
+        serialized[name] = payload
     return serialized
 
 

@@ -115,6 +115,98 @@ def test_agent_definition_required_field_none_names_agent():
         _serialize_agents({"reviewer": agent})
 
 
+def test_set_tools_in_mapping_names_agent_and_field():
+    with pytest.raises(
+        TypeError,
+        match=r"agents\['reviewer'\]: field 'tools' is not JSON serializable",
+    ):
+        _serialize_agents(
+            {
+                "reviewer": {
+                    "description": "Reviews code",
+                    "prompt": "You review code.",
+                    "tools": {"Read"},
+                }
+            }
+        )
+
+
+def test_set_tools_in_agent_definition_names_agent_and_field():
+    agent = AgentDefinition(
+        description="Reviews code",
+        prompt="You review code.",
+        tools={"Read"},  # type: ignore[arg-type]
+    )
+    with pytest.raises(
+        TypeError,
+        match=r"agents\['reviewer'\]: field 'tools' is not JSON serializable",
+    ):
+        _serialize_agents({"reviewer": agent})
+
+
+def test_unencodable_nested_mcp_server_names_agent_and_field():
+    with pytest.raises(
+        TypeError,
+        match=r"agents\['reviewer'\]: field 'mcpServers' is not JSON serializable",
+    ):
+        _serialize_agents(
+            {
+                "reviewer": {
+                    "description": "Reviews code",
+                    "prompt": "You review code.",
+                    "mcpServers": [{"srv": {"command": "x", "args": {"a"}}}],
+                }
+            }
+        )
+
+
+def test_tuple_tools_still_serialize():
+    result = _serialize_agents(
+        {
+            "reviewer": {
+                "description": "Reviews code",
+                "prompt": "You review code.",
+                "tools": ("Read", "Grep"),
+            }
+        }
+    )
+    assert result is not None
+    assert json.loads(json.dumps(result))["reviewer"]["tools"] == ["Read", "Grep"]
+
+
+def test_unencodable_agent_does_not_start_transport():
+    """A set-valued field fails before either client path builds a transport."""
+    options = ClaudeAgentOptions(
+        agents={
+            "reviewer": {
+                "description": "Reviews code",
+                "prompt": "You review code.",
+                "tools": {"Read"},
+            }
+        }
+    )
+
+    async def _query():
+        with patch(
+            "claude_agent_sdk._internal.client.SubprocessCLITransport"
+        ) as mock_transport_class:
+            with pytest.raises(TypeError, match=r"agents\['reviewer'\]: field 'tools'"):
+                async for _ in query(prompt="hi", options=options):
+                    pass
+            mock_transport_class.assert_not_called()
+
+    async def _sdk_client():
+        with patch(
+            "claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport"
+        ) as mock_transport_class:
+            with pytest.raises(TypeError, match=r"agents\['reviewer'\]: field 'tools'"):
+                await ClaudeSDKClient(options=options).connect()
+            mock_transport_class.assert_not_called()
+
+    anyio.run(_query)
+    anyio.run(_sdk_client)
+
+
 def test_non_mapping_names_agent_and_type():
     with pytest.raises(TypeError, match=r"agents\['reviewer'\].*\bstr\b"):
         _serialize_agents({"reviewer": "nope"})

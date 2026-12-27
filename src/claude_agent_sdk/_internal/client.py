@@ -9,11 +9,11 @@ from typing import Any
 from ..types import (
     ClaudeAgentOptions,
     Message,
-    _configure_can_use_tool,
     _hooks_to_internal_format,
 )
 from .message_parser import parse_message
-from .query import Query, stamp_user_message
+from .permissions import configure_can_use_tool
+from .query import Query, run_end_ceiling_ms, stamp_user_message
 from .session_resume import (
     MaterializedResume,
     apply_materialized_options,
@@ -78,7 +78,7 @@ class InternalClient:
         materialized: MaterializedResume | None,
     ) -> AsyncGenerator[Message, None]:
         # Validate and configure permission settings (matching TypeScript SDK logic)
-        configured_options = _configure_can_use_tool(options)
+        configured_options = configure_can_use_tool(options)
 
         if materialized is not None:
             configured_options = apply_materialized_options(
@@ -151,7 +151,11 @@ class InternalClient:
             system_prompt_snapshot=system_prompt_snapshot,
             skills=configured_options.skills,
             forward_subagent_text=configured_options.forward_subagent_text,
+            ask_when_auto_mode_cannot_check=(
+                configured_options.ask_when_auto_mode_cannot_check
+            ),
             verbatim_prompts=configured_options.verbatim_prompts,
+            run_end_ceiling_ms=run_end_ceiling_ms(configured_options.env),
         )
 
         if configured_options.session_store is not None:

@@ -11,7 +11,6 @@ import logging
 import os
 import re
 import subprocess
-import sys
 import time
 import unicodedata
 from datetime import datetime
@@ -101,13 +100,18 @@ def _simple_hash(s: str) -> str:
     return "".join(reversed(out))
 
 
+def _full_sanitize(name: str) -> str:
+    """The sanitized form of a path, before any truncation."""
+    return _SANITIZE_RE.sub("-", name)
+
+
 def _sanitize_path(name: str) -> str:
     """Makes a string safe for use as a directory name.
 
     Replaces all non-alphanumeric characters with hyphens. For paths
     exceeding MAX_SANITIZED_LENGTH, truncates and appends a hash suffix.
     """
-    sanitized = _SANITIZE_RE.sub("-", name)
+    sanitized = _full_sanitize(name)
     if len(sanitized) <= MAX_SANITIZED_LENGTH:
         return sanitized
     h = _simple_hash(name)
@@ -154,14 +158,77 @@ def _canonicalize_path(d: str) -> str:
         return unicodedata.normalize("NFC", d)
 
 
+def _parse_entry(line: str | bytes) -> dict[str, Any]:
+    """Parses one transcript line, or returns {} if it is not a JSON object."""
+    try:
+        parsed = json.loads(line)
+    except (ValueError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _read_session_project_path(file_path: Path) -> str | None:
+    """Returns the project path a session file was stored under, if recorded.
+
+    That is the last "relocated" stamp (the CLI's /cd keeps the original cwd
+    on earlier entries), else the first entry's ``cwd``. Lines are parsed and
+    only top-level fields count, because tool inputs and results are nested
+    objects that can carry the same keys earlier in the line.
+    """
+    lite = _read_session_lite(file_path)
+    if lite is None:
+        return None
+    for line in reversed(lite.tail.split("\n")):
+        if '"relocatedCwd"' in line:
+            entry = _parse_entry(line)
+            cwd = entry.get("relocatedCwd")
+            if entry.get("type") == "relocated" and isinstance(cwd, str):
+                return cwd
+    # Line by line rather than from lite.head: a long first prompt can push the
+    # first complete entry with a cwd past the head window.
+    try:
+        with file_path.open("rb") as f:
+            for raw in f:
+                if b'"cwd"' in raw:
+                    cwd = _parse_entry(raw).get("cwd")
+                    if isinstance(cwd, str):
+                        return cwd
+    except OSError:
+        pass
+    return None
+
+
+def _dir_belongs_to_project(project_dir: Path, project_path: str) -> bool:
+    """Checks whether any session in project_dir was stored under project_path.
+
+    Paths are compared in their full sanitized form, as the TypeScript SDK
+    does. A directory with no recorded path does not match.
+    """
+    wanted = os.path.normcase(_full_sanitize(project_path))
+    try:
+        files = [
+            f for f in project_dir.iterdir() if f.suffix == ".jsonl" and f.is_file()
+        ]
+    except OSError:
+        return False
+    for file_path in files:
+        cwd = _read_session_project_path(file_path)
+        if not cwd:
+            continue
+        found = _full_sanitize(unicodedata.normalize("NFC", cwd))
+        if os.path.normcase(found) == wanted:
+            return True
+    return False
+
+
 def _find_project_dir(project_path: str) -> Path | None:
     """Finds the project directory for a given path.
 
-    Tolerates hash mismatches for long paths (>200 chars). The CLI uses
-    Bun.hash while the SDK under Node.js uses simpleHash — for paths that
-    exceed MAX_SANITIZED_LENGTH, these produce different directory suffixes.
-    This function falls back to prefix-based scanning when the exact match
-    doesn't exist.
+    Tolerates hash mismatches for long paths (>200 chars): older CLI builds
+    used Bun.hash for the directory suffix where this SDK uses simpleHash.
+    When the exact match doesn't exist, this falls back to directories with
+    the same 200-char prefix. Two long paths can share that prefix, so a
+    candidate is returned only if its sessions record this path.
     """
     exact = _get_project_dir(project_path)
     if exact.is_dir():
@@ -173,14 +240,18 @@ def _find_project_dir(project_path: str) -> Path | None:
     if len(sanitized) <= MAX_SANITIZED_LENGTH:
         return None
 
-    prefix = sanitized[:MAX_SANITIZED_LENGTH]
-    projects_dir = _get_projects_dir()
+    prefix = os.path.normcase(sanitized[:MAX_SANITIZED_LENGTH] + "-")
     try:
-        for entry in projects_dir.iterdir():
-            if entry.is_dir() and entry.name.startswith(prefix + "-"):
-                return entry
+        candidates = sorted(
+            entry
+            for entry in _get_projects_dir().iterdir()
+            if os.path.normcase(entry.name).startswith(prefix)
+        )
     except OSError:
-        pass
+        return None
+    for entry in candidates:
+        if _dir_belongs_to_project(entry, project_path):
+            return entry
     return None
 
 
@@ -602,59 +673,19 @@ def _list_sessions_for_project(
         sessions = _read_sessions_from_dir(project_dir, canonical_dir)
         return _apply_sort_limit_offset(sessions, limit, offset)
 
-    # Worktree-aware scanning: find all project dirs matching any worktree
-    projects_dir = _get_projects_dir()
-    case_insensitive = sys.platform == "win32"
-
-    # Sort worktree paths by sanitized prefix length (longest first) so
-    # more specific matches take priority over shorter ones
-    indexed = []
-    for wt in worktree_paths:
-        sanitized = _sanitize_path(wt)
-        prefix = sanitized.lower() if case_insensitive else sanitized
-        indexed.append((wt, prefix))
-    indexed.sort(key=lambda x: len(x[1]), reverse=True)
-
-    try:
-        all_dirents = [e for e in projects_dir.iterdir() if e.is_dir()]
-    except OSError:
-        # Fall back to single project dir
-        project_dir = _find_project_dir(canonical_dir)
-        if project_dir is None:
-            return _apply_sort_limit_offset([], limit, offset)
-        sessions = _read_sessions_from_dir(project_dir, canonical_dir)
-        return _apply_sort_limit_offset(sessions, limit, offset)
-
+    # The user's actual directory first (handles subdirectories like
+    # /repo/packages/my-app), then each worktree, resolved the same way as
+    # get_session_info and the mutation helpers resolve them.
     all_sessions: list[SDKSessionInfo] = []
     seen_dirs: set[str] = set()
-
-    # Always include the user's actual directory (handles subdirectories
-    # like /repo/packages/my-app that won't match worktree root prefixes)
-    canonical_project_dir = _find_project_dir(canonical_dir)
-    if canonical_project_dir is not None:
-        dir_base = canonical_project_dir.name
-        seen_dirs.add(dir_base.lower() if case_insensitive else dir_base)
-        sessions = _read_sessions_from_dir(canonical_project_dir, canonical_dir)
-        all_sessions.extend(sessions)
-
-    for entry in all_dirents:
-        dir_name = entry.name.lower() if case_insensitive else entry.name
-        if dir_name in seen_dirs:
+    for path in [canonical_dir, *worktree_paths]:
+        project_dir = _find_project_dir(path)
+        if project_dir is None:
             continue
-
-        for wt_path, prefix in indexed:
-            # Only use startswith for truncated paths (>MAX_SANITIZED_LENGTH)
-            # where a hash suffix follows. For short paths, require exact match
-            # to avoid /root/project matching /root/project-foo.
-            is_match = dir_name == prefix or (
-                len(prefix) >= MAX_SANITIZED_LENGTH
-                and dir_name.startswith(prefix + "-")
-            )
-            if is_match:
-                seen_dirs.add(dir_name)
-                sessions = _read_sessions_from_dir(entry, wt_path)
-                all_sessions.extend(sessions)
-                break
+        dir_name = os.path.normcase(project_dir.name)
+        if dir_name not in seen_dirs:
+            seen_dirs.add(dir_name)
+            all_sessions.extend(_read_sessions_from_dir(project_dir, path))
 
     deduped = _deduplicate_by_session_id(all_sessions)
     return _apply_sort_limit_offset(deduped, limit, offset)
@@ -933,7 +964,9 @@ def _build_conversation_chain(
 ) -> list[_TranscriptEntry]:
     """Builds the conversation chain by finding the leaf and walking parentUuid.
 
-    Returns messages in chronological order (root -> leaf).
+    Returns messages in chronological order (root -> leaf). Tool calls and
+    tool results that the walk skipped because the turn ran its tools in
+    parallel are put back by ``_recover_orphaned_parallel_tool_results``.
 
     Note: logicalParentUuid (set on compact_boundary entries) is intentionally
     NOT followed. This matches VS Code IDE behavior — post-compaction, the
@@ -1017,7 +1050,230 @@ def _build_conversation_chain(
         chain_cur = by_uuid.get(parent) if parent else None
 
     chain.reverse()
-    return chain
+    return _recover_orphaned_parallel_tool_results(by_uuid, chain, chain_seen)
+
+
+def _assistant_message_id(entry: _TranscriptEntry) -> str | None:
+    """Returns the API ``message.id`` of an assistant entry, if it has one."""
+    if entry.get("type") != "assistant":
+        return None
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return None
+    message_id = message.get("id")
+    return message_id if isinstance(message_id, str) and message_id else None
+
+
+def _content_block_ids(
+    entry: _TranscriptEntry, block_type: str, id_field: str
+) -> list[str]:
+    """Returns ``id_field`` of each ``block_type`` content block in an entry."""
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return []
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    ids: list[str] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == block_type:
+            block_id = block.get(id_field)
+            if isinstance(block_id, str):
+                ids.append(block_id)
+    return ids
+
+
+def _is_tool_result_entry(entry: _TranscriptEntry) -> bool:
+    """Returns True for a user entry with a parent that carries a tool_result."""
+    if entry.get("type") != "user":
+        return False
+    parent = entry.get("parentUuid")
+    if not isinstance(parent, str) or not parent:
+        return False
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(block, dict) and block.get("type") == "tool_result"
+        for block in content
+    )
+
+
+def _same_writer(a: _TranscriptEntry, b: _TranscriptEntry) -> bool:
+    """Returns True if two entries were written by the same (sub)agent."""
+    return bool(a.get("isSidechain")) == bool(b.get("isSidechain")) and a.get(
+        "agentId"
+    ) == b.get("agentId")
+
+
+def _timestamp_sort_key(entry: _TranscriptEntry) -> str:
+    timestamp = entry.get("timestamp")
+    return timestamp if isinstance(timestamp, str) else ""
+
+
+def _recover_orphaned_parallel_tool_results(
+    by_uuid: dict[str, _TranscriptEntry],
+    chain: list[_TranscriptEntry],
+    seen: set[str],
+) -> list[_TranscriptEntry]:
+    """Puts back the tool calls and results a parallel turn left off the chain.
+
+    The CLI writes one assistant entry per content block, so a response with
+    N parallel tool calls is N assistant entries that share ``message.id``
+    and are chained one after another. Each tool_result entry's
+    ``parentUuid`` is its own call's assistant entry, so the results fan out
+    from different parents and the transcript forks. The ``parentUuid`` walk
+    follows only the branch the next turn continued from: it keeps one
+    result, and drops every call written after the one that result answers.
+
+    For each response on the chain, this collects its assistant entries and
+    their tool results that the walk did not reach, and inserts them right
+    after the response's last entry on the chain, so the response stays in
+    one piece and every result follows its call. Mirrors the TypeScript
+    SDK's ``getSessionMessages``.
+
+    ``seen`` is the set of uuids on ``chain``; recovered uuids are added to it.
+    """
+    chain_assistants = [e for e in chain if e.get("type") == "assistant"]
+    if not chain_assistants:
+        return chain
+
+    # Anchor = the last on-chain entry of each response. chain_assistants is
+    # in chain order, so later entries overwrite earlier ones.
+    anchor_by_message_id: dict[str, _TranscriptEntry] = {}
+    for entry in chain_assistants:
+        message_id = _assistant_message_id(entry)
+        if message_id:
+            anchor_by_message_id[message_id] = entry
+    if not anchor_by_message_id:
+        return chain
+
+    # Group every assistant entry by response, and record which entry made
+    # each tool call. A tool_use id claimed by two different responses is
+    # ambiguous (None) and is never used to place a result.
+    siblings_by_message_id: dict[str, list[_TranscriptEntry]] = {}
+    call_owner: dict[str, _TranscriptEntry | None] = {}
+    tool_result_entries: list[_TranscriptEntry] = []
+    for entry in by_uuid.values():
+        message_id = _assistant_message_id(entry)
+        if message_id:
+            siblings_by_message_id.setdefault(message_id, []).append(entry)
+            for call_id in _content_block_ids(entry, "tool_use", "id"):
+                if call_id not in call_owner:
+                    call_owner[call_id] = entry
+                    continue
+                owner = call_owner[call_id]
+                same_response = (
+                    owner is not None and _assistant_message_id(owner) == message_id
+                )
+                call_owner[call_id] = entry if same_response else None
+        elif _is_tool_result_entry(entry):
+            tool_result_entries.append(entry)
+
+    # Index each tool result under the assistant entries it may belong to:
+    # its parent, its sourceToolAssistantUUID, and the owner of each call it
+    # answers. The last two only count when written by the same agent.
+    results_by_assistant: dict[str, list[_TranscriptEntry]] = {}
+    for result in tool_result_entries:
+        results_by_assistant.setdefault(result["parentUuid"], []).append(result)
+        source = result.get("sourceToolAssistantUUID")
+        if isinstance(source, str):
+            source_entry = by_uuid.get(source)
+            if source_entry is not None and _same_writer(result, source_entry):
+                results_by_assistant.setdefault(source, []).append(result)
+        for call_id in _content_block_ids(result, "tool_result", "tool_use_id"):
+            owner = call_owner.get(call_id)
+            if owner is not None and _same_writer(result, owner):
+                results_by_assistant.setdefault(owner["uuid"], []).append(result)
+
+    # Only needed to place strays, which are rare: built on first use.
+    answered_on_chain: set[str] | None = None
+    file_position: dict[str, int] | None = None
+
+    processed: set[str] = set()
+    inserts: dict[str, list[_TranscriptEntry]] = {}
+    for assistant in chain_assistants:
+        message_id = _assistant_message_id(assistant)
+        if not message_id or message_id in processed:
+            continue
+        processed.add(message_id)
+
+        group = siblings_by_message_id.get(message_id, [assistant])
+        member_uuids = {member["uuid"] for member in group}
+        orphaned_siblings = [m for m in group if m["uuid"] not in seen]
+        orphaned_results: list[_TranscriptEntry] = []
+        # Results indexed under this response whose parent is not one of its
+        # entries: recovered only if they answer a still-unanswered call.
+        strays: list[_TranscriptEntry] = []
+        collected: set[str] = set()
+        for member in group:
+            for result in results_by_assistant.get(member["uuid"], ()):
+                if result["uuid"] in seen or result["uuid"] in collected:
+                    continue
+                collected.add(result["uuid"])
+                if result["parentUuid"] in member_uuids:
+                    orphaned_results.append(result)
+                else:
+                    strays.append(result)
+
+        if strays:
+            if answered_on_chain is None or file_position is None:
+                answered_on_chain = {
+                    call_id
+                    for entry in chain
+                    for call_id in _content_block_ids(
+                        entry, "tool_result", "tool_use_id"
+                    )
+                }
+                file_position = {uid: i for i, uid in enumerate(by_uuid)}
+            answered = set(answered_on_chain)
+            for result in orphaned_results:
+                answered.update(
+                    _content_block_ids(result, "tool_result", "tool_use_id")
+                )
+            positions = file_position
+            strays.sort(key=lambda e: positions[e["uuid"]])
+            for result in strays:
+                call_ids = _content_block_ids(result, "tool_result", "tool_use_id")
+                answers_open_call = False
+                for call_id in call_ids:
+                    owner = call_owner.get(call_id)
+                    if (
+                        call_id not in answered
+                        and owner is not None
+                        and owner["uuid"] in member_uuids
+                    ):
+                        answers_open_call = True
+                        break
+                if not answers_open_call:
+                    continue
+                answered.update(call_ids)
+                orphaned_results.append(result)
+
+        if not orphaned_siblings and not orphaned_results:
+            continue
+
+        # Timestamp order keeps content-block and completion order. The sort
+        # is stable, so on a tie siblings keep file order and results keep
+        # the order of the calls they answer.
+        orphaned_siblings.sort(key=_timestamp_sort_key)
+        orphaned_results.sort(key=_timestamp_sort_key)
+        recovered = orphaned_siblings + orphaned_results
+        for entry in recovered:
+            seen.add(entry["uuid"])
+        inserts[anchor_by_message_id[message_id]["uuid"]] = recovered
+
+    if not inserts:
+        return chain
+
+    result_chain: list[_TranscriptEntry] = []
+    for entry in chain:
+        result_chain.append(entry)
+        result_chain.extend(inserts.get(entry["uuid"], ()))
+    return result_chain
 
 
 def _is_visible_message(entry: _TranscriptEntry) -> bool:
@@ -1065,7 +1321,10 @@ def get_session_messages(
     """Reads a session's conversation messages from its JSONL transcript file.
 
     Parses the full JSONL, builds the conversation chain via ``parentUuid``
-    links, and returns user/assistant messages in chronological order.
+    links, and returns user/assistant messages in chronological order. A
+    turn that ran tools in parallel is returned whole: every ``tool_use``
+    and every ``tool_result``, not only the ones on the branch the
+    conversation continued from.
 
     Args:
         session_id: UUID of the session to read.
@@ -1704,7 +1963,7 @@ async def list_sessions_from_store(
         ``include_worktrees`` is a filesystem concept and is not honored on
         the store path — the store operates on a single ``project_key``.
 
-    .. note::
+    Note:
         If the store implements ``list_session_summaries``, this is one batch
         summary call plus one cheap ``list_sessions()`` enumeration to
         gap-fill sessions missing a sidecar or whose sidecar is stale

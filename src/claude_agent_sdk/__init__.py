@@ -72,6 +72,7 @@ from .types import (
     TERMINAL_TASK_STATUSES,
     AgentDefinition,
     AssistantMessage,
+    BackgroundTaskSummary,
     BaseHookInput,
     CanUseTool,
     CanUseToolShadowedWarning,
@@ -80,10 +81,17 @@ from .types import (
     ContextUsageCategory,
     ContextUsageResponse,
     ConversationResetMessage,
+    CwdChangedHookSpecificOutput,
     DeferredToolUse,
     EffortLevel,
+    ElicitationHookSpecificOutput,
+    ElicitationResultHookSpecificOutput,
+    FastModeDisabledReason,
+    FastModeState,
+    FileChangedHookSpecificOutput,
     HookCallback,
     HookContext,
+    HookEffort,
     HookEventMessage,
     HookInput,
     HookJSONOutput,
@@ -98,12 +106,14 @@ from .types import (
     McpToolAnnotations,
     McpToolInfo,
     Message,
+    MessageDisplayHookSpecificOutput,
     MessageOrigin,
     MessageOriginKind,
     MirrorErrorMessage,
     ModelUsage,
     NotificationHookInput,
     NotificationHookSpecificOutput,
+    PermissionDeniedHookSpecificOutput,
     PermissionMode,
     PermissionRequestHookInput,
     PermissionRequestHookSpecificOutput,
@@ -111,28 +121,44 @@ from .types import (
     PermissionResultAllow,
     PermissionResultDeny,
     PermissionUpdate,
+    PostModelSwitchHookSpecificOutput,
+    PostToolBatchHookSpecificOutput,
     PostToolUseFailureHookInput,
     PostToolUseFailureHookSpecificOutput,
     PostToolUseHookInput,
+    PostToolUseHookSpecificOutput,
     PreCompactHookInput,
+    PreModelSwitchHookSpecificOutput,
     PreToolUseHookInput,
+    PreToolUseHookSpecificOutput,
     RateLimitEvent,
     RateLimitInfo,
     RateLimitStatus,
     RateLimitType,
     ResultMessage,
+    SandboxAwsPair,
+    SandboxCredentialEnvVarEntry,
+    SandboxCredentialFileEntry,
+    SandboxCredentialsConfig,
+    SandboxFilesystemConfig,
     SandboxIgnoreViolations,
     SandboxNetworkConfig,
+    SandboxRipgrepConfig,
     SandboxSettings,
+    SandboxSigv4Config,
+    SandboxTlsTerminateConfig,
     SdkBeta,
+    SDKControlSetPermissionModeResponse,
     SdkPluginConfig,
     SDKSessionInfo,
     ServerToolName,
     ServerToolResultBlock,
     ServerToolUseBlock,
+    SessionCronSummary,
     SessionKey,
     SessionListSubkeysKey,
     SessionMessage,
+    SessionStartHookSpecificOutput,
     SessionStore,
     SessionStoreEntry,
     SessionStoreFlushMode,
@@ -140,10 +166,16 @@ from .types import (
     SessionSummaryEntry,
     SettingSource,
     StopHookInput,
+    StopHookSpecificOutput,
     StreamEvent,
     SubagentStartHookInput,
     SubagentStartHookSpecificOutput,
     SubagentStopHookInput,
+    SubagentStopHookSpecificOutput,
+    SystemInitData,
+    SystemInitMcpServer,
+    SystemInitPlugin,
+    SystemInitPluginError,
     SystemMessage,
     TaskBudget,
     TaskNotificationMessage,
@@ -164,7 +196,10 @@ from .types import (
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
+    UserPromptExpansionHookSpecificOutput,
     UserPromptSubmitHookInput,
+    UserPromptSubmitHookSpecificOutput,
+    WorktreeCreateHookSpecificOutput,
 )
 
 # MCP Server Support
@@ -389,15 +424,35 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
     return {"type": "string"}
 
 
+def _required_marker(hint: Any) -> str | None:
+    """Return "Required" or "NotRequired" if ``hint`` is marked with one."""
+    while True:
+        origin = get_origin(hint)
+        name = getattr(origin, "_name", None)
+        if name in ("Required", "NotRequired"):
+            return str(name)
+        if origin is not Annotated and name != "ReadOnly":
+            return None
+        hint = get_args(hint)[0]
+
+
 def _typeddict_to_json_schema(td_class: type) -> dict[str, Any]:
     """Convert a TypedDict class to a JSON Schema dict."""
     hints = _get_type_hints(td_class, include_extras=True)
 
+    # __required_keys__ misses markers in string annotations, which is all of
+    # them under `from __future__ import annotations`, and on 3.10 it misses every
+    # marker in a typing.TypedDict. The resolved hints have them.
+    required_keys = set(getattr(td_class, "__required_keys__", hints))
     properties: dict[str, Any] = {}
     for field_name, field_type in hints.items():
         properties[field_name] = _python_type_to_json_schema(field_type)
+        marker = _required_marker(field_type)
+        if marker == "Required":
+            required_keys.add(field_name)
+        elif marker == "NotRequired":
+            required_keys.discard(field_name)
 
-    required_keys = getattr(td_class, "__required_keys__", set(properties.keys()))
     schema: dict[str, Any] = {
         "type": "object",
         "properties": properties,
@@ -534,7 +589,7 @@ def create_sdk_mcp_server(
         >>> # Use with Claude
         >>> options = ClaudeAgentOptions(
         ...     mcp_servers={"calc": calculator},
-        ...     allowed_tools=["add", "multiply"]
+        ...     allowed_tools=["mcp__calc__add", "mcp__calc__multiply"]
         ... )
 
         Server with application state access:
@@ -628,6 +683,7 @@ __all__ = [
     "ClaudeSDKClient",
     # Types
     "PermissionMode",
+    "SDKControlSetPermissionModeResponse",
     "EffortLevel",
     "McpServerConfig",
     "McpSdkServerConfig",
@@ -641,6 +697,12 @@ __all__ = [
     "UserMessage",
     "AssistantMessage",
     "SystemMessage",
+    "SystemInitData",
+    "SystemInitMcpServer",
+    "SystemInitPlugin",
+    "SystemInitPluginError",
+    "FastModeState",
+    "FastModeDisabledReason",
     "TaskStartedMessage",
     "TaskProgressMessage",
     "TaskUpdatedMessage",
@@ -706,6 +768,26 @@ __all__ = [
     "NotificationHookSpecificOutput",
     "SubagentStartHookSpecificOutput",
     "PermissionRequestHookSpecificOutput",
+    "PreToolUseHookSpecificOutput",
+    "PostToolUseHookSpecificOutput",
+    "UserPromptSubmitHookSpecificOutput",
+    "SessionStartHookSpecificOutput",
+    "HookEffort",
+    "BackgroundTaskSummary",
+    "SessionCronSummary",
+    "UserPromptExpansionHookSpecificOutput",
+    "PostToolBatchHookSpecificOutput",
+    "StopHookSpecificOutput",
+    "SubagentStopHookSpecificOutput",
+    "PermissionDeniedHookSpecificOutput",
+    "PreModelSwitchHookSpecificOutput",
+    "PostModelSwitchHookSpecificOutput",
+    "ElicitationHookSpecificOutput",
+    "ElicitationResultHookSpecificOutput",
+    "CwdChangedHookSpecificOutput",
+    "FileChangedHookSpecificOutput",
+    "WorktreeCreateHookSpecificOutput",
+    "MessageDisplayHookSpecificOutput",
     "HookJSONOutput",
     "HookMatcher",
     # Agent support
@@ -756,6 +838,14 @@ __all__ = [
     # Sandbox support
     "SandboxSettings",
     "SandboxNetworkConfig",
+    "SandboxTlsTerminateConfig",
+    "SandboxFilesystemConfig",
+    "SandboxCredentialsConfig",
+    "SandboxCredentialFileEntry",
+    "SandboxCredentialEnvVarEntry",
+    "SandboxAwsPair",
+    "SandboxSigv4Config",
+    "SandboxRipgrepConfig",
     "SandboxIgnoreViolations",
     # MCP Server Support
     "create_sdk_mcp_server",

@@ -2,13 +2,16 @@
 
 import json
 import logging
+import math
 import os
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import anyio
+from anyio.lowlevel import checkpoint
+from anyio.streams.memory import MemoryObjectSendStream
 
 from .._errors import (
     CLIConnectionError,
@@ -21,14 +24,15 @@ from ..types import (
     PermissionMode,
     PermissionResultAllow,
     PermissionResultDeny,
-    PermissionUpdate,
     SDKControlPermissionRequest,
     SDKControlRequest,
     SDKControlResponse,
+    SDKControlSetPermissionModeResponse,
     SDKHookCallbackRequest,
     ToolPermissionContext,
 )
 from ._task_compat import TaskHandle, current_loop_token, spawn_detached
+from .permissions import answer_permission_request
 from .sdk_mcp_bridge import SdkMcpBridge
 from .transport import Transport
 
@@ -55,6 +59,98 @@ logger = logging.getLogger(__name__)
 # Anything added here must be a type that reliably reaches a terminal status,
 # or it will hang the query (see Query._track_task_lifecycle).
 DEFERRING_TASK_TYPES = frozenset({"local_agent", "local_workflow"})
+
+# The CLI's own wait for background work once stdin is closed; the SDK bounds
+# its wait for the CLI's "idle" by the same value (Query._arm_run_end_ceiling).
+_RUN_END_CEILING_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+DEFAULT_RUN_END_CEILING_MS = 600_000
+# The longest ceiling honored (~24.8 days), as in the TypeScript SDK, whose
+# timers cannot run longer; it also keeps a huge value convertible to float.
+_MAX_RUN_END_CEILING_MS = 2**31 - 1
+
+
+def run_end_ceiling_ms(options_env: Mapping[str, str]) -> int:
+    """Read ``CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`` as the CLI will see it.
+
+    ``options_env`` (``ClaudeAgentOptions.env``) overrides the inherited
+    environment, as it does for the CLI subprocess. ``0`` means no limit;
+    anything that is not a plain non-negative integer falls back to the CLI's
+    default of 10 minutes (the CLI itself also reads spellings such as
+    ``1e6``).
+    """
+    if _RUN_END_CEILING_ENV in options_env:
+        raw: Any = options_env[_RUN_END_CEILING_ENV]
+    else:
+        raw = os.environ.get(_RUN_END_CEILING_ENV)
+    if raw is None:
+        return DEFAULT_RUN_END_CEILING_MS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_RUN_END_CEILING_MS
+    return value if value >= 0 else DEFAULT_RUN_END_CEILING_MS
+
+
+def run_end_ceiling_seconds(options_env: Mapping[str, str]) -> float | None:
+    """``run_end_ceiling_ms()`` in seconds, capped at ``_MAX_RUN_END_CEILING_MS``,
+    or ``None`` for ``0`` (no limit)."""
+    ms = run_end_ceiling_ms(options_env)
+    return min(ms, _MAX_RUN_END_CEILING_MS) / 1000 if ms > 0 else None
+
+
+def is_session_state_frame(message: dict[str, Any]) -> bool:
+    return (
+        message.get("type") == "system"
+        and message.get("subtype") == "session_state_changed"
+    )
+
+
+def is_host_only_frame(message: dict[str, Any]) -> bool:
+    """A session-state frame the CLI sent only because the SDK asked for it.
+
+    With ``CLAUDE_CODE_SDK_READS_SESSION_STATE`` set (and
+    ``CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`` not), the CLI marks its
+    ``session_state_changed`` frames ``sdk_host_only``. The caller did not opt
+    in to them, so they are hidden from ``receive_messages()``.
+    """
+    return is_session_state_frame(message) and message.get("sdk_host_only") is True
+
+
+def starts_main_turn(message: dict[str, Any]) -> bool:
+    """Whether a frame shows a main-thread turn under way.
+
+    A ``system``/``init`` frame opens every turn. A main-thread ``assistant``
+    or ``stream_event`` frame also counts, in case the ``init`` frame was
+    not seen.
+    """
+    msg_type = message.get("type")
+    if msg_type == "system":
+        return message.get("subtype") == "init"
+    return (
+        msg_type in ("assistant", "stream_event")
+        and message.get("parent_tool_use_id") is None
+    )
+
+
+def is_prompted_result(message: dict[str, Any]) -> bool:
+    """Whether a ``result`` frame ends a turn the app's own prompt started.
+
+    The CLI stamps a result with the ``origin`` of the input that began its
+    turn: no origin for a prompt the app sent, kind ``human`` for one the app
+    sent with an origin set. Any other kind (``task-notification``,
+    ``channel``, ``auto-continuation``, ...) is a turn the CLI started itself.
+    """
+    origin = message.get("origin")
+    return not isinstance(origin, dict) or origin.get("kind") in (None, "human")
+
+
+def queued_turn_count(message: dict[str, Any]) -> int:
+    """How many of the app's prompts were still queued in the CLI when this
+    ``result`` was produced. Above 0 means at least one more turn, with its
+    own result, will follow.
+    """
+    count = message.get("queued_turn_count")
+    return count if isinstance(count, int) else 0
 
 
 def _error_result_text(message: dict[str, Any]) -> str:
@@ -118,6 +214,37 @@ def stamp_user_message(
     return {**message, "client_composed": True}
 
 
+class _NotifyingSendStream:
+    """The send side of ``Query``'s message stream, calling ``notify`` after
+    every send and on close so ``Query._receive_before`` wakes for each."""
+
+    def __init__(
+        self,
+        stream: MemoryObjectSendStream[dict[str, Any]],
+        notify: Callable[[], None],
+    ) -> None:
+        self._stream = stream
+        self._notify = notify
+
+    async def send(self, item: dict[str, Any]) -> None:
+        await self._stream.send(item)
+        self._notify()
+
+    def send_nowait(self, item: dict[str, Any]) -> None:
+        self._stream.send_nowait(item)
+        self._notify()
+
+    def close(self) -> None:
+        self._stream.close()
+        self._notify()
+
+    def __getattr__(self, name: str) -> Any:
+        # object.__getattribute__, because copy.copy() looks names up before _stream
+        # is set, and self._stream would recurse. clone() and aclose() reached this
+        # way do not notify.
+        return getattr(object.__getattribute__(self, "_stream"), name)
+
+
 class Query:
     """Handles bidirectional control protocol on top of Transport.
 
@@ -146,7 +273,10 @@ class Query:
         system_prompt_snapshot: bool | None = None,
         skills: list[str] | Literal["all"] | None = None,
         forward_subagent_text: bool = False,
+        ask_when_auto_mode_cannot_check: bool = False,
         verbatim_prompts: bool = False,
+        run_end_ceiling_ms: int = DEFAULT_RUN_END_CEILING_MS,
+        read_until_idle: bool = False,
     ):
         """Initialize Query with transport and callbacks.
 
@@ -166,9 +296,22 @@ class Query:
                 can filter which skills are loaded into the system prompt
             forward_subagent_text: Ask the CLI (via initialize) to forward
                 subagent text/thinking blocks, not just tool_use/tool_result
+            ask_when_auto_mode_cannot_check: Ask the CLI (via initialize) to
+                send tool calls that auto mode cannot check to
+                ``can_use_tool`` instead of refusing them
             verbatim_prompts: Mark every outgoing user message
                 ``client_composed`` so the CLI delivers it as written (no
                 ``@path`` expansion, no slash-command dispatch)
+            run_end_ceiling_ms: How long the run stays open past a result
+                with no new turn while the CLI still reports ``running``;
+                ``0`` waits for ``idle`` however long it takes (see
+                ``run_end_ceiling_ms()``)
+            read_until_idle: Prepare for ``ClaudeSDKClient.receive_response()``
+                reading until the CLI reports ``idle``: keep the CLI's
+                ``sdk_host_only`` session-state frames on the message stream
+                (``receive_messages()`` still hides them) and give every
+                prompt a ``uuid`` so results can be matched to prompts. When
+                false, prompts are written unchanged and those frames dropped.
         """
         self._initialize_timeout = initialize_timeout
         self.transport = transport
@@ -185,7 +328,10 @@ class Query:
         self._system_prompt_snapshot = system_prompt_snapshot
         self._skills = skills
         self._forward_subagent_text = forward_subagent_text
+        self._ask_when_auto_mode_cannot_check = ask_when_auto_mode_cannot_check
         self._verbatim_prompts = verbatim_prompts
+        self._run_end_ceiling_ms = run_end_ceiling_ms
+        self.read_until_idle = read_until_idle
 
         # Control protocol state
         self.pending_control_responses: dict[str, anyio.Event] = {}
@@ -195,9 +341,39 @@ class Query:
         self._request_counter = 0
 
         # Message stream
-        self._message_send, self._message_receive = anyio.create_memory_object_stream[
+        send_stream, self._message_receive = anyio.create_memory_object_stream[
             dict[str, Any]
         ](max_buffer_size=100)
+        # Set, then replaced, whenever a frame is sent to the stream, the
+        # stream closes, or track_prompt() records a prompt. receive_frame()
+        # waits on it when given a deadline or a stop check.
+        self._message_arrived = anyio.Event()
+        self._message_send = _NotifyingSendStream(
+            send_stream, self._notify_message_arrived
+        )
+        # Session state as of the last frame the consumer took off the stream,
+        # not the reader's position, which runs ahead. None until a
+        # session_state_changed frame is consumed: the CLI sends them only when
+        # asked, and CLIs too old to know CLAUDE_CODE_SDK_READS_SESSION_STATE
+        # never do.
+        self.consumed_session_state: str | None = None
+        # Uuids of prompts written and not yet answered, oldest first. An
+        # entry is removed when a result that answers it is taken off the
+        # stream. The value turns True when the CLI reports that it is done
+        # with the prompt; the entry then goes at the next result or idle,
+        # answered or not.
+        self._pending_prompts: dict[str, bool] = {}
+        self.prompts_written = 0
+        # prompts_written when the last result that answered a prompt was
+        # taken off the stream.
+        self._written_at_last_answer = 0
+        # Whether any result so far has listed the prompts it answered
+        # (user_message_uuids). Once one has, only those lists count.
+        self._results_list_prompts = False
+        # Whether the last result taken off the stream answered a prompt.
+        self.last_result_answered_prompt = False
+        # Whether interrupt() has been called since that result was taken off.
+        self.interrupted = False
         self._read_task: TaskHandle | None = None
         # Identity of the event loop start() spawned the read task on; the
         # transport's pipes belong to it too. See ensure_same_loop().
@@ -208,11 +384,33 @@ class Query:
         self._closed = False
         self._initialization_result: dict[str, Any] | None = None
 
-        # Set when a run-ending result arrives (a result frame with no tasks
-        # in flight) so the stdin-closing waiter can wake; see #1088 and
-        # _inflight_tasks below. Named for history — it once tracked the
-        # literal first result.
-        self._first_result_event = anyio.Event()
+        # Set when the run is over, so the stdin-closing waiter can wake; see
+        # _read_messages and _inflight_tasks below (#1088, #1190). Work the CLI
+        # takes up after the run ended swaps in a fresh event (_reopen_run).
+        self._run_ended_event = anyio.Event()
+        self._result_received = False
+        # True once stream_input, having written no prompt, waits for a run the
+        # CLI reported (_cli_has_run_under_way). "idle" then ends the run even
+        # without a result.
+        self._waits_without_prompt = False
+        # The CLI's latest session_state_changed state, or None while it sends
+        # none (a CLI too old to honor CLAUDE_CODE_SDK_READS_SESSION_STATE).
+        # A CLI that reports state stays "running" while a background agent
+        # is live or its completion is still to be handled, and reports
+        # "idle" once no further turn is owed.
+        self._session_state: str | None = None
+        # Ends the run if no new turn starts within the ceiling after a result
+        # (_arm_run_end_ceiling). The generation tells a sleeper that fired
+        # after it was cleared or re-armed to stand down.
+        self._run_end_ceiling_task: TaskHandle | None = None
+        self._run_end_ceiling_generation = 0
+        # A main-thread turn is under way (its assistant/stream_event frames
+        # have started and its result has not arrived): the ceiling counts
+        # only the wait between turns, so it is not armed meanwhile.
+        self._turn_in_progress = False
+        # Set once stdin is closed or the reader is gone: the run then stays
+        # ended, since nothing can wait on a reopened one.
+        self._run_final = False
         # Task IDs of started-but-not-finished tasks. A result frame only ends
         # one turn, not the run: background tasks keep running past it and
         # still need stdin for hook/SDK-MCP control responses (see #1088), so
@@ -241,8 +439,9 @@ class Query:
     def report_mirror_error(self, key: "SessionKey | None", error: str) -> None:
         """Surface a :meth:`SessionStore.append` failure as a system message.
 
-        Called from the batcher's ``on_error``; the dropped batch is not
-        retried (at-most-once delivery), so this is the consumer's only signal.
+        Called from the batcher's ``on_error`` once a batch has been dropped
+        (after its retries, or after a single timed-out attempt), so this is
+        the consumer's only signal.
         Non-blocking — if the message buffer is full the error is logged and
         dropped rather than back-pressuring the read loop.
         """
@@ -259,6 +458,101 @@ class Query:
         except Exception as e:  # pragma: no cover - buffer-full edge case
             logger.warning("Dropping mirror_error message (buffer full): %s", e)
 
+    def _notify_message_arrived(self) -> None:
+        self._message_arrived.set()
+        self._message_arrived = anyio.Event()
+
+    def track_prompt(self, message: dict[str, Any]) -> dict[str, Any]:
+        """With ``read_until_idle``, record a message about to be written to the
+        CLI and return what to write; otherwise return it unchanged.
+
+        A ``user`` message gets a new ``uuid`` unless it has a non-empty string
+        one (the CLI takes it as the client's id for the message), and counts
+        as unanswered until a result answers it (see ``_account_result``).
+        Also wakes a ``receive_frame()`` waiting with a ``stop`` check, so a
+        response waiting past its result can end before the new prompt's turn.
+        """
+        if not self.read_until_idle or message.get("type") != "user":
+            return message
+        prompt_uuid = message.get("uuid")
+        if not isinstance(prompt_uuid, str) or not prompt_uuid:
+            prompt_uuid = str(uuid.uuid4())
+            message = {**message, "uuid": prompt_uuid}
+        # A message that can't be written must not count as a prompt: raise first.
+        json.dumps(message)
+        self._pending_prompts[prompt_uuid] = False
+        self.prompts_written += 1
+        self._notify_message_arrived()
+        return message
+
+    @property
+    def unanswered_prompts(self) -> int:
+        """Prompts written that no result taken off the stream has answered and
+        the CLI has not dropped."""
+        return len(self._pending_prompts)
+
+    @property
+    def background_agents_running(self) -> bool:
+        """Whether a background agent or workflow the reader saw start has not
+        finished yet (see ``_track_task_lifecycle``)."""
+        return bool(self._inflight_tasks)
+
+    def _account_result(self, message: dict[str, Any]) -> None:
+        """Take the prompts a result answers off ``_pending_prompts``."""
+        listed = message.get("user_message_uuids")
+        if not isinstance(listed, list):
+            single = message.get("user_message_uuid")
+            listed = [single] if isinstance(single, str) else None
+        if listed is not None:
+            # Every prompt the turn consumed: a batch the CLI merged into it
+            # and any prompt folded into it mid-turn.
+            self._results_list_prompts = True
+            answered = False
+            for prompt_uuid in listed:
+                if (
+                    isinstance(prompt_uuid, str)
+                    and prompt_uuid in self._pending_prompts
+                ):
+                    del self._pending_prompts[prompt_uuid]
+                    answered = True
+        elif self._results_list_prompts:
+            # This CLI names the prompts each turn answers, so a result
+            # naming none answers none of ours.
+            answered = False
+        else:
+            # Older CLIs name no prompts; count one per prompted result.
+            answered = is_prompted_result(message)
+            if answered and self._pending_prompts:
+                del self._pending_prompts[next(iter(self._pending_prompts))]
+        self.last_result_answered_prompt = answered
+        if answered:
+            self._written_at_last_answer = self.prompts_written
+        self._drop_finished_prompts()
+
+    def _note_finished_prompt(self, message: dict[str, Any]) -> None:
+        """Note the prompt a ``command_lifecycle`` frame says the CLI is done with.
+
+        No result names a prompt the CLI drops, such as one sent during a turn
+        and blocked by a ``UserPromptSubmit`` hook. Left in ``_pending_prompts``,
+        it would end every later response at its first result. It is removed
+        at the next result or ``idle``, not here, because the result that names
+        a prompt taken in mid-turn comes after this frame.
+        """
+        prompt_uuid = message.get("command_uuid")
+        if (
+            message.get("state") in ("completed", "cancelled", "discarded")
+            and isinstance(prompt_uuid, str)
+            and prompt_uuid in self._pending_prompts
+        ):
+            self._pending_prompts[prompt_uuid] = True
+
+    def _drop_finished_prompts(self) -> None:
+        self._pending_prompts = {
+            prompt_uuid: False
+            for prompt_uuid, finished in self._pending_prompts.items()
+            if not finished
+        }
+
     async def initialize(self) -> dict[str, Any] | None:
         """Initialize control protocol if in streaming mode.
 
@@ -270,6 +564,7 @@ class Query:
 
         # Build hooks configuration for initialization
         hooks_config: dict[str, Any] = {}
+        blocks_on_failure = False
         if self.hooks:
             for event, matchers in self.hooks.items():
                 if matchers:
@@ -287,6 +582,10 @@ class Query:
                         }
                         if matcher.get("timeout") is not None:
                             hook_matcher_config["timeout"] = matcher.get("timeout")
+                        if matcher.get("on_failure") is not None:
+                            hook_matcher_config["onFailure"] = matcher.get("on_failure")
+                            # The CLI reads an unknown value as "block".
+                            blocks_on_failure |= matcher.get("on_failure") != "continue"
                         hooks_config[event].append(hook_matcher_config)
 
         # Send initialize request
@@ -306,11 +605,32 @@ class Query:
             request["skills"] = self._skills
         if self._forward_subagent_text:
             request["forwardSubagentText"] = True
+        if self._ask_when_auto_mode_cannot_check:
+            request["askWhenAutoModeCannotCheck"] = True
 
         # Use longer timeout for initialize since MCP servers may take time to start
         response = await self._send_control_request(
             request, timeout=self._initialize_timeout
         )
+        # A guard set to fail closed would fail open or never run. A responder
+        # that doesn't honor onFailure, such as a CLI that predates it, drops the
+        # field and answers normally. hooks_applied: false means nothing
+        # registered these callbacks, as on a process that was already running.
+        if blocks_on_failure:
+            if not response.get("hook_on_failure_supported"):
+                raise CLIConnectionError(
+                    "The process answering initialize does not honor on_failure "
+                    "on hook matchers, so a hook that fails would not block. "
+                    'Update Claude Code if it is old, or remove on_failure="block" '
+                    "from your hooks."
+                )
+            if response.get("hooks_applied") is False:
+                raise CLIConnectionError(
+                    "This session was already running and did not register your "
+                    'hooks, so a hook set to on_failure="block" would never run. '
+                    'Start a new session, or remove on_failure="block" from your '
+                    "hooks."
+                )
         self._initialized = True
         self._initialization_result = response  # Store for later access
         return response
@@ -322,38 +642,18 @@ class Query:
             self._read_task = spawn_detached(self._read_messages())
 
     def ensure_same_loop(self) -> None:
-        """Reject use from an event loop other than the one ``start()`` ran on.
+        """Reject I/O on a different loop from the one that started the reader.
 
-        Tasks and nurseries are free to move — the read loop is detached, so
-        nothing holds a cancel scope open across the caller's code. Event
-        loops are not: the read task and the subprocess pipes die with the
-        loop they were created on, and reusing the client on a second one is
-        otherwise silent. The write still goes through, but
-        ``receive_messages()`` ends immediately with nothing in it — the dead
-        read task's ``finally`` already closed the send side — which is
-        indistinguishable from a turn that produced no output, and control
-        requests only wait out their timeout.
-
-        Teardown is deliberately not guarded: a client stranded on a dead
-        loop still has a subprocess to reap. Under asyncio that costs
-        close()'s full escalation (~15s measured) because none of its
-        ``process.wait()`` calls can return on a closed loop; the child is
-        still killed. That is why the message below sends callers through
-        ``disconnect()`` before reconnecting: ``connect()`` replaces the
-        transport without closing the old one, so skipping it strands the
-        first child until the interpreter's atexit handler signals it.
-        ``ClaudeSDKClient.connect()`` calls this before it builds anything, so
-        reconnecting across loops hits the same error rather than quietly
-        taking that route.
+        Once the original loop exits, the read task closes its send stream.
+        A read on a new loop can then look like a successful empty turn.
+        Leave close() unguarded so cleanup can still be attempted.
         """
         if self._loop_token is None or current_loop_token() is self._loop_token:
             return
         raise CLIConnectionError(
-            "This client was connected on a different event loop. A client is "
-            "bound to the event loop that connect() ran on — await disconnect() "
-            "first, then connect() again on this loop. Connecting without the "
-            "disconnect() leaves the first subprocess running until the "
-            "interpreter exits."
+            "This client was connected on a different event loop. "
+            "Use it on the original loop or await disconnect() before "
+            "connecting on a new loop."
         )
 
     def spawn_task(self, coro: Any) -> TaskHandle:
@@ -426,7 +726,21 @@ class Query:
                 # Track task lifecycle frames so results can tell "one turn
                 # ended" apart from "the run is done" (see #1088).
                 if msg_type == "system":
+                    had_tasks_in_flight = bool(self._inflight_tasks)
                     self._track_task_lifecycle(message)
+                    if had_tasks_in_flight and not self._inflight_tasks:
+                        # The ceiling left the last tracked agent alone; the
+                        # wait between turns starts over now that it settled.
+                        self._rearm_run_end_ceiling_between_turns()
+                    if message.get("subtype") == "session_state_changed":
+                        self._on_session_state(message.get("state"))
+                        # Frames the CLI sent only because the transport asked
+                        # for them (CLAUDE_CODE_SDK_READS_SESSION_STATE); the
+                        # caller did not opt in. Kept only for
+                        # receive_response() to read until idle; see
+                        # read_until_idle.
+                        if is_host_only_frame(message) and not self.read_until_idle:
+                            continue
 
                 # Track results for proper stream closure
                 if msg_type == "result":
@@ -435,21 +749,25 @@ class Query:
                     # SessionStore being up to date for this turn.
                     if self._transcript_mirror_batcher is not None:
                         await self._transcript_mirror_batcher.flush()
-                    if self._inflight_tasks:
-                        # One turn ended, but background tasks are still
-                        # running and may need hook/SDK-MCP control responses
-                        # over stdin. Closing it now silently disables hooks
-                        # and fails SDK-MCP calls with "Stream closed"
-                        # (#1088). Each task completion wakes the parent for
-                        # a follow-up turn, so a later result frame arrives
-                        # with no tasks in flight and closes stdin then.
-                        logger.debug(
-                            "Result received with %d task(s) in flight; "
-                            "keeping stdin open",
-                            len(self._inflight_tasks),
-                        )
-                    else:
-                        self._first_result_event.set()
+                    self._result_received = True
+                    self._turn_in_progress = False
+                    # A result ends a turn, not necessarily the run: a
+                    # background agent that finished just before it still
+                    # wakes the session for another turn, whose hook,
+                    # permission and SDK MCP requests need stdin. A CLI that
+                    # reports session state stays "running" while such a turn
+                    # is owed, so wait for "idle" (some hosts send it just
+                    # before the result). Without state events the result is
+                    # all there is to go on.
+                    if (
+                        self._session_state in (None, "idle")
+                        or not self._has_bidirectional_needs()
+                    ):
+                        self._maybe_end_run()
+                    elif self._session_state != "requires_action":
+                        # While the SDK is still answering a request the
+                        # ceiling waits for the "running" that follows.
+                        self._arm_run_end_ceiling()
                     if message.get("is_error"):
                         self._last_error_result = message
                     else:
@@ -463,6 +781,17 @@ class Query:
                     # now is a fresh crash, not the expected exit from a prior
                     # error result. Mirrors the TypeScript SDK's reset logic.
                     self._last_error_result = None
+                    # A main-thread turn is under way, so the ceiling stops
+                    # (it counts only the wait between turns, as the CLI's
+                    # does) and the run reopens even if the ceiling ended it
+                    # while no state changed.
+                    if (
+                        msg_type in ("assistant", "stream_event")
+                        and message.get("parent_tool_use_id") is None
+                    ):
+                        self._turn_in_progress = True
+                        self._reopen_run()
+                        self._clear_run_end_ceiling()
 
                 # Regular SDK messages go to the stream
                 await self._message_send.send(message)
@@ -472,6 +801,9 @@ class Query:
             logger.debug("Read task cancelled")
             raise  # Re-raise to properly handle cancellation
         except Exception as e:
+            if self._closed:
+                # close() stopped the CLI, which is not a crash.
+                return
             # When the CLI emits a result with is_error=True (e.g.
             # error_max_turns, error_during_execution, or an API failure) it
             # then exits non-zero on purpose, for shell-script consumers. The
@@ -522,9 +854,10 @@ class Query:
             if self._transcript_mirror_batcher is not None:
                 with anyio.CancelScope(shield=True):
                     await self._transcript_mirror_batcher.flush()
-            # Unblock any waiters (e.g. string-prompt path waiting for first
-            # result) so they don't stall for the full timeout on early exit.
-            self._first_result_event.set()
+            # Unblock any waiters (e.g. string-prompt path waiting for the end
+            # of the run) so they don't stall on early exit.
+            self._run_final = True
+            self._end_run()
             # Always signal end of stream. send_nowait: trio's level-triggered
             # cancellation would re-raise Cancelled at an await checkpoint
             # here, dropping the sentinel and leaving receive_messages() hung.
@@ -546,57 +879,9 @@ class Query:
 
             if subtype == "can_use_tool":
                 permission_request: SDKControlPermissionRequest = request_data  # type: ignore[assignment]
-                original_input = permission_request["input"]
-                # Handle tool permission request
-                if not self.can_use_tool:
-                    raise Exception("canUseTool callback is not provided")
-
-                context = ToolPermissionContext(
-                    signal=None,  # TODO: Add abort signal support
-                    suggestions=[
-                        PermissionUpdate.from_dict(s)
-                        for s in (
-                            permission_request.get("permission_suggestions") or []
-                        )
-                    ],
-                    tool_use_id=permission_request.get("tool_use_id"),
-                    agent_id=permission_request.get("agent_id"),
-                    blocked_path=permission_request.get("blocked_path"),
-                    decision_reason=permission_request.get("decision_reason"),
-                    title=permission_request.get("title"),
-                    display_name=permission_request.get("display_name"),
-                    description=permission_request.get("description"),
+                response_data = await answer_permission_request(
+                    self.can_use_tool, permission_request
                 )
-
-                response = await self.can_use_tool(
-                    permission_request["tool_name"],
-                    permission_request["input"],
-                    context,
-                )
-
-                # Convert PermissionResult to expected dict format
-                if isinstance(response, PermissionResultAllow):
-                    response_data = {
-                        "behavior": "allow",
-                        "updatedInput": (
-                            response.updated_input
-                            if response.updated_input is not None
-                            else original_input
-                        ),
-                    }
-                    if response.updated_permissions is not None:
-                        response_data["updatedPermissions"] = [
-                            permission.to_dict()
-                            for permission in response.updated_permissions
-                        ]
-                elif isinstance(response, PermissionResultDeny):
-                    response_data = {"behavior": "deny", "message": response.message}
-                    if response.interrupt:
-                        response_data["interrupt"] = response.interrupt
-                else:
-                    raise TypeError(
-                        f"Tool permission callback must return PermissionResult (PermissionResultAllow or PermissionResultDeny), got {type(response)}"
-                    )
 
             elif subtype == "hook_callback":
                 hook_callback_request: SDKHookCallbackRequest = request_data  # type: ignore[assignment]
@@ -753,16 +1038,26 @@ class Query:
 
     async def interrupt(self) -> None:
         """Send interrupt control request."""
+        self.interrupted = True
         await self._send_control_request({"subtype": "interrupt"})
 
-    async def set_permission_mode(self, mode: PermissionMode) -> None:
-        """Change permission mode."""
-        await self._send_control_request(
+    async def set_permission_mode(
+        self, mode: PermissionMode
+    ) -> SDKControlSetPermissionModeResponse | None:
+        """Change permission mode. See ``ClaudeSDKClient.set_permission_mode()``."""
+        response = await self._send_control_request(
             {
                 "subtype": "set_permission_mode",
                 "mode": mode,
             }
         )
+        current = response.get("mode")
+        # "manual" is Claude Code's alias for "default".
+        if current == "manual":
+            current = "default"
+        if current in get_args(PermissionMode):
+            return {"mode": cast(PermissionMode, current)}
+        return None
 
     async def set_model(self, model: str | None) -> None:
         """Change the AI model."""
@@ -841,13 +1136,10 @@ class Query:
         This is a mitigation, not a complete answer to #1088. An empty set
         means "nothing we know of is running", which is not the same as "the
         run is over": a task that settles *before* the turn's result frame
-        leaves the set empty at that result, so stdin closes even though the
-        completion may still wake the parent for a continuation turn. No
-        ledger can close that gap, because the ledger cannot distinguish a
-        settled task whose continuation is pending from no work at all — that
-        needs a run-boundary signal from the CLI rather than an inference from
-        task bookkeeping. What this does fix is the common ordering, where the
-        task outlives the turn that spawned it.
+        leaves the set empty at that result, even though the completion may
+        still wake the parent for a continuation turn (#1190). No ledger can
+        close that gap; the CLI's session state does (see _read_messages),
+        and this ledger remains the guard for CLIs that do not report it.
 
         Only delegated agent work is tracked (``DEFERRING_TASK_TYPES``). A
         background *shell* — ``Bash(run_in_background=True)`` on a dev server or
@@ -886,6 +1178,123 @@ class Query:
             if status in TERMINAL_TASK_STATUSES:
                 self._inflight_tasks.discard(task_id)
 
+    def _on_session_state(self, state: Any) -> None:
+        """Track the CLI's ``session_state_changed`` state (#1190)."""
+        self._session_state = state
+        if state == "idle":
+            if self._result_received or self._waits_without_prompt:
+                self._maybe_end_run()
+            return
+        # Work the CLI took up after the run ended (a finished background task
+        # woke it) reopens the run until the next "idle".
+        self._reopen_run()
+        if state == "requires_action":
+            # The host is answering a request; stdin must outlast it.
+            self._clear_run_end_ceiling()
+        else:
+            self._rearm_run_end_ceiling_between_turns()
+
+    def _maybe_end_run(self) -> None:
+        """End the run unless a tracked background task is still in flight.
+
+        One turn ended, but background tasks that are still running may need
+        hook/SDK-MCP control responses over stdin; closing it now silently
+        disables hooks and fails SDK-MCP calls with "Stream closed" (#1088).
+        Each task completion wakes the parent for a follow-up turn, so a later
+        result (or "idle") ends the run then. A CLI that reports session state
+        never reports "idle" with an agent still live, so this matters for
+        CLIs that report "idle" at every turn end or not at all.
+        """
+        if self._inflight_tasks:
+            logger.debug(
+                "Turn ended with %d task(s) in flight; keeping stdin open",
+                len(self._inflight_tasks),
+            )
+            return
+        self._end_run()
+
+    def _end_run(self) -> None:
+        """The run is over: wake the stdin-closing waiter. Idempotent."""
+        self._clear_run_end_ceiling()
+        self._run_ended_event.set()
+
+    def _reopen_run(self) -> None:
+        """Reopen an ended run for work that started after it ended.
+
+        A waiter the ended run already woke still closes stdin; this makes a
+        later wait (``stream_input``'s, once its prompts are all written)
+        wait for the new work too. Once stdin is closed, or the reader is
+        gone, the run stays ended.
+        """
+        if self._run_ended_event.is_set() and not self._run_final:
+            self._run_ended_event = anyio.Event()
+
+    def _arm_run_end_ceiling(self) -> None:
+        """End the run anyway once the ceiling passes with no new turn.
+
+        The CLI's own background-wait ceiling only counts once stdin is
+        closed, so without this work that never finishes would hold
+        "running", and stdin, open forever. It counts only the wait between
+        turns: restarted at each result and whenever the CLI reports
+        "running" again, cleared by main-thread turn activity and by
+        "requires_action", and never armed while a turn is under way.
+        """
+        self._clear_run_end_ceiling()
+        if (
+            self._run_end_ceiling_ms <= 0
+            or self._run_ended_event.is_set()
+            or self._run_final
+            # A frame read while close() is under way (the result branch
+            # awaits a mirror flush) must not leave a sleeper behind.
+            or self._closed
+            or self._turn_in_progress
+            or not self._has_bidirectional_needs()
+        ):
+            return
+        self._run_end_ceiling_task = self.spawn_task(
+            self._end_run_at_ceiling(self._run_end_ceiling_generation)
+        )
+
+    def _rearm_run_end_ceiling_between_turns(self) -> None:
+        """Restart the ceiling if the run is between turns, past a result,
+        with the CLI still reporting work ("running")."""
+        if self._result_received and self._session_state not in (
+            None,
+            "idle",
+            "requires_action",
+        ):
+            self._arm_run_end_ceiling()
+
+    async def _end_run_at_ceiling(self, generation: int) -> None:
+        await anyio.sleep(min(self._run_end_ceiling_ms, _MAX_RUN_END_CEILING_MS) / 1000)
+        # Cleared or re-armed while this sleeper was already waking up.
+        if generation != self._run_end_ceiling_generation:
+            return
+        self._run_end_ceiling_task = None
+        if self._inflight_tasks:
+            # A tracked background agent is still running and may still need
+            # stdin for its hook, permission and SDK MCP requests (#1088), so
+            # it is not cut off, as without session state. The ceiling starts
+            # over once it settles (_read_messages).
+            logger.debug(
+                "No 'idle' %dms after the last result, but %d tracked task(s) "
+                "still in flight; keeping stdin open",
+                self._run_end_ceiling_ms,
+                len(self._inflight_tasks),
+            )
+            return
+        logger.debug(
+            "No 'idle' %dms after the last result; ending the run",
+            self._run_end_ceiling_ms,
+        )
+        self._end_run()
+
+    def _clear_run_end_ceiling(self) -> None:
+        self._run_end_ceiling_generation += 1
+        task, self._run_end_ceiling_task = self._run_end_ceiling_task, None
+        if task is not None:
+            task.cancel()
+
     def _has_bidirectional_needs(self) -> bool:
         """Whether the CLI may still send control requests that need a reply.
 
@@ -898,54 +1307,93 @@ class Query:
         """
         return bool(self.sdk_mcp_servers or self.hooks or self.can_use_tool)
 
+    def _cli_has_run_under_way(self) -> bool:
+        """Whether the CLI reports a run, such as a deferred tool call it reruns.
+
+        A run is under way if the latest session_state_changed message says
+        "running" or "requires_action". Before one has been read, the
+        initialize response decides, with ``resumes_deferred_tool: true`` or
+        one of those states as its ``session_state``.
+        """
+        state = self._session_state
+        if state is None:
+            result = self._initialization_result or {}
+            if result.get("resumes_deferred_tool") is True:
+                return True
+            state = result.get("session_state")
+        return state in ("running", "requires_action")
+
     async def wait_for_result_and_end_input(self) -> None:
-        """Wait for the closing result (if needed) then close stdin.
+        """Wait for the end of the run (if needed) then close stdin.
 
         If SDK MCP servers, hooks, or a ``can_use_tool`` callback require
-        bidirectional communication, keeps stdin open until the first result
-        frame that arrives with no tasks in flight. A result frame ends one
-        turn, not necessarily the run: background tasks keep running past it
-        and still need stdin for control responses (see #1088). The control
-        protocol requires stdin to remain open for the entire conversation, so
-        no timeout is applied. The event is guaranteed to fire: either when a
-        result message arrives with no in-flight tasks (every task completion
-        wakes the parent for a follow-up turn, which ends in such a result),
-        or in _read_messages' finally block if the process exits early.
+        bidirectional communication, keeps stdin open until the run ends: the
+        CLI's "idle" session state after a result (any "idle" when stream_input
+        wrote no prompt), or, from a CLI that reports no session state, the
+        first result with no tracked tasks in flight. A result frame ends one
+        turn, not necessarily the run: background tasks keep running past it,
+        or have just finished and still wake the parent for a follow-up turn,
+        and those turns need stdin for control responses (#1088, #1190).
 
-        Known limitation: the event is one-shot and is not aware of prompt
-        messages still queued CLI-side, so an ``AsyncIterable`` prompt that
-        yields several user messages (several turns) releases the hold at the
-        first turn boundary with no tracked tasks; control requests from later
-        turns can then find stdin closed. Single-message and string prompts —
-        the common one-shot shapes — are fully covered.
+        The wait is bounded between turns: if the CLI still reports
+        "running" ``CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`` (10 minutes by
+        default, ``0`` for no limit) after a result with no new turn, the run
+        ends anyway (``_arm_run_end_ceiling``). A turn under way, a request
+        the SDK is still answering and a tracked background agent still in
+        flight (#1088) stop that clock. The event is guaranteed to fire: when
+        the run ends as above, or in _read_messages' finally block if the
+        process exits early.
+
+        Known limitation: from a CLI that reports no session state, a result
+        for an earlier prompt of an ``AsyncIterable`` still ends the run even
+        when a later prompt is already queued CLI-side, so control requests
+        from that later turn can find stdin closed. Single-message and string
+        prompts, the common one-shot shapes, are fully covered.
         """
         if self._has_bidirectional_needs():
             logger.debug(
-                "Waiting for a run-ending result before closing stdin "
+                "Waiting for the run to end before closing stdin "
                 f"(sdk_mcp_servers={len(self.sdk_mcp_servers)}, "
                 f"has_hooks={bool(self.hooks)}, "
                 f"has_can_use_tool={self.can_use_tool is not None})"
             )
-            await self._first_result_event.wait()
+            await self._run_ended_event.wait()
 
+        self._run_final = True
+        self._clear_run_end_ceiling()
         await self.transport.end_input()
 
     async def stream_input(self, stream: AsyncIterable[dict[str, Any]]) -> None:
         """Stream input messages to transport.
 
         If SDK MCP servers, hooks, or a ``can_use_tool`` callback are present,
-        waits for a run-ending result before closing stdin to allow
-        bidirectional control protocol communication.
+        waits for the run to end before closing stdin to allow
+        bidirectional control protocol communication. Each prompt written
+        owes a run of its own, so the wait is for the last prompt's run, not
+        an earlier one's. With no prompt written, it waits only if the CLI
+        reports a run under way, such as a deferred tool call it reruns on a
+        resume.
         """
         written = 0
         try:
             async for message in stream:
                 if self._closed:
                     break
-                await self.transport.write(
-                    json.dumps(stamp_user_message(message, self._verbatim_prompts))
+                # First, so that a prompt that can't be encoded leaves the run as it is.
+                line = (
+                    json.dumps(
+                        self.track_prompt(
+                            stamp_user_message(message, self._verbatim_prompts)
+                        )
+                    )
                     + "\n"
                 )
+                # This prompt owes a run of its own, result included: an
+                # earlier one having ended does not end it.
+                self._reopen_run()
+                self._result_received = False
+                self._clear_run_end_ceiling()
+                await self.transport.write(line)
                 written += 1
         except Exception as e:
             # A user-supplied prompt iterable (or the write) failed. Don't
@@ -954,30 +1402,110 @@ class Query:
             # close it like a normal end of input.
             logger.error("Prompt stream failed; closing stdin: %s", e)
         try:
-            if written:
+            if written or self._cli_has_run_under_way():
+                self._waits_without_prompt = not written
                 await self.wait_for_result_and_end_input()
             else:
-                # Nothing was sent, so no result will arrive to release the
-                # hold; close immediately (mirrors the TypeScript SDK's
-                # messageCount guard).
+                # No prompt was written and the CLI reports no run, so nothing
+                # will end a wait. Close stdin now.
+                self._run_final = True
                 await self.transport.end_input()
         except Exception as e:
             logger.debug(f"Error closing input stream: {e}")
 
     async def receive_messages(self) -> AsyncIterator[dict[str, Any]]:
-        """Receive SDK messages (not control messages)."""
-        self.ensure_same_loop()
-        async for message in self._message_receive:
-            # Check for special messages
-            if message.get("type") == "end":
-                break
-            elif message.get("type") == "error":
-                exc = message.get("exception")
-                if isinstance(exc, Exception):
-                    raise exc
-                raise Exception(message.get("error", "Unknown error"))
+        """Receive SDK messages (not control messages).
 
-            yield message
+        ``sdk_host_only`` frames are left out (see ``is_host_only_frame``).
+        """
+        while (message := await self.receive_frame()) is not None:
+            if not is_host_only_frame(message):
+                yield message
+
+    async def receive_frame(
+        self,
+        deadline: float | None = None,
+        stop: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        """Take the next SDK message off the stream, ``sdk_host_only`` included.
+
+        Returns ``None`` at the end of the stream, once ``deadline`` (an
+        ``anyio.current_time()`` value) passes with nothing to read (frames
+        already buffered are returned even past it), or as soon as ``stop()``
+        is true, before taking another frame. Raises the reader's error.
+        With ``read_until_idle``, keeps ``consumed_session_state`` and the
+        prompt accounting current.
+        """
+        self.ensure_same_loop()
+        try:
+            if deadline is None and stop is None:
+                message = await self._message_receive.receive()
+            else:
+                received = await self._receive_before(
+                    math.inf if deadline is None else deadline, stop
+                )
+                if received is None:
+                    return None
+                message = received
+        except (anyio.EndOfStream, anyio.ClosedResourceError):
+            # ClosedResourceError: disconnect() was called, by the code reading
+            # the messages or while it waited. Either way the stream is over.
+            return None
+
+        if message.get("type") == "end":
+            return None
+        if message.get("type") == "error":
+            exc = message.get("exception")
+            if isinstance(exc, Exception):
+                raise exc
+            raise Exception(message.get("error", "Unknown error"))
+        if not self.read_until_idle:
+            return message
+        if is_session_state_frame(message):
+            state = message.get("state")
+            self.consumed_session_state = state if isinstance(state, str) else None
+            if state == "idle":
+                self._drop_finished_prompts()
+            if (
+                state == "idle"
+                and not self._results_list_prompts
+                and self.prompts_written == self._written_at_last_answer
+            ):
+                # A CLI whose results name no prompts: it is idle, and no
+                # prompt was written after the last answered result was read,
+                # so take every earlier prompt as answered. (Once results
+                # list their prompts, only the lists count: an idle read late
+                # can predate a prompt written before the last answer.)
+                self._pending_prompts.clear()
+        elif message.get("type") == "result":
+            self.interrupted = False
+            self._account_result(message)
+        elif message.get("type") == "command_lifecycle":
+            self._note_finished_prompt(message)
+        return message
+
+    async def _receive_before(
+        self, deadline: float, stop: Callable[[], bool] | None
+    ) -> dict[str, Any] | None:
+        """``receive()`` that gives up at ``deadline`` or on ``stop()``.
+
+        Waits on ``_message_arrived`` rather than cancelling a ``receive()``:
+        anyio drops an item handed to a receiver that is cancelled before it
+        resumes, which would lose the frame that arrived as the deadline hit.
+        """
+        await checkpoint()
+        while True:
+            if stop is not None and stop():
+                return None
+            arrived = self._message_arrived
+            try:
+                return self._message_receive.receive_nowait()
+            except anyio.WouldBlock:
+                pass
+            with anyio.CancelScope(deadline=deadline) as scope:
+                await arrived.wait()
+            if scope.cancelled_caught:
+                return None
 
     async def close(self) -> None:
         """Close the query and transport.
@@ -1012,7 +1540,12 @@ class Query:
         (~20s worst case).
         """
         with anyio.CancelScope(shield=True):
-            await self._close_impl()
+            try:
+                await self._close_impl()
+            finally:
+                # A raw asyncio cancellation gets past the shield, and must not skip
+                # this.
+                await self.transport.close()
 
     async def _close_impl(self) -> None:
         self._closed = True
@@ -1037,7 +1570,6 @@ class Query:
         # EndOfStream after the buffer drains; the consumer calls
         # close_receive_stream() once it's done iterating (#859).
         self._message_send.close()
-        await self.transport.close()
 
     def close_receive_stream(self) -> None:
         """Close the receive side of the message stream.

@@ -1,41 +1,22 @@
-"""A ClaudeSDKClient is bound to an event loop, not to a task or a nursery.
+"""A client can move between tasks within the event loop that owns its pipes.
 
-The client's docstring used to claim the opposite -- that an instance could not
-cross "different trio nurseries or asyncio task groups" because it held a
-persistent task group open from connect() to disconnect(). That task group is
-gone (the read loop is a detached task now, see _task_compat.py), so every
-cross-task shape users asked about works. The tests here pin that, with a real
-SubprocessCLITransport talking to a stand-in CLI rather than a mock, because a
-mock transport cannot show whether the real pipes survive the move.
-
-What does not work is crossing event loops: the read task and the subprocess
-pipes die with the loop they were spawned on. Without a guard that shape is
-silent -- query() writes, receive_response() ends with zero messages and no
-exception -- so the last test pins the error instead.
-
-Every test runs under both asyncio and trio (``anyio_backend`` in conftest.py).
+Exercise the real SubprocessCLITransport with a stand-in CLI on asyncio and trio.
 """
 
 import sys
 import textwrap
-from contextlib import suppress
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
+from anyio.from_thread import start_blocking_portal
 
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     CLIConnectionError,
-    ResultMessage,
     TextBlock,
-)
-from claude_agent_sdk._internal.transport.subprocess_cli import (
-    _ACTIVE_CHILDREN,
-    SubprocessCLITransport,
 )
 
 pytestmark = pytest.mark.anyio
@@ -105,8 +86,6 @@ async def _one_turn(client: ClaudeSDKClient, prompt: str) -> list[str]:
     async for message in client.receive_response():
         if isinstance(message, AssistantMessage):
             texts.extend(b.text for b in message.content if isinstance(b, TextBlock))
-        elif isinstance(message, ResultMessage):
-            break
     return texts
 
 
@@ -198,72 +177,45 @@ async def test_query_from_the_parent_while_a_child_task_reads(
 
 
 @posix_only
-# Stranding a subprocess on a closed asyncio loop makes its pipe transport
-# raise "Event loop is closed" from __del__ -- part of the mess this guard
-# exists to warn about, and nothing the test can clean up from here.
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
-def test_reuse_on_a_second_event_loop_raises(backend: str, tmp_path: Path) -> None:
-    """Reusing a client on a second event loop must say so, not go quiet.
-
-    get_server_info() is the documented exception and is checked here too, so
-    the class docstring's carve-out fails loudly if that ever changes.
-
-    Sync, unlike the rest of the module: it needs two loops of its own, so it
-    runs the backend matrix itself instead of taking ``anyio_backend``.
-    """
+@pytest.mark.parametrize("wait_for_background_agents", [False, True])
+def test_reuse_on_a_second_event_loop_raises(
+    backend: str, tmp_path: Path, wait_for_background_agents: bool
+) -> None:
+    """A rejected call from another loop must leave the connection usable."""
     script = tmp_path / "fake_claude.py"
     script.write_text(FAKE_CLI)
     script.chmod(0o755)
-    client = ClaudeSDKClient(options=ClaudeAgentOptions(cli_path=str(script)))
+    client = ClaudeSDKClient(
+        options=ClaudeAgentOptions(
+            cli_path=str(script), wait_for_background_agents=wait_for_background_agents
+        )
+    )
 
-    async def first() -> list[str]:
-        await client.connect()
-        return await _one_turn(client, "first")
+    async def check_other_loop() -> None:
+        with anyio.fail_after(5):
+            with pytest.raises(CLIConnectionError, match="different event loop"):
+                await client.query("second")
+            # The background-agent path reads frames directly.
+            with pytest.raises(CLIConnectionError, match="different event loop"):
+                async for _ in client.receive_response():
+                    pass
+            with pytest.raises(CLIConnectionError, match="different event loop"):
+                await client.set_model("other")
+            with pytest.raises(CLIConnectionError, match="different event loop"):
+                await client.connect()
+            # This reads the cached initialization result.
+            assert await client.get_server_info() == {
+                "commands": [],
+                "output_style": "default",
+            }
 
-    async def second() -> None:
-        await _one_turn(client, "second")
-
-    async def control() -> None:
-        await client.set_model("other")
-
-    async def server_info() -> dict[str, Any] | None:
-        return await client.get_server_info()
-
-    async def reconnect() -> None:
-        await client.connect()
-
-    assert anyio.run(first, backend=backend) == ["echo:first"]
-    transport = client._transport
-    assert isinstance(transport, SubprocessCLITransport)
-    process = transport._process
-    assert process is not None
-
-    try:
-        # Before the guard: the write went through and this returned [].
-        with pytest.raises(CLIConnectionError, match="different event loop"):
-            anyio.run(second, backend=backend)
-        # Before the guard: this sat waiting out the control-request timeout.
-        with pytest.raises(CLIConnectionError, match="different event loop"):
-            anyio.run(control, backend=backend)
-        # Before the guard: connect() built a second transport and dropped
-        # the first one on the floor, so the error the caller was supposed to
-        # see never came and the child was stranded instead.
-        with pytest.raises(CLIConnectionError, match="different event loop"):
-            anyio.run(reconnect, backend=backend)
-        assert client._transport is transport
-        # Unguarded on purpose: it answers from the initialization result
-        # cached at connect() and never touches the loop, so there is nothing
-        # to fail silently.
-        assert anyio.run(server_info, backend=backend) == {
-            "commands": [],
-            "output_style": "default",
-        }
-    finally:
-        # disconnect() is deliberately unguarded, but it cannot help here:
-        # the child belongs to a loop that is gone, so nothing can await it
-        # and close() would pay its three 5s waits for a wait() that never
-        # returns. Signal it directly instead.
-        with suppress(ProcessLookupError):
-            process.kill()
-        _ACTIVE_CHILDREN.discard(process)
+    # Keep the original loop alive so it can reap its own subprocess.
+    with start_blocking_portal(backend=backend) as owner:
+        owner.call(client.connect)
+        try:
+            assert owner.call(_one_turn, client, "first") == ["echo:first"]
+            anyio.run(check_other_loop, backend=backend)
+            assert owner.call(_one_turn, client, "third") == ["echo:third"]
+        finally:
+            owner.call(client.disconnect)

@@ -76,6 +76,15 @@ class TestErrorTypes:
         assert error.exit_code is None
         assert ResultError("boom").data == {}
 
+    def test_result_error_rejects_boolean_api_status(self):
+        # JSON booleans are instances of int in Python, but are not HTTP codes.
+        for status in (True, False):
+            error = ResultError("boom", {"api_error_status": status})
+            assert error.api_error_status is None
+            assert error.data["api_error_status"] is status
+
+        assert ResultError("busy", {"api_error_status": 429}).api_error_status == 429
+
     def test_result_error_normalizes_errors_like_the_message_text(self):
         """A bare-string `errors` is kept and blank entries are dropped, so the
         structured field agrees with the text the reader builds from it."""

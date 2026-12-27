@@ -306,6 +306,45 @@ class TestSubprocessCLITransport:
         assert flag_values(cmd, "--append-system-prompt") == []
         assert "--system-prompt-snapshot" not in cmd
 
+    @pytest.mark.parametrize(
+        "system_prompt",
+        [
+            {"type": "bogus", "prompt": "Be helpful"},
+            {"prompt": "Be helpful"},
+            {},
+        ],
+    )
+    def test_build_command_rejects_unknown_system_prompt_type(self, system_prompt):
+        """An unrecognized dict form raises instead of sending no flag.
+
+        Sending no flag would start the CLI with its default system prompt,
+        silently discarding the prompt the caller configured.
+        """
+        transport = SubprocessCLITransport(
+            prompt="test",
+            options=make_options(system_prompt=system_prompt),
+        )
+
+        with pytest.raises(ValueError, match="system_prompt"):
+            transport._build_command()
+
+    @pytest.mark.parametrize(
+        "system_prompt",
+        [
+            {"type": "preset", "preset": "bogus"},
+            {"type": "preset", "preset": "bogus", "append": "Be concise."},
+        ],
+    )
+    def test_build_command_rejects_unknown_system_prompt_preset(self, system_prompt):
+        """Only the claude_code preset exists; anything else raises."""
+        transport = SubprocessCLITransport(
+            prompt="test",
+            options=make_options(system_prompt=system_prompt),
+        )
+
+        with pytest.raises(ValueError, match="preset"):
+            transport._build_command()
+
     def test_build_command_with_options(self):
         """Test building CLI command with options."""
         transport = SubprocessCLITransport(

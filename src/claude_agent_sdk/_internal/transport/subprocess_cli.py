@@ -956,11 +956,32 @@ class SubprocessCLITransport(Transport):
                         "--system-prompt", cast(SystemPromptCustom, sp)["prompt"]
                     )
                 )
-            elif sp.get("type") == "preset" and "append" in sp:
-                cmd.append(
-                    _flag_with_value(
-                        "--append-system-prompt", cast(SystemPromptPreset, sp)["append"]
+            elif sp.get("type") == "preset":
+                preset = cast(SystemPromptPreset, sp).get("preset")
+                if preset is not None and preset != "claude_code":
+                    raise ValueError(
+                        "Unsupported system_prompt preset "
+                        f"{preset!r}: the only supported preset is "
+                        "'claude_code', as in "
+                        "{'type': 'preset', 'preset': 'claude_code'}"
                     )
+                if "append" in sp:
+                    cmd.append(
+                        _flag_with_value(
+                            "--append-system-prompt",
+                            cast(SystemPromptPreset, sp)["append"],
+                        )
+                    )
+            else:
+                # An unrecognized dict form must not fall through with no
+                # flag at all: the CLI would then run with its default
+                # system prompt, silently discarding the prompt the caller
+                # configured.
+                raise ValueError(
+                    "Unsupported system_prompt type "
+                    f"{sp.get('type')!r}: expected a string, None, or a dict "
+                    "with type 'preset', 'custom', or 'file', as in "
+                    "{'type': 'custom', 'prompt': '...'}"
                 )
 
         # Handle tools option (base set of tools)

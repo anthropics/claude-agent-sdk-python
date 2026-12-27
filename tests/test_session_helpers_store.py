@@ -620,6 +620,57 @@ class TestSubagentsFromStore:
         )
         assert len(msgs) == 1
 
+    @pytest.mark.parametrize(
+        "bad_agent_id",
+        [
+            "../other",
+            "../../../../victim-session",
+            "a/b",
+            "a\\b",
+            "foo\x00bar",
+            "..",
+        ],
+    )
+    @pytest.mark.parametrize("with_list_subkeys", [False, True])
+    async def test_get_subagent_messages_rejects_unsafe_agent_id(
+        self, bad_agent_id: str, with_list_subkeys: bool
+    ) -> None:
+        calls: list[str] = []
+
+        class _RecordingMinimalStore(_MinimalStore):
+            async def load(self, key: SessionKey) -> list[Any] | None:
+                calls.append(f"load:{key.get('subpath')}")
+                return await super().load(key)
+
+        class _RecordingFullStore(InMemorySessionStore):
+            async def list_subkeys(self, key: Any) -> list[str]:
+                calls.append("list_subkeys")
+                return await super().list_subkeys(key)
+
+            async def load(self, key: SessionKey) -> list[Any] | None:
+                calls.append(f"load:{key.get('subpath')}")
+                return await super().load(key)
+
+        store: SessionStore = (
+            _RecordingFullStore() if with_list_subkeys else _RecordingMinimalStore()
+        )
+        sid = str(uuid_mod.uuid4())
+        u = str(uuid_mod.uuid4())
+        await store.append(
+            {
+                "project_key": PROJECT_KEY,
+                "session_id": sid,
+                "subpath": f"subagents/agent-{bad_agent_id}",
+            },
+            [_user("hi", u, None, sid)],  # type: ignore[list-item]
+        )
+
+        msgs = await get_subagent_messages_from_store(
+            store, sid, bad_agent_id, directory=DIR
+        )
+        assert msgs == []
+        assert calls == []
+
 
 # ---------------------------------------------------------------------------
 # Mutation helpers — rename / tag / delete / fork

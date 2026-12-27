@@ -2234,7 +2234,13 @@ async def get_subagent_messages_from_store(
     """
     if not _validate_uuid(session_id):
         return []
-    if not agent_id:
+    if (
+        not agent_id
+        or "/" in agent_id
+        or "\\" in agent_id
+        or ".." in agent_id
+        or "\x00" in agent_id
+    ):
         return []
     project_key = project_key_for_directory(directory)
 

@@ -72,7 +72,7 @@ async def check_bash_command(
 
 def is_env_file_path(file_path: str) -> bool:
     """Match .env files regardless of Windows or POSIX path separators."""
-    return file_path.replace("\\\\", "/").rsplit("/", 1)[-1] == ".env"
+    return file_path.replace(chr(92), "/").rsplit("/", 1)[-1] == ".env"
 
 
 async def protect_env_file(

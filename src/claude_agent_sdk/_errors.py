@@ -107,7 +107,9 @@ class ResultError(ProcessError):
         result = data.get("result")
         self.result: str | None = result if isinstance(result, str) else None
         status = data.get("api_error_status")
-        self.api_error_status: int | None = status if isinstance(status, int) else None
+        self.api_error_status: int | None = (
+            status if isinstance(status, int) and not isinstance(status, bool) else None
+        )
         reason = data.get("terminal_reason")
         self.terminal_reason: str | None = reason if isinstance(reason, str) else None
         session_id = data.get("session_id")

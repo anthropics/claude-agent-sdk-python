@@ -57,6 +57,11 @@ _SKIP_FIRST_PROMPT_PATTERN = re.compile(
 
 _COMMAND_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>")
 
+# A prompt that is only a shell command (`!cmd`), shown as "! cmd" like Claude
+# Code does. Matched against the whole stripped prompt, so a prompt that merely
+# mentions the tag keeps its text.
+_BASH_INPUT_RE = re.compile(r"<bash-input>((?:(?!</bash-input>)[\s\S])*)</bash-input>")
+
 _SANITIZE_RE = re.compile(r"[^a-zA-Z0-9]")
 
 
@@ -385,15 +390,21 @@ def _extract_first_prompt_from_head(head: str) -> str:
             if not result:
                 continue
 
-            # Skip slash-command messages but remember first as fallback
-            cmd_match = _COMMAND_NAME_RE.search(result)
-            if cmd_match:
-                if not command_fallback:
-                    command_fallback = cmd_match.group(1)
-                continue
+            # A whole-prompt `!cmd` wrapper is checked first, so markup inside
+            # the command (e.g. a grep for <command-name>) is not read as a tag.
+            bash_match = _BASH_INPUT_RE.fullmatch(result)
+            if bash_match:
+                result = f"! {bash_match.group(1).strip()}"
+            else:
+                # Skip slash-command messages but remember first as fallback
+                cmd_match = _COMMAND_NAME_RE.search(result)
+                if cmd_match:
+                    if not command_fallback:
+                        command_fallback = cmd_match.group(1)
+                    continue
 
-            if _SKIP_FIRST_PROMPT_PATTERN.match(result):
-                continue
+                if _SKIP_FIRST_PROMPT_PATTERN.match(result):
+                    continue
 
             if len(result) > 200:
                 result = result[:200].rstrip() + "\u2026"

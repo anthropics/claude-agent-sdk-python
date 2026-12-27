@@ -1000,17 +1000,16 @@ class TestMcpServerStatusTypes:
 class TestAgentDefinition:
     """Test AgentDefinition serialization contract.
 
-    AgentDefinition is sent to the CLI via the initialize control request.
-    The _internal/client.py serializer uses ``asdict()`` directly, so field
-    names here must match the CLI's expected JSON keys exactly.
+    Agent definitions are sent to the CLI via the initialize request.
+    ``_serialize_agents`` uses ``asdict()`` and drops ``None`` fields, so
+    field names here must match the CLI's expected JSON keys.
     """
 
     def _serialize(self, agent):
-        # Mirror the transform in _internal/client.py and client.py:
-        #   {k: v for k, v in asdict(agent_def).items() if v is not None}
-        from dataclasses import asdict
+        # The payload ``_serialize_agents`` puts on the initialize request.
+        from claude_agent_sdk.types import _serialize_agents
 
-        return {k: v for k, v in asdict(agent).items() if v is not None}
+        return _serialize_agents({"a": agent})["a"]
 
     def test_minimal_definition_omits_unset_fields(self):
         from claude_agent_sdk import AgentDefinition

@@ -3,7 +3,6 @@
 import json
 import os
 from collections.abc import AsyncIterable, AsyncIterator
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -24,6 +23,7 @@ from .types import (
     ResultMessage,
     SDKControlSetPermissionModeResponse,
     _hooks_to_internal_format,
+    _serialize_agents,
 )
 
 # How long receive_response() waits for a turn's result after an 'idle' that
@@ -169,6 +169,9 @@ class ClaudeSDKClient:
         if self._materialized is not None:
             options = apply_materialized_options(options, self._materialized)
 
+        # Fail before the CLI starts. A bad agent must not spawn a subprocess.
+        agents_dict = _serialize_agents(options.agents)
+
         # Use provided custom transport or create subprocess transport
         if self._custom_transport:
             self._transport = self._custom_transport
@@ -206,14 +209,6 @@ class ClaudeSDKClient:
             snapshot = sp.get("snapshot")
             if isinstance(snapshot, bool):
                 system_prompt_snapshot = snapshot
-
-        # Convert agents to dict format for initialize request
-        agents_dict: dict[str, dict[str, Any]] | None = None
-        if self.options.agents:
-            agents_dict = {
-                name: {k: v for k, v in asdict(agent_def).items() if v is not None}
-                for name, agent_def in self.options.agents.items()
-            }
 
         self._verbatim_prompts = self.options.verbatim_prompts
 

@@ -734,6 +734,32 @@ def _block_ids(messages: list[SessionMessage], block_type: str, field: str) -> l
 class TestGetSessionMessages:
     """Tests for get_session_messages()."""
 
+    def test_returned_message_payload_is_a_snapshot(
+        self, claude_config_dir: Path, tmp_path: Path
+    ) -> None:
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+        entry = _make_transcript_entry(
+            "user",
+            str(uuid.uuid4()),
+            None,
+            sid,
+            content=[{"type": "text", "text": "saved"}],
+        )
+        transcript = _write_transcript(project_dir, sid, [entry])
+        before = transcript.read_bytes()
+
+        messages = get_session_messages(sid, directory=project_path)
+        messages[0].message["content"][0]["text"] = "display-only"
+
+        assert transcript.read_bytes() == before
+        reread = get_session_messages(sid, directory=project_path)
+        assert reread[0].message["content"][0]["text"] == "saved"
+
     def test_invalid_session_id(self, claude_config_dir: Path):
         """Non-UUID session_id returns empty list."""
         assert get_session_messages("not-a-uuid") == []

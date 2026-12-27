@@ -13,6 +13,7 @@ import re
 import subprocess
 import time
 import unicodedata
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1297,7 +1298,7 @@ def _to_session_message(
     parent_tool_use_id: str | None = None,
     parent_agent_id: str | None = None,
 ) -> SessionMessage:
-    """Converts a transcript entry dict into a SessionMessage."""
+    """Convert an entry to a message with an independent payload snapshot."""
     entry_type = entry.get("type")
     # Narrow to the Literal type — _is_visible_message already guarantees
     # this is "user" or "assistant".
@@ -1306,7 +1307,7 @@ def _to_session_message(
         type=msg_type,  # type: ignore[arg-type]
         uuid=entry.get("uuid", ""),
         session_id=entry.get("sessionId", ""),
-        message=entry.get("message"),
+        message=deepcopy(entry.get("message")),
         parent_tool_use_id=parent_tool_use_id,
         parent_agent_id=parent_agent_id,
     )
@@ -2139,6 +2140,7 @@ async def get_session_messages_from_store(
     Returns:
         List of ``SessionMessage`` objects in chronological order. Empty
         list if the session is not found or ``session_id`` is invalid.
+        Editing a returned message payload does not modify the store's transcript.
     """
     if not _validate_uuid(session_id):
         return []
@@ -2231,6 +2233,7 @@ async def get_subagent_messages_from_store(
     Returns:
         List of ``SessionMessage`` objects in chronological order. Empty
         list if the session/subagent is not found.
+        Editing a returned message payload does not modify the store's transcript.
     """
     if not _validate_uuid(session_id):
         return []

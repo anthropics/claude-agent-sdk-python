@@ -22,7 +22,9 @@ from .types import (
     Message,
     PermissionMode,
     ResultMessage,
+    SDKControlReloadPluginsResponse,
     SDKControlSetPermissionModeResponse,
+    SdkPluginConfig,
     _hooks_to_internal_format,
 )
 
@@ -513,6 +515,58 @@ class ClaudeSDKClient:
         if not self._query:
             raise CLIConnectionError("Not connected. Call connect() first.")
         await self._query.stop_task(task_id)
+
+    async def reload_plugins(
+        self,
+        *,
+        hold_on_cache_impact: bool = False,
+        add_plugins: list[SdkPluginConfig] | None = None,
+        refuse_if_busy: bool = False,
+    ) -> SDKControlReloadPluginsResponse:
+        """Reload plugins from disk (only works with streaming mode).
+
+        Refreshes commands, agents, plugins, and MCP servers for the active
+        session without restarting the subprocess.
+
+        Args:
+            hold_on_cache_impact: When ``True``, skip applying the reload if it
+                would change the session's tool list while the prompt cache
+                depends on that list. The response then carries ``held=True``
+                and ``cache_impact`` describing what applying would change, and
+                the session keeps its current plugins. Defaults to ``False``.
+            add_plugins: Additional local plugins to load alongside existing
+                ones (same shape as ``ClaudeAgentOptions.plugins``). Existing
+                plugins remain loaded. A held or failed reload adds none of
+                them.
+            refuse_if_busy: When ``True``, refuse the reload with an error
+                (``reload_plugins_busy``) if the session is currently busy
+                rather than reloading mid-turn. Defaults to ``False``.
+
+        Returns:
+            ``SDKControlReloadPluginsResponse`` containing the refreshed
+            ``commands``, ``agents``, ``plugins``, ``mcpServers``, and
+            ``error_count`` (plus optional ``held`` and ``cache_impact`` when
+            ``hold_on_cache_impact=True`` is checked by the CLI).
+
+        Raises:
+            CLIConnectionError: If the client is not connected.
+
+        Example:
+            ```python
+            async with ClaudeSDKClient() as client:
+                result = await client.reload_plugins(hold_on_cache_impact=True)
+                if result.get("held"):
+                    print("Reload held due to cache impact:", result["cache_impact"])
+            ```
+        """
+        if not self._query:
+            raise CLIConnectionError("Not connected. Call connect() first.")
+        result: SDKControlReloadPluginsResponse = await self._query.reload_plugins(
+            hold_on_cache_impact=hold_on_cache_impact,
+            add_plugins=add_plugins,
+            refuse_if_busy=refuse_if_busy,
+        )
+        return result
 
     async def get_mcp_status(self) -> McpStatusResponse:
         """Get current MCP server connection status (only works with streaming mode).

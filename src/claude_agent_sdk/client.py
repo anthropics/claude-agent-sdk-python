@@ -68,13 +68,17 @@ class ClaudeSDKClient:
     See examples/streaming_mode.py for full examples of ClaudeSDKClient in
     different scenarios.
 
-    Caveat: As of v0.0.20, you cannot use a ClaudeSDKClient instance across
-    different async runtime contexts (e.g., different trio nurseries or asyncio
-    task groups). The client internally maintains a persistent anyio task group
-    for reading messages that remains active from connect() until disconnect().
-    This means you must complete all operations with the client within the same
-    async context where it was connected. Ideally, this limitation should not
-    exist.
+    Tasks, task groups and nurseries on the same event loop can share a
+    connected client. Use one reader at a time. Concurrent receive_messages()
+    or receive_response() consumers split the stream and can take messages
+    intended for each other.
+
+    The read task and transport belong to the event loop that ran connect().
+    Using a connected client on another loop (for example, in a second
+    asyncio.run() or trio.run()) raises CLIConnectionError on reads, queries,
+    control requests and attempts to reconnect. get_server_info() only reads
+    cached information. Call disconnect() on the original loop before closing
+    it, then connect() again on the new loop.
     """
 
     def __init__(
@@ -107,6 +111,11 @@ class ClaudeSDKClient:
         self, prompt: str | AsyncIterable[dict[str, Any]] | None = None
     ) -> None:
         """Connect to Claude with a prompt or message stream."""
+
+        # Check before replacing the transport and outside the exception
+        # handler, which would disconnect the original session on failure.
+        if self._query is not None:
+            self._query.ensure_same_loop()
 
         from ._internal.session_resume import materialize_resume_session
         from ._internal.session_store_validation import validate_session_store_options
@@ -299,6 +308,9 @@ class ClaudeSDKClient:
         """
         if not self._query or not self._transport:
             raise CLIConnectionError("Not connected. Call connect() first.")
+        # This one writes straight to the transport instead of going through
+        # Query, so it needs the event-loop check of its own.
+        self._query.ensure_same_loop()
 
         from ._internal.query import stamp_user_message
 

@@ -31,7 +31,7 @@ from ..types import (
     SDKHookCallbackRequest,
     ToolPermissionContext,
 )
-from ._task_compat import TaskHandle, spawn_detached
+from ._task_compat import TaskHandle, current_loop_token, spawn_detached
 from .permissions import answer_permission_request
 from .sdk_mcp_bridge import SdkMcpBridge
 from .transport import Transport
@@ -375,6 +375,9 @@ class Query:
         # Whether interrupt() has been called since that result was taken off.
         self.interrupted = False
         self._read_task: TaskHandle | None = None
+        # Identity of the event loop start() spawned the read task on; the
+        # transport's pipes belong to it too. See ensure_same_loop().
+        self._loop_token: object | None = None
         self._child_tasks: set[TaskHandle] = set()
         self._inflight_requests: dict[str, TaskHandle] = {}
         self._initialized = False
@@ -635,7 +638,23 @@ class Query:
     async def start(self) -> None:
         """Start reading messages from transport."""
         if self._read_task is None:
+            self._loop_token = current_loop_token()
             self._read_task = spawn_detached(self._read_messages())
+
+    def ensure_same_loop(self) -> None:
+        """Reject I/O on a different loop from the one that started the reader.
+
+        Once the original loop exits, the read task closes its send stream.
+        A read on a new loop can then look like a successful empty turn.
+        Leave close() unguarded so cleanup can still be attempted.
+        """
+        if self._loop_token is None or current_loop_token() is self._loop_token:
+            return
+        raise CLIConnectionError(
+            "This client was connected on a different event loop. "
+            "Use it on the original loop or await disconnect() before "
+            "connecting on a new loop."
+        )
 
     def spawn_task(self, coro: Any) -> TaskHandle:
         """Spawn a child task that will be cancelled on close()."""
@@ -941,6 +960,7 @@ class Query:
         """
         if not self.is_streaming_mode:
             raise Exception("Control requests require streaming mode")
+        self.ensure_same_loop()
 
         # Generate unique request ID
         self._request_counter += 1
@@ -1416,6 +1436,7 @@ class Query:
         With ``read_until_idle``, keeps ``consumed_session_state`` and the
         prompt accounting current.
         """
+        self.ensure_same_loop()
         try:
             if deadline is None and stop is None:
                 message = await self._message_receive.receive()

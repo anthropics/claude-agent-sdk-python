@@ -1392,6 +1392,10 @@ class SubprocessCLITransport(Transport):
             if process is not None and process.returncode is None:
                 await _stop_after_cancel(process)
             raise
+        finally:
+            # Still set only if _close() was interrupted.
+            if self._stderr_task is not None:
+                self._stderr_task.cancel()
 
     async def _close(self) -> None:
         """Close the transport and clean up resources.
@@ -1407,8 +1411,8 @@ class SubprocessCLITransport(Transport):
         cancellation is delayed but never blocked: the stream `aclose()`s are a
         non-blocking `close()` plus a checkpoint on both anyio backends (they
         never await `wait_closed()`, so undrained stdin cannot wedge them), the
-        stderr task is cancelled before it is awaited, and the lock acquire and
-        every process `wait()` carry an explicit deadline.
+        lock acquire, every process `wait()` and the wait for the last stderr
+        lines carry an explicit deadline.
 
         Caveat: an anyio shield only defers cancellation that *originates from
         an anyio cancel scope*. A raw asyncio cancellation (`asyncio.wait_for` /
@@ -1421,13 +1425,6 @@ class SubprocessCLITransport(Transport):
             return
 
         with anyio.CancelScope(shield=True):
-            # Cancel stderr reader if active
-            if self._stderr_task is not None and not self._stderr_task.done():
-                self._stderr_task.cancel()
-                with suppress(Exception):
-                    await self._stderr_task.wait()
-            self._stderr_task = None
-
             # Close stdin stream (hold the write lock to prevent a race with
             # concurrent writes). Bounded: a writer blocked on a full stdin
             # pipe must not pin the shielded scope forever.
@@ -1445,16 +1442,12 @@ class SubprocessCLITransport(Transport):
                 if lock_held:
                     self._write_lock.release()
 
-            if self._stderr_stream:
-                with suppress(Exception):
-                    await self._stderr_stream.aclose()
-                self._stderr_stream = None
-
             # Wait for graceful shutdown after stdin EOF, then terminate if
             # needed. The subprocess needs time to flush its session file after
             # receiving EOF on stdin. Without this grace period, SIGTERM can
             # interrupt the write and cause the last assistant message to be
-            # lost (see #625).
+            # lost (see #625). The stderr reader keeps running meanwhile: a CLI
+            # that fills an unread stderr pipe blocks and can't exit.
             try:
                 if self._process.returncode is None:
                     try:
@@ -1487,6 +1480,21 @@ class SubprocessCLITransport(Transport):
                 # not one that survived SIGKILL.
                 if self._process.returncode is not None:
                     _ACTIVE_CHILDREN.discard(self._process)
+
+            # Let the reader deliver the last lines. Not for long: a process the
+            # CLI started may still hold the pipe open.
+            stderr_task = self._stderr_task
+            if stderr_task is not None:
+                with suppress(Exception), anyio.move_on_after(1):
+                    await stderr_task.wait()
+                stderr_task.cancel()
+                with suppress(Exception):
+                    await stderr_task.wait()
+                self._stderr_task = None
+
+            if self._stderr_stream:
+                with suppress(Exception):
+                    await self._stderr_stream.aclose()
 
             self._process = None
             self._stdout_stream = None

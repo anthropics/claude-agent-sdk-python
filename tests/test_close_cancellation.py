@@ -367,6 +367,112 @@ async def test_no_warning_when_the_cli_exits_on_its_own(
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
+@pytest.fixture
+def chatty_exit(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """A CLI that logs more than a pipe holds to stderr once its input ends,
+    then still has work to do. Returns the lines its stderr callback gets."""
+    script = (
+        "import sys, time\n"
+        "sys.stdin.read()\n"
+        "for i in range(8000):\n"
+        "    print(f'line {i}'.ljust(63, '.'), file=sys.stderr)\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(0.3)\n"
+        "print('bye', file=sys.stderr, flush=True)\n"
+    )
+    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+    monkeypatch.setattr(
+        SubprocessCLITransport,
+        "_build_command",
+        lambda self: [sys.executable, "-c", script],
+    )
+    return []
+
+
+async def test_close_reads_stderr_until_the_cli_exits(
+    chatty_exit: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Unread, a full stderr pipe blocks the CLI until it is stopped, and what it
+    logs while shutting down never reaches the callback."""
+    transport = SubprocessCLITransport(
+        prompt="hi",
+        options=ClaudeAgentOptions(cli_path=sys.executable, stderr=chatty_exit.append),
+    )
+    await transport.connect()
+    process = transport._process
+    assert process is not None
+    with caplog.at_level(logging.WARNING):
+        await transport.close()
+
+    assert process.returncode == 0
+    assert len(chatty_exit) == 8001
+    assert chatty_exit[-1] == "bye"
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_raw_asyncio_cancel_still_reads_stderr_until_the_cli_exits(
+    chatty_exit: list[str],
+) -> None:
+    transport = SubprocessCLITransport(
+        prompt="hi",
+        options=ClaudeAgentOptions(cli_path=sys.executable, stderr=chatty_exit.append),
+    )
+    await transport.connect()
+    process, reader = transport._process, transport._stderr_task
+    assert process is not None and reader is not None
+
+    closing = asyncio.create_task(transport.close())
+    await asyncio.sleep(0.05)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    assert process.returncode == 0
+    with anyio.fail_after(5):
+        await reader.wait()
+
+
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_close_stops_reading_stderr_that_a_child_holds_open(
+    monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """A process the CLI started can keep the pipe open after the CLI is gone."""
+    script = (
+        "import subprocess, sys\n"
+        "sys.stdin.read()\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'],\n"
+        "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)\n"
+    )
+    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
+    monkeypatch.setattr(
+        SubprocessCLITransport,
+        "_build_command",
+        lambda self: [sys.executable, "-c", script],
+    )
+    # wait() can time out on that pipe too.
+    monkeypatch.setattr(
+        "claude_agent_sdk._internal.transport.subprocess_cli._EXIT_GRACE_SECONDS", 2
+    )
+    transport = SubprocessCLITransport(
+        prompt="hi",
+        options=ClaudeAgentOptions(cli_path=sys.executable, stderr=lambda _: None),
+    )
+    await transport.connect()
+    reader = transport._stderr_task
+    assert reader is not None
+
+    closing = asyncio.create_task(transport.close())
+    if cancelled:
+        await asyncio.sleep(0.05)
+        closing.cancel()
+    with anyio.fail_after(6):
+        await asyncio.wait([closing])
+        assert closing.cancelled() is cancelled
+        await reader.wait()
+
+
 @posix_only
 async def test_reaped_child_is_untracked(tmp_path: Path) -> None:
     """The normal path still drops the child from _ACTIVE_CHILDREN."""

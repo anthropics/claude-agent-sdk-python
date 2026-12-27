@@ -335,6 +335,31 @@ def _write_jsonl(path: Path, entries: list[Any]) -> None:
         path.chmod(0o600)
 
 
+def _resolve_env_value(opt_env: dict[str, str], key: str) -> str | None:
+    """Resolve ``key`` from ``opt_env`` (taking precedence even when empty) else ``os.environ``."""
+    val = opt_env[key] if key in opt_env else os.environ.get(key)
+    return val or None
+
+
+def _paths_differ(a: Path, b: Path) -> bool:
+    """Compare paths after resolving symlinks and ``..`` segments."""
+    try:
+        return a.resolve() != b.resolve()
+    except OSError:
+        return a != b
+
+
+def _resolve_home_dir(opt_env: dict[str, str]) -> tuple[Path, bool]:
+    """Resolve the subprocess home dir, honoring ``options.env`` overrides."""
+    default_home = Path.home()
+    key = "USERPROFILE" if os.name == "nt" else "HOME"
+    override_val = opt_env.get(key)
+    if not override_val:
+        return default_home, False
+    override = Path(override_val)
+    return override, _paths_differ(override, default_home)
+
+
 def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     """Seed ``tmp_base`` with the caller's auth and user config: ``.credentials.json``
     (refreshToken redacted), ``.claude.json``, and user ``settings.json`` /
@@ -346,11 +371,10 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     - ``.claude.json`` lives at ``$CLAUDE_CONFIG_DIR/.claude.json`` when set,
       else ``~/.claude.json`` (NOT ``~/.claude/.claude.json``)
     """
-    caller_config_dir = opt_env.get("CLAUDE_CONFIG_DIR") or os.environ.get(
-        "CLAUDE_CONFIG_DIR"
-    )
+    caller_config_dir = _resolve_env_value(opt_env, "CLAUDE_CONFIG_DIR")
+    home_dir, home_overridden = _resolve_home_dir(opt_env)
     source_config_dir = (
-        Path(caller_config_dir) if caller_config_dir else Path.home() / ".claude"
+        Path(caller_config_dir) if caller_config_dir else home_dir / ".claude"
     )
 
     creds_bytes = _read_if_present(source_config_dir / ".credentials.json")
@@ -362,16 +386,12 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     # subprocess's lookup misses and falls back to plainTextStorage at
     # ${tmp_base}/.credentials.json. Populate that file from the parent's
     # Keychain so the resumed subprocess can auth. Skipped when env-based
-    # auth or a custom config dir is already in play.
+    # auth, a custom config dir, or an overridden HOME is already in play.
     if (
         caller_config_dir is None
-        and not (
-            opt_env.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
-        )
-        and not (
-            opt_env.get("CLAUDE_CODE_OAUTH_TOKEN")
-            or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-        )
+        and not home_overridden
+        and _resolve_env_value(opt_env, "ANTHROPIC_API_KEY") is None
+        and _resolve_env_value(opt_env, "CLAUDE_CODE_OAUTH_TOKEN") is None
     ):
         keychain = _read_keychain_credentials()
         if keychain is not None:
@@ -382,7 +402,7 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     claude_json_src = (
         Path(caller_config_dir) / ".claude.json"
         if caller_config_dir
-        else Path.home() / ".claude.json"
+        else home_dir / ".claude.json"
     )
     _copy_if_present(claude_json_src, tmp_base / ".claude.json")
 

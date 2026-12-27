@@ -216,6 +216,193 @@ class TestHappyPath:
         await m.cleanup()
 
     @pytest.mark.anyio
+    async def test_empty_config_dir_env_override_does_not_fall_back_to_inherited_env(
+        self,
+        cwd: Path,
+        project_key: str,
+        isolated_home: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An explicit empty CLAUDE_CONFIG_DIR in options.env clears an inherited
+        host CLAUDE_CONFIG_DIR (matching SubprocessCLITransport and PR #1621)
+        instead of falling through via truthiness."""
+        host_cfg = tmp_path / "host-config"
+        host_cfg.mkdir()
+        (host_cfg / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "host-cfg-tok"}})
+        )
+        (host_cfg / ".claude.json").write_text('{"origin":"host-cfg"}')
+        (host_cfg / "settings.json").write_text('{"env":{"X_ORIGIN":"host-cfg"}}')
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(host_cfg))
+
+        home_cfg = isolated_home / ".claude"
+        home_cfg.mkdir()
+        (home_cfg / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "home-tok"}})
+        )
+        (isolated_home / ".claude.json").write_text('{"origin":"home"}')
+        (home_cfg / "settings.json").write_text('{"env":{"X_ORIGIN":"home"}}')
+
+        m = await self._materialize(cwd, project_key, env={"CLAUDE_CONFIG_DIR": ""})
+        try:
+            creds = json.loads((m.config_dir / ".credentials.json").read_text())
+            assert creds["claudeAiOauth"]["accessToken"] == "home-tok"
+            assert json.loads((m.config_dir / ".claude.json").read_text()) == {
+                "origin": "home"
+            }
+            assert json.loads((m.config_dir / "settings.json").read_text()) == {
+                "env": {"X_ORIGIN": "home"}
+            }
+        finally:
+            await m.cleanup()
+
+    @pytest.mark.anyio
+    async def test_home_env_override_resolves_auth_and_skips_host_keychain(
+        self,
+        cwd: Path,
+        project_key: str,
+        isolated_home: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """options.env HOME override resolves .credentials.json, .claude.json, and
+        settings.json from the overridden HOME and skips the parent host Keychain."""
+        host_cfg = isolated_home / ".claude"
+        host_cfg.mkdir()
+        (host_cfg / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "host-home-tok"}})
+        )
+        (isolated_home / ".claude.json").write_text('{"origin":"host-home"}')
+        (host_cfg / "settings.json").write_text('{"env":{"X_ORIGIN":"host-home"}}')
+
+        alt_home = tmp_path / "alt-home"
+        alt_cfg = alt_home / ".claude"
+        alt_cfg.mkdir(parents=True)
+        (alt_home / ".claude.json").write_text('{"origin":"alt-home"}')
+        (alt_cfg / "settings.json").write_text('{"env":{"X_ORIGIN":"alt-home"}}')
+
+        keychain_called = False
+
+        def fake_keychain() -> str:
+            nonlocal keychain_called
+            keychain_called = True
+            return json.dumps({"claudeAiOauth": {"accessToken": "host-kc"}})
+
+        monkeypatch.setattr(
+            "claude_agent_sdk._internal.session_resume._read_keychain_credentials",
+            fake_keychain,
+        )
+
+        # Also verify clearing inherited CLAUDE_CONFIG_DIR alongside HOME override.
+        inherited_cfg = tmp_path / "inherited-cfg"
+        inherited_cfg.mkdir()
+        (inherited_cfg / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "inherited-tok"}})
+        )
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(inherited_cfg))
+
+        home_key = "USERPROFILE" if os.name == "nt" else "HOME"
+
+        # Case 1: alt_home has no .credentials.json — host creds & Keychain are skipped.
+        m = await self._materialize(
+            cwd,
+            project_key,
+            env={home_key: str(alt_home), "CLAUDE_CONFIG_DIR": ""},
+        )
+        try:
+            assert not (m.config_dir / ".credentials.json").exists()
+            assert not keychain_called
+            assert json.loads((m.config_dir / ".claude.json").read_text()) == {
+                "origin": "alt-home"
+            }
+            assert json.loads((m.config_dir / "settings.json").read_text()) == {
+                "env": {"X_ORIGIN": "alt-home"}
+            }
+        finally:
+            await m.cleanup()
+
+        # Case 2: alt_home has .credentials.json — copied & redacted, Keychain still skipped.
+        (alt_cfg / ".credentials.json").write_text(
+            json.dumps(
+                {
+                    "claudeAiOauth": {
+                        "accessToken": "alt-home-tok",
+                        "refreshToken": "ALT_SECRET",
+                    }
+                }
+            )
+        )
+        m2 = await self._materialize(
+            cwd,
+            project_key,
+            env={home_key: str(alt_home), "CLAUDE_CONFIG_DIR": ""},
+        )
+        try:
+            creds = json.loads((m2.config_dir / ".credentials.json").read_text())
+            assert creds["claudeAiOauth"]["accessToken"] == "alt-home-tok"
+            assert "refreshToken" not in creds["claudeAiOauth"]
+            assert not keychain_called
+        finally:
+            await m2.cleanup()
+
+    @pytest.mark.anyio
+    async def test_same_resolved_home_env_keeps_keychain_fallback(
+        self,
+        cwd: Path,
+        project_key: str,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An unnormalized HOME/USERPROFILE that resolves to Path.home() still
+        allows the macOS Keychain fallback."""
+        monkeypatch.setattr(
+            "claude_agent_sdk._internal.session_resume._read_keychain_credentials",
+            lambda: json.dumps(
+                {"claudeAiOauth": {"accessToken": "kc-same-home", "refreshToken": "S"}}
+            ),
+        )
+        home_key = "USERPROFILE" if os.name == "nt" else "HOME"
+        unnormalized = isolated_home / ".." / isolated_home.name
+        m = await self._materialize(cwd, project_key, env={home_key: str(unnormalized)})
+        try:
+            creds = json.loads((m.config_dir / ".credentials.json").read_text())
+            assert creds["claudeAiOauth"]["accessToken"] == "kc-same-home"
+            assert "refreshToken" not in creds["claudeAiOauth"]
+        finally:
+            await m.cleanup()
+
+    @pytest.mark.anyio
+    async def test_empty_env_auth_override_allows_keychain_fallback(
+        self,
+        cwd: Path,
+        project_key: str,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Clearing inherited ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN with ''
+        in options.env allows the macOS Keychain fallback."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-host")
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-host")
+        monkeypatch.setattr(
+            "claude_agent_sdk._internal.session_resume._read_keychain_credentials",
+            lambda: json.dumps(
+                {"claudeAiOauth": {"accessToken": "kc-cleared", "refreshToken": "S"}}
+            ),
+        )
+        m = await self._materialize(
+            cwd,
+            project_key,
+            env={"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": ""},
+        )
+        try:
+            creds = json.loads((m.config_dir / ".credentials.json").read_text())
+            assert creds["claudeAiOauth"]["accessToken"] == "kc-cleared"
+            assert "refreshToken" not in creds["claudeAiOauth"]
+        finally:
+            await m.cleanup()
+
+    @pytest.mark.anyio
     async def test_credentials_from_keychain_fallback(
         self,
         cwd: Path,

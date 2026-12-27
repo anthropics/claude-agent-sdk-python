@@ -110,6 +110,9 @@ def display_message(msg):
     )
 
     if isinstance(msg, UserMessage):
+        if isinstance(msg.content, str):
+            print(f"User: {msg.content}")
+            return
         for block in msg.content:
             if isinstance(block, TextBlock):
                 print(f"User: {block.text}")

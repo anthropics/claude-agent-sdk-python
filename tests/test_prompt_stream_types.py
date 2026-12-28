@@ -206,6 +206,29 @@ class TestQueryFunction:
         assert cli.types_written() == [item["type"] for item in setup]
         assert cli.events == ["stdin closed"]
 
+    async def test_refusal_after_an_answered_prompt_does_not_hang(self):
+        """A setup item sent once the prompt's run has ended doesn't reopen it."""
+        received: list[Any] = []
+        answered = anyio.Event()
+
+        async def prompts():
+            yield _user("one")
+            await answered.wait()
+            yield {"type": "update_environment_variables", "variables": {"X": "1"}}
+            yield _control("control_request")
+            yield _user("two")
+
+        async with _Cli() as cli:
+            with anyio.fail_after(5), pytest.raises(ValueError, match="control"):
+                async for message in query(
+                    prompt=prompts(), options=cli.options(), transport=cli.transport
+                ):
+                    received.append(message)
+                    if isinstance(message, ResultMessage):
+                        answered.set()
+        assert cli.types_written() == ["user", "update_environment_variables"]
+        assert sum(isinstance(m, ResultMessage) for m in received) == 1
+
     async def test_other_types_are_written_unchanged(self):
         items = [
             {"type": "system", "subtype": "note"},

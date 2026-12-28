@@ -1414,15 +1414,16 @@ class Query:
                 except ValueError as refusal:
                     self._prompt_refusal = refusal
                     raise
-                # This prompt owes a run of its own, result included: an
-                # earlier one having ended does not end it.
-                self._reopen_run()
-                self._result_received = False
-                self._clear_run_end_ceiling()
-                await self.transport.write(line)
-                written += 1
                 if message.get("type") == "user":
                     prompts += 1
+                    # This prompt owes a run of its own, result included: an
+                    # earlier one having ended does not end it. Other items
+                    # start no run, so they leave one that has ended as it is.
+                    self._reopen_run()
+                    self._result_received = False
+                    self._clear_run_end_ceiling()
+                await self.transport.write(line)
+                written += 1
         except Exception as e:
             # A user-supplied prompt iterable (or the write) failed. Don't
             # leave stdin open — the CLI would wait for input forever and the

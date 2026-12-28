@@ -83,7 +83,7 @@ through the relevant items below.
 
 - Size the `asyncpg` pool ≥ expected concurrent sessions; don't share a pool
   with request-handler code that holds connections.
-- `jsonb` reorders keys — contract-safe, but don't byte-compare entries.
+- Keep the `entry` column `json`, not `jsonb` ([why](#why-json-and-not-jsonb)).
 - Add a retention job (`DELETE WHERE mtime < ...`) — the table grows
   unbounded.
 
@@ -342,7 +342,7 @@ CREATE TABLE IF NOT EXISTS claude_session_store (
   session_id  text   NOT NULL,
   subpath     text   NOT NULL DEFAULT '',
   seq         bigserial,
-  entry       jsonb  NOT NULL,
+  entry       json   NOT NULL,
   mtime       bigint NOT NULL,
   PRIMARY KEY (project_key, session_id, subpath, seq)
 );
@@ -350,24 +350,36 @@ CREATE INDEX IF NOT EXISTS claude_session_store_list_idx
   ON claude_session_store (project_key, session_id) WHERE subpath = '';
 ```
 
-`append()` is a single multi-row `INSERT ... SELECT unnest($entries::jsonb[])`;
+`append()` is a single multi-row `INSERT ... SELECT unnest($entries::json[])`;
 `load()` is `SELECT entry ... ORDER BY seq`.
 
 Note: this schema differs from the TypeScript SDK's Postgres reference adapter
-(which defaults to table `claude_session_entries`, uses `NULL` rather than
-`''` as the main-transcript subpath sentinel, and stores `created_at
-TIMESTAMPTZ` rather than epoch-ms `mtime`). Sharing one Postgres table across
-the two SDKs requires aligning on a single schema first.
+(which defaults to table `claude_session_entries`, stores entries as `JSONB`,
+uses `NULL` rather than `''` as the main-transcript subpath sentinel, and
+stores `created_at TIMESTAMPTZ` rather than epoch-ms `mtime`). Sharing one
+Postgres table across the two SDKs requires aligning on a single schema first.
 
-### JSONB key ordering
+### Why `json` and not `jsonb`
 
-Entries are stored as `jsonb`, which **reorders object keys** on read-back
-(shorter keys first, then by byte order). This is explicitly allowed by the
-`SessionStore` contract — `load()` requires *deep-equal*, not *byte-equal*,
-returns. The SDK never byte-compares stored entries, and the `*_from_store`
-read helpers hoist `"type"` to the first key when re-serializing so the SDK's
-lite-parse tag scan still works. If you need byte-stable storage, switch the column
-to `json` (preserves text as-is) or `text`.
+`jsonb` rejects `\u0000`. One NUL in the output of a command, such as
+`find -print0`, fails the whole batch. A resumed session has then lost that
+turn, and it can lose the turns after it too, because they link to the missing
+entries.
+
+`jsonb` also reorders object keys. A resumed session sends its earlier tool
+calls from the stored entries, so it misses the prompt cache from the first
+reordered call on.
+
+`json` keeps the text as written. In return, `entry->>'uuid'` and
+`entry::jsonb` fail on a row that has `\u0000`.
+
+To convert a table created with `jsonb`:
+
+```sql
+ALTER TABLE claude_session_store ALTER COLUMN entry TYPE json;
+```
+
+This rewrites the table. Old rows keep the key order `jsonb` gave them.
 
 ### Retention
 

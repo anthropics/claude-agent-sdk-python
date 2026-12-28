@@ -2326,9 +2326,10 @@ class SessionStore(Protocol):
         Return ``None`` for a key that was never written; adapters that cannot
         distinguish "never written" from "emptied" (e.g. Redis ``LRANGE``) may
         return ``None`` for both. Returned entries must be deep-equal to what
-        was appended — byte-equal serialization is NOT required (e.g. Postgres
-        ``JSONB`` may reorder object keys); the SDK never hashes or
-        byte-compares entries.
+        was appended — byte-equal serialization is NOT required; the SDK never
+        hashes or byte-compares entries. Keep the order of object keys if you
+        can: a resumed session sends its earlier tool calls from these entries,
+        and a new key order (e.g. Postgres ``JSONB``) misses the prompt cache.
         """
         ...
 

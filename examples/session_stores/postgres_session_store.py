@@ -33,7 +33,7 @@ Schema (one row per transcript entry; ``seq`` orders entries within a key)::
       session_id  text   NOT NULL,
       subpath     text   NOT NULL DEFAULT '',
       seq         bigserial,
-      entry       jsonb  NOT NULL,
+      entry       json   NOT NULL,
       mtime       bigint NOT NULL,
       PRIMARY KEY (project_key, session_id, subpath, seq)
     );
@@ -43,17 +43,25 @@ Schema (one row per transcript entry; ``seq`` orders entries within a key)::
 The empty string is the ``subpath`` sentinel for the main transcript so the
 composite primary key is total (Postgres treats ``NULL`` as distinct in PKs).
 
-JSONB key ordering
-------------------
-Entries are stored as ``jsonb``, which **reorders object keys** on read-back
-(shorter keys first, then by byte order — see the Postgres docs). This is
-explicitly allowed by the :class:`~claude_agent_sdk.SessionStore` contract:
-:meth:`~claude_agent_sdk.SessionStore.load` requires *deep-equal*, not
-*byte-equal*, returns. The SDK never hashes or byte-compares stored entries,
-and the ``*_from_store`` read helpers hoist ``"type"`` to the first key when
-re-serializing so the SDK's lite-parse tag scan still works. If you need
-byte-stable storage, switch the column to ``json`` (preserves text as-is) or
-``text`` and ``json.dumps`` yourself.
+Why ``json`` and not ``jsonb``
+------------------------------
+``jsonb`` rejects ``\\u0000``. One NUL in the output of a command, such as
+``find -print0``, fails the whole batch. A resumed session has then lost that
+turn, and it can lose the turns after it too, because they link to the missing
+entries.
+
+``jsonb`` also reorders object keys. A resumed session sends its earlier tool
+calls from the stored entries, so it misses the prompt cache from the first
+reordered call on.
+
+``json`` keeps the text as written. In return, ``entry->>'uuid'`` and
+``entry::jsonb`` fail on a row that has ``\\u0000``.
+
+To convert a table created with ``jsonb``::
+
+    ALTER TABLE claude_session_store ALTER COLUMN entry TYPE json;
+
+This rewrites the table. Old rows keep the key order ``jsonb`` gave them.
 
 Retention: this adapter never deletes rows on its own. Add a scheduled
 ``DELETE ... WHERE mtime < $cutoff`` (or table partitioning by ``mtime``) to
@@ -153,7 +161,7 @@ class PostgresSessionStore(SessionStore):
               session_id  text   NOT NULL,
               subpath     text   NOT NULL DEFAULT '',
               seq         bigserial,
-              entry       jsonb  NOT NULL,
+              entry       json   NOT NULL,
               mtime       bigint NOT NULL,
               PRIMARY KEY (project_key, session_id, subpath, seq)
             );
@@ -170,7 +178,7 @@ class PostgresSessionStore(SessionStore):
         if not entries:
             return
         subpath = key.get("subpath") or ""
-        # Single round-trip multi-row INSERT: unnest() the jsonb[] payload so
+        # Single round-trip multi-row INSERT: unnest() the json[] payload so
         # the whole batch lands in one statement (atomic, ordered by array
         # position via WITH ORDINALITY, one bigserial draw per row).
         await self._pool.execute(
@@ -178,7 +186,7 @@ class PostgresSessionStore(SessionStore):
             INSERT INTO {self._table} (project_key, session_id, subpath, entry, mtime)
             SELECT $1, $2, $3, e,
                    (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
-            FROM unnest($4::jsonb[]) WITH ORDINALITY AS t(e, ord)
+            FROM unnest($4::json[]) WITH ORDINALITY AS t(e, ord)
             ORDER BY ord
             """,
             key["project_key"],
@@ -200,13 +208,15 @@ class PostgresSessionStore(SessionStore):
         )
         if not rows:
             return None
-        # asyncpg returns jsonb as the raw JSON text by default (no codec
-        # registered on the pool); decode each row. If a jsonb codec IS
-        # registered, the value is already a dict — pass it through.
+        # asyncpg returns json as the raw JSON text by default; decode each
+        # row. With a json or jsonb codec on the pool, append() encodes an
+        # entry twice, so decode until it is a dict.
         out: list[SessionStoreEntry] = []
         for row in rows:
             v = row["entry"]
-            out.append(json.loads(v) if isinstance(v, (str, bytes)) else v)
+            while isinstance(v, (str, bytes)):
+                v = json.loads(v)
+            out.append(v)
         return out
 
     async def list_sessions(self, project_key: str) -> list[SessionStoreListEntry]:

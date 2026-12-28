@@ -1395,6 +1395,7 @@ class Query:
         resume.
         """
         written = 0
+        prompted = False
         try:
             async for message in stream:
                 if self._closed:
@@ -1403,10 +1404,17 @@ class Query:
                 message = self.track_prompt(
                     stamp_user_message(message, self._verbatim_prompts)
                 )
-                if self._mcp_servers and not written and message.get("type") == "user":
-                    self._waiting_prompt = message.get("uuid") or str(uuid.uuid4())
-                    message = {**message, "uuid": self._waiting_prompt}
+                first_prompt = not prompted and message.get("type") == "user"
+                if self._mcp_servers and first_prompt:
+                    message = {
+                        **message,
+                        "uuid": message.get("uuid") or str(uuid.uuid4()),
+                    }
                 line = json.dumps(message) + "\n"
+                if first_prompt:
+                    prompted = True
+                    if self._mcp_servers:
+                        self._waiting_prompt = message["uuid"]
                 # This prompt owes a run of its own, result included: an
                 # earlier one having ended does not end it.
                 self._reopen_run()

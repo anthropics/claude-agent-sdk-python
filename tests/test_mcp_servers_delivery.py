@@ -5,6 +5,7 @@ request, and how the answer to that request is handled.
 """
 
 import json
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -115,6 +116,14 @@ class TestCommandLine:
             mcp_servers=prefix + json.dumps({"mcpServers": {"files": STDIO}}),
             mcp_servers_delivery="initialize",
         )
+        assert cmd.count("--await-initialize") == 1
+        assert TOKEN not in " ".join(cmd)
+
+    def test_json_string_in_an_enum_is_sent_too(self) -> None:
+        class Config(str, Enum):
+            PROD = json.dumps({"mcpServers": {"files": STDIO}})
+
+        cmd = _command(mcp_servers=Config.PROD, mcp_servers_delivery="initialize")
         assert cmd.count("--await-initialize") == 1
         assert TOKEN not in " ".join(cmd)
 
@@ -494,6 +503,15 @@ class TestPromptBehindATurnOfTheCli:
         written, _, _ = await _stream(lambda uuid: [], (_FIRST, _SECOND))
         assert written == [{**_FIRST, "uuid": written[0]["uuid"]}, _SECOND]
         assert "uuid" not in _FIRST
+
+    async def test_item_before_the_first_prompt_does_not_count(self) -> None:
+        setup = {"type": "update_environment_variables", "variables": {"X": "1"}}
+        written, closed, _ = await _stream(
+            lambda _: [[_RESULT, _state("idle")]], (setup, _FIRST, _SECOND)
+        )
+        assert written == [setup, {**_FIRST, "uuid": written[1].get("uuid")}, _SECOND]
+        assert written[1]["uuid"]
+        assert closed == [False]
 
     async def test_the_apps_own_uuid_stays(self) -> None:
         written, _, _ = await _stream(lambda uuid: [], ({**_FIRST, "uuid": "mine"},))

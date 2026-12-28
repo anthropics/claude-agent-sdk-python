@@ -553,7 +553,8 @@ def _inline_mcp_servers(options: ClaudeAgentOptions) -> dict[str, Any] | None:
     value = options.mcp_servers
     if isinstance(value, dict):
         return value
-    text = str(value)
+    # The text that would go on the command line. str() can give Class.NAME
+    text = _argument_text("--mcp-config", value)
     if isinstance(value, Path) or "{" not in text:
         return None
     try:

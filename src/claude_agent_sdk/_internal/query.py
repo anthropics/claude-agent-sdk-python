@@ -1396,6 +1396,9 @@ class Query:
         """
         written = 0
         prompts = 0
+        # A result came after the last prompt, but an item that is no prompt
+        # has since made the run wait for another.
+        answered = False
         try:
             async for message in stream:
                 if self._closed:
@@ -1416,12 +1419,16 @@ class Query:
                     raise
                 if message.get("type") == "user":
                     prompts += 1
-                    # This prompt owes a run of its own, result included: an
-                    # earlier one having ended does not end it. Other items
-                    # start no run, so they leave one that has ended as it is.
-                    self._reopen_run()
-                    self._result_received = False
-                    self._clear_run_end_ceiling()
+                    answered = False
+                elif self._result_received:
+                    answered = True
+                # A prompt owes a run of its own, result included: an earlier
+                # one having ended does not end it. The same for other items,
+                # since the run that ended may be one the CLI started itself,
+                # with the prompt before this item still waiting.
+                self._reopen_run()
+                self._result_received = False
+                self._clear_run_end_ceiling()
                 await self.transport.write(line)
                 written += 1
         except Exception as e:
@@ -1431,9 +1438,15 @@ class Query:
             # close it like a normal end of input.
             logger.error("Prompt stream failed; closing stdin: %s", e)
         if self._prompt_refusal is not None:
-            # The refused item may have come before the first prompt. The other
-            # items start no run, so waiting for one to end would never finish.
+            # Wait for the prompts only. The other items start no run, so
+            # waiting for one to end would never finish.
             written = prompts
+            if answered and not self._result_received:
+                self._result_received = True
+                if self._session_state not in (None, "idle"):
+                    self._rearm_run_end_ceiling_between_turns()
+                elif not self._turn_in_progress:
+                    self._maybe_end_run()
         try:
             if written or self._cli_has_run_under_way():
                 self._waits_without_prompt = not written

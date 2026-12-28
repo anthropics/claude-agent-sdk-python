@@ -207,7 +207,7 @@ class TestQueryFunction:
         assert cli.events == ["stdin closed"]
 
     async def test_refusal_after_an_answered_prompt_does_not_hang(self):
-        """A setup item sent once the prompt's run has ended doesn't reopen it."""
+        """Only a prompt is waited for, not a setup item sent after its result."""
         received: list[Any] = []
         answered = anyio.Event()
 
@@ -228,6 +228,35 @@ class TestQueryFunction:
                         answered.set()
         assert cli.types_written() == ["user", "update_environment_variables"]
         assert sum(isinstance(m, ResultMessage) for m in received) == 1
+
+    async def test_setup_item_keeps_the_run_open_for_a_waiting_prompt(self):
+        """A turn that Claude Code started by itself can end before the prompt's
+        turn starts. The setup item keeps stdin open for the prompt's hook."""
+        own_turn_ended = anyio.Event()
+
+        class OwnTurnFirst(_Cli):
+            async def _write(self, data: str) -> None:
+                kind = json.loads(data).get("type")
+                if kind == "user":
+                    self._prompt = data
+                    self._send.send_nowait(_RESULT)
+                elif kind == "update_environment_variables":
+                    await super()._write(self._prompt)
+                else:
+                    await super()._write(data)
+
+        async def prompts():
+            yield _user("one")
+            await own_turn_ended.wait()
+            yield {"type": "update_environment_variables", "variables": {"X": "1"}}
+
+        async with OwnTurnFirst() as cli:
+            with anyio.fail_after(5):
+                async for _ in query(
+                    prompt=prompts(), options=cli.options(), transport=cli.transport
+                ):
+                    own_turn_ended.set()
+        assert cli.events == ["prompt one", "hook ran", "hook answered", "stdin closed"]
 
     async def test_other_types_are_written_unchanged(self):
         items = [

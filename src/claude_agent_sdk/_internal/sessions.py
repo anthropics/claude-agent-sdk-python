@@ -639,7 +639,8 @@ def _apply_sort_limit_offset(
     offset: int = 0,
 ) -> list[SDKSessionInfo]:
     """Sorts sessions by last_modified descending and applies offset + limit."""
-    sessions.sort(key=lambda s: s.last_modified, reverse=True)
+    # Directory and store enumeration order can change between pages.
+    sessions.sort(key=lambda s: (-s.last_modified, s.session_id))
     if offset > 0:
         sessions = sessions[offset:]
     if limit is not None and limit > 0:
@@ -2029,7 +2030,7 @@ async def list_sessions_from_store(
                 if info is None:
                     fresh_summary_ids.add(sid)
                     continue
-                slots.append({"mtime": s["mtime"], "info": info})
+                slots.append({"mtime": s["mtime"], "session_id": sid, "info": info})
                 fresh_summary_ids.add(sid)
             if has_list_sessions:
                 slots.extend(
@@ -2041,7 +2042,9 @@ async def list_sessions_from_store(
             # Paginate BEFORE per-session load so gap-fill load() count is
             # bounded by page size, not total missing — 500 sessions lacking
             # sidecars with limit=10 issues at most 10 load()s, not 500.
-            slots.sort(key=lambda sl: sl["mtime"], reverse=True)
+            # Match _apply_sort_limit_offset even when a sidecar appears
+            # between pages and moves a session out of the gap-fill group.
+            slots.sort(key=lambda sl: (-sl["mtime"], sl["session_id"]))
             # Mirror _apply_sort_limit_offset's guards so negative/zero
             # offset and non-positive limit behave identically to the slow
             # and disk paths.

@@ -486,6 +486,41 @@ class TestListSessionsFromStoreFastPath:
         assert len(sessions) == 1
         assert sessions[0].summary == "hi"
 
+    @pytest.mark.parametrize("summaries", ["fresh", "partial", "unavailable"])
+    async def test_pagination_with_equal_mtimes(self, summaries: str) -> None:
+        """A change in listing order or sidecar availability must not repeat a page."""
+        first, second = (str(uuid_mod.UUID(int=i)) for i in (1, 2))
+
+        class TiedStore(InMemorySessionStore):
+            reverse = False
+
+            async def list_sessions(self, project_key: str):  # noqa: ANN201
+                rows = await super().list_sessions(project_key)
+                return [
+                    dict(row, mtime=1) for row in (rows[::-1] if self.reverse else rows)
+                ]
+
+            async def list_session_summaries(self, project_key: str):  # noqa: ANN201
+                if summaries == "unavailable":
+                    raise NotImplementedError
+                rows = await super().list_session_summaries(project_key)
+                if summaries == "partial" and self.reverse:
+                    rows = [row for row in rows if row["session_id"] == second]
+                return [
+                    dict(row, mtime=1) for row in (rows[::-1] if self.reverse else rows)
+                ]
+
+        store = TiedStore()
+        for sid in (first, second):
+            await store.append(
+                {"project_key": PROJECT_KEY, "session_id": sid}, [_user(sid)]
+            )
+
+        page1 = await list_sessions_from_store(store, directory=DIR, limit=1)
+        store.reverse = True
+        page2 = await list_sessions_from_store(store, directory=DIR, limit=1, offset=1)
+        assert [s.session_id for s in page1 + page2] == [first, second]
+
     async def test_mixed_sessions_gap_filled(self) -> None:
         """A store with summaries for only SOME sessions (e.g. adopted the
         method mid-stream) must have the rest gap-filled via per-session

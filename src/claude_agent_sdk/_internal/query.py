@@ -1395,6 +1395,7 @@ class Query:
         to the code reading the messages once they have all been read.
         """
         written = 0
+        prompts = 0
         try:
             async for message in stream:
                 if self._closed:
@@ -1420,12 +1421,18 @@ class Query:
                 self._clear_run_end_ceiling()
                 await self.transport.write(line)
                 written += 1
+                if message.get("type") == "user":
+                    prompts += 1
         except Exception as e:
             # A user-supplied prompt iterable (or the write) failed. Don't
             # leave stdin open — the CLI would wait for input forever and the
             # consumer's `async for` would never finish — fall through and
             # close it like a normal end of input.
             logger.error("Prompt stream failed; closing stdin: %s", e)
+        if self._prompt_refusal is not None:
+            # The refused item may have come before the first prompt. The other
+            # items start no run, so waiting for one to end would never finish.
+            written = prompts
         try:
             if written or self._cli_has_run_under_way():
                 self._waits_without_prompt = not written

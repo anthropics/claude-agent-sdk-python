@@ -190,6 +190,22 @@ class TestQueryFunction:
                     pass
         assert cli.types_written() == []
 
+    async def test_refusal_before_the_first_prompt_does_not_hang(self):
+        """Items that start no run are not waited for, though a hook is set."""
+        setup = [
+            {"type": "update_environment_variables", "variables": {"X": "1"}},
+            {"type": "system", "subtype": "note"},
+        ]
+        async with _Cli() as cli:
+            prompt = _stream(*setup, _control("control_request"), _user("one"))
+            with anyio.fail_after(5), pytest.raises(ValueError, match="control"):
+                async for _ in query(
+                    prompt=prompt, options=cli.options(), transport=cli.transport
+                ):
+                    pass
+        assert cli.types_written() == [item["type"] for item in setup]
+        assert cli.events == ["stdin closed"]
+
     async def test_other_types_are_written_unchanged(self):
         items = [
             {"type": "system", "subtype": "note"},

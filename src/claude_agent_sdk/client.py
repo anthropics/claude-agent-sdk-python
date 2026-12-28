@@ -111,6 +111,7 @@ class ClaudeSDKClient:
         A stream can't include control messages, such as a ``control_request``.
         If it does, the stream stops at that message, the error is logged, and
         ``receive_messages()`` raises it as a ValueError after the last message.
+        As at the end of any stream given here, the session takes no more input.
         """
 
         from ._internal.session_resume import materialize_resume_session

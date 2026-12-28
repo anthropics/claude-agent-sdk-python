@@ -315,6 +315,31 @@ class TestClaudeSDKClientStreaming:
                 assert user_msg_found, "User message not found in write calls"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("reconnect", [False, True])
+    async def test_query_stream_stops_at_disconnect(self, reconnect):
+        """A prompt stream belongs to the connection on which it started."""
+        transport = _create_mock_transport_with_control_responses()
+        client = ClaudeSDKClient(transport=transport)
+
+        async def prompts():
+            yield {"type": "user", "message": {"role": "user", "content": "first"}}
+            await client.disconnect()
+            if reconnect:
+                # Reconnecting reuses this transport, but starts a new query.
+                await client.connect()
+            yield {"type": "user", "message": {"role": "user", "content": "stale"}}
+
+        async with client:
+            with pytest.raises(CLIConnectionError):
+                await client.query(prompts())
+            if reconnect:
+                await client.query("fresh")
+
+        writes = [json.loads(call.args[0]) for call in transport.write.call_args_list]
+        prompts_sent = [m["message"]["content"] for m in writes if m["type"] == "user"]
+        assert prompts_sent == (["first", "fresh"] if reconnect else ["first"])
+
+    @pytest.mark.anyio
     async def test_send_message_with_session_id(self):
         """Test sending a message with custom session ID."""
 

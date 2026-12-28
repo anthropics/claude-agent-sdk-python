@@ -245,6 +245,39 @@ class _NotifyingSendStream:
         return getattr(object.__getattribute__(self, "_stream"), name)
 
 
+# Types that Claude Code reads from its input stream as instructions from the
+# app, not as messages of the conversation. The TypeScript SDK refuses the same
+# types in a prompt stream.
+_CONTROL_MESSAGE_TYPES = frozenset(
+    {
+        "bash_command",
+        "control_cancel_request",
+        "control_request",
+        "control_response",
+        "queued_notification",
+        "session_notice",
+        "workflow_launch",
+    }
+)
+
+
+def refuse_control_message(line: str) -> None:
+    """Raise ValueError if a prompt stream's next line is a control message.
+
+    The type is parsed from the JSON line, not taken from the message dict,
+    because the line is what Claude Code reads.
+    """
+    parsed = json.loads(line)
+    kind = parsed.get("type") if isinstance(parsed, dict) else None
+    if isinstance(kind, str) and kind in _CONTROL_MESSAGE_TYPES:
+        raise ValueError(
+            f"A prompt stream can't include control messages like {kind!r}, so "
+            "that item and the items after it weren't sent. To interrupt Claude "
+            "or change the model or permission mode, use ClaudeSDKClient's "
+            "interrupt(), set_model() or set_permission_mode()."
+        )
+
+
 class Query:
     """Handles bidirectional control protocol on top of Transport.
 
@@ -332,6 +365,9 @@ class Query:
         self._verbatim_prompts = verbatim_prompts
         self._run_end_ceiling_ms = run_end_ceiling_ms
         self.read_until_idle = read_until_idle
+        # The error for a control message that stream_input() refused, raised
+        # by receive_frame() at the end of the message stream.
+        self._prompt_refusal: ValueError | None = None
 
         # Control protocol state
         self.pending_control_responses: dict[str, anyio.Event] = {}
@@ -1353,6 +1389,10 @@ class Query:
         an earlier one's. With no prompt written, it waits only if the CLI
         reports a run under way, such as a deferred tool call it reruns on a
         resume.
+
+        A control message in the stream isn't written, and the stream ends
+        there. The prompts before it still run, and the ValueError is raised
+        to the code reading the messages once they have all been read.
         """
         written = 0
         try:
@@ -1368,6 +1408,11 @@ class Query:
                     )
                     + "\n"
                 )
+                try:
+                    refuse_control_message(line)
+                except ValueError as refusal:
+                    self._prompt_refusal = refusal
+                    raise
                 # This prompt owes a run of its own, result included: an
                 # earlier one having ended does not end it.
                 self._reopen_run()
@@ -1412,7 +1457,9 @@ class Query:
         Returns ``None`` at the end of the stream, once ``deadline`` (an
         ``anyio.current_time()`` value) passes with nothing to read (frames
         already buffered are returned even past it), or as soon as ``stop()``
-        is true, before taking another frame. Raises the reader's error.
+        is true, before taking another frame. Raises the reader's error, and,
+        at the end of the stream unless ``close()`` was called, the error for a
+        control message that ``stream_input()`` refused.
         With ``read_until_idle``, keeps ``consumed_session_state`` and the
         prompt accounting current.
         """
@@ -1429,9 +1476,13 @@ class Query:
         except (anyio.EndOfStream, anyio.ClosedResourceError):
             # ClosedResourceError: disconnect() was called, by the code reading
             # the messages or while it waited. Either way the stream is over.
-            return None
+            message = {"type": "end"}
 
         if message.get("type") == "end":
+            refusal, self._prompt_refusal = self._prompt_refusal, None
+            # disconnect() ends a loop still reading without an error.
+            if refusal is not None and not self._closed:
+                raise refusal
             return None
         if message.get("type") == "error":
             exc = message.get("exception")

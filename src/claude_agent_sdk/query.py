@@ -51,6 +51,10 @@ async def query(
                     "parent_tool_use_id": None,
                     "session_id": "..."
                 }
+                A stream can't include control messages, such as a
+                ``control_request``. If it does, the stream stops at that message,
+                the error is logged, and iterating the query raises it as a
+                ValueError after the last message.
         options: Optional configuration (defaults to ClaudeAgentOptions() if None).
                  Set options.permission_mode to control tool execution:
                  - 'default': CLI prompts for dangerous tools

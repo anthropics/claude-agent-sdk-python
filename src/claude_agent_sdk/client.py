@@ -106,7 +106,12 @@ class ClaudeSDKClient:
     async def connect(
         self, prompt: str | AsyncIterable[dict[str, Any]] | None = None
     ) -> None:
-        """Connect to Claude with a prompt or message stream."""
+        """Connect to Claude with a prompt or message stream.
+
+        A stream can't include control messages, such as a ``control_request``.
+        If it does, the stream stops at that message, the error is logged, and
+        ``receive_messages()`` raises it as a ValueError after the last message.
+        """
 
         from ._internal.session_resume import materialize_resume_session
         from ._internal.session_store_validation import validate_session_store_options
@@ -296,11 +301,17 @@ class ClaudeSDKClient:
         Args:
             prompt: Either a string message or an async iterable of message dictionaries
             session_id: Session identifier for the conversation
+
+        Raises:
+            ValueError: If the iterable yields a control message, such as a
+                ``control_request``. That message and the ones after it aren't
+                sent. Messages before it were sent, and Claude may still be
+                working on them.
         """
         if not self._query or not self._transport:
             raise CLIConnectionError("Not connected. Call connect() first.")
 
-        from ._internal.query import stamp_user_message
+        from ._internal.query import refuse_control_message, stamp_user_message
 
         # Handle string prompts
         if isinstance(prompt, str):
@@ -323,7 +334,9 @@ class ClaudeSDKClient:
                 msg = self._query.track_prompt(
                     stamp_user_message(msg, self._verbatim_prompts)
                 )
-                await self._transport.write(json.dumps(msg) + "\n")
+                line = json.dumps(msg) + "\n"
+                refuse_control_message(line)
+                await self._transport.write(line)
 
     async def interrupt(self) -> None:
         """Send interrupt signal (only works with streaming mode)."""

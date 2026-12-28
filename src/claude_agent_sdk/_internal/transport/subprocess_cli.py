@@ -1534,7 +1534,9 @@ class SubprocessCLITransport(Transport):
 
     async def _read_messages_impl(self) -> AsyncIterator[dict[str, Any]]:
         """Internal implementation of read_messages."""
-        if not self._process or not self._stdout_stream:
+        # close() can clear or replace the process while a message is yielded.
+        process = self._process
+        if not process or not self._stdout_stream:
             raise CLIConnectionError("Not connected")
 
         # The CLI writes NDJSON: one message per line. Frame the lines out of
@@ -1581,20 +1583,29 @@ class SubprocessCLITransport(Transport):
         if data is not None:
             yield data
 
-        # Check process completion and handle errors
-        try:
-            returncode = await self._process.wait()
-        except Exception:
-            returncode = -1
+        returncode: int | None
+        if self._process is process:
+            try:
+                returncode = await process.wait()
+            except Exception:
+                returncode = -1
+        else:
+            # close() already bounded its wait. Do not start another wait
+            # if even the one after kill timed out.
+            returncode = process.returncode
+            if returncode is None:
+                returncode = -1
 
         # Use exit code for error detection
         if returncode is not None and returncode != 0:
-            self._exit_error = ProcessError(
+            error = ProcessError(
                 f"Command failed with exit code {returncode}",
                 exit_code=returncode,
                 stderr="Check stderr output for details",
             )
-            raise self._exit_error
+            if self._process is process:
+                self._exit_error = error
+            raise error
 
     async def _derive_client_app(self) -> str | None:
         """Name the app for a CLI that keeps the label from what it spawns.

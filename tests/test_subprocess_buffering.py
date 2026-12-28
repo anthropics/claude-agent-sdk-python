@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import anyio
 import pytest
 
-from claude_agent_sdk._errors import CLIJSONDecodeError
+from claude_agent_sdk._errors import CLIJSONDecodeError, ProcessError
 from claude_agent_sdk._internal.transport.subprocess_cli import (
     _DEFAULT_MAX_BUFFER_SIZE,
     SubprocessCLITransport,
@@ -496,6 +496,61 @@ class TestSubprocessBuffering:
         messages = self._collect(chunks)
 
         assert messages == [{"type": "result"}]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("exit_code", "reconnect"), [(0, False), (0, True), (7, True), (None, False)]
+    )
+    async def test_reader_uses_original_exit_status_after_close(
+        self, exit_code: int | None, reconnect: bool
+    ) -> None:
+        transport = SubprocessCLITransport(prompt="t", options=make_options())
+        process = MagicMock(
+            returncode=exit_code, wait=AsyncMock(return_value=exit_code)
+        )
+        transport._process = process
+        transport._stdout_stream = MockTextReceiveStream(['{"type":"result"}\n'])  # type: ignore[assignment]
+
+        messages = transport.read_messages()
+        assert await anext(messages) == {"type": "result"}
+        if exit_code is None:
+            # Even the final wait after kill times out.
+            process.wait.side_effect = TimeoutError
+        await transport.close()
+        process.wait.reset_mock()
+        replacement = MagicMock(wait=AsyncMock(return_value=0))
+        if reconnect:
+            transport._process = replacement
+
+        if exit_code != 0:
+            with pytest.raises(ProcessError) as exc:
+                await anext(messages)
+            assert exc.value.exit_code == (-1 if exit_code is None else exit_code)
+        else:
+            with pytest.raises(StopAsyncIteration):
+                await anext(messages)
+        process.wait.assert_not_awaited()
+        replacement.wait.assert_not_awaited()
+        assert transport._exit_error is None
+
+    @pytest.mark.anyio
+    async def test_reader_does_not_store_old_error_if_reconnected_during_wait(
+        self,
+    ) -> None:
+        transport = SubprocessCLITransport(prompt="t", options=make_options())
+
+        async def wait() -> int:
+            await transport.close()
+            transport._process = MagicMock()
+            return 7
+
+        transport._process = MagicMock(returncode=7, wait=AsyncMock(side_effect=wait))
+        transport._stdout_stream = MockTextReceiveStream([])  # type: ignore[assignment]
+
+        with pytest.raises(ProcessError) as exc:
+            await anext(transport.read_messages())
+        assert exc.value.exit_code == 7
+        assert transport._exit_error is None
 
     def test_final_message_without_trailing_newline_is_yielded(self) -> None:
         """A last message with no trailing newline must still be delivered when

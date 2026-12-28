@@ -506,13 +506,14 @@ class Query:
                 # ended" apart from "the run is done" (see #1088).
                 if msg_type == "system":
                     had_tasks_in_flight = bool(self._inflight_tasks)
-                    if not self._track_task_lifecycle(message):
-                        logger.warning("Dropping malformed system frame")
-                        continue
+                    forward = self._track_task_lifecycle(message)
                     if had_tasks_in_flight and not self._inflight_tasks:
                         # The ceiling left the last tracked agent alone; the
                         # wait between turns starts over now that it settled.
                         self._rearm_run_end_ceiling_between_turns()
+                    if not forward:
+                        logger.warning("Dropping malformed system frame")
+                        continue
                     if message.get("subtype") == "session_state_changed":
                         self._on_session_state(message.get("state"))
                         # Frames the CLI sent only because the transport asked
@@ -996,20 +997,39 @@ class Query:
         subtype = message.get("subtype")
         if not isinstance(subtype, str) or not subtype:
             return False
-        if subtype not in ("task_started", "task_notification", "task_updated"):
+        if subtype not in (
+            "task_started",
+            "task_progress",
+            "task_notification",
+            "task_updated",
+        ):
             return True
 
         task_id = message.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             return False
-        if subtype == "task_started":
+        # A notification is terminal even if its display fields are missing.
+        # Leaving the task in flight could keep stdin open indefinitely.
+        if subtype == "task_notification":
+            self._inflight_tasks.discard(task_id)
+            return {
+                "status",
+                "output_file",
+                "summary",
+                "uuid",
+                "session_id",
+            } <= message.keys()
+
+        if subtype in ("task_started", "task_progress"):
+            if not {"description", "uuid", "session_id"} <= message.keys():
+                return False
+            if subtype == "task_progress":
+                return "usage" in message
             task_type = message.get("task_type")
             if task_type is not None and not isinstance(task_type, str):
                 return False
             if task_type in DEFERRING_TASK_TYPES:
                 self._inflight_tasks.add(task_id)
-        elif subtype == "task_notification":
-            self._inflight_tasks.discard(task_id)
         elif subtype == "task_updated":
             patch = message.get("patch")
             status = patch.get("status") if isinstance(patch, dict) else None

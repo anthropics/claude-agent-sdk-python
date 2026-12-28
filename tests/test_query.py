@@ -2739,6 +2739,7 @@ class TestMalformedFrames:
             {},
             {"type": None},
             {"type": "system"},
+            {k: v for k, v in _TASK_STARTED.items() if k != "description"},
             {**_TASK_STARTED, "task_id": ["x"]},
             {**_TASK_STARTED, "task_type": ["local_agent"]},
             {**_TASK_NOTIFICATION, "task_id": ["x"]},
@@ -2761,15 +2762,25 @@ class TestMalformedFrames:
         assert any(r.levelno == logging.WARNING for r in caplog.records)
 
     @pytest.mark.anyio
-    async def test_malformed_task_does_not_reach_message_parser(self) -> None:
-        # The truncated task_started from #1515 would also fail parsing
-        # in query() if the reader only skipped updating its task set.
-        frame = {
-            "type": "system",
-            "subtype": "task_started",
-            "task_type": "local_agent",
-            "task_id": ["x"],
-        }
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            # The truncated task_started from #1515.
+            {
+                "type": "system",
+                "subtype": "task_started",
+                "task_type": "local_agent",
+                "task_id": ["x"],
+            },
+            # A valid task_id alone does not make these frames parseable.
+            {k: v for k, v in _TASK_STARTED.items() if k != "uuid"},
+            {**_TASK_STARTED, "subtype": "task_progress"},  # missing usage
+            {k: v for k, v in _TASK_NOTIFICATION.items() if k != "summary"},
+        ],
+    )
+    async def test_malformed_task_does_not_reach_message_parser(
+        self, frame: dict[str, Any]
+    ) -> None:
         transport = _make_mock_transport([frame, *_ASSISTANT_AND_RESULT])
         with patch.object(Query, "initialize", return_value={}):
             messages = [m async for m in query(prompt="hello", transport=transport)]
@@ -2777,6 +2788,19 @@ class TestMalformedFrames:
         assert len(messages) == 2
         assert isinstance(messages[0], AssistantMessage)
         assert isinstance(messages[1], ResultMessage)
+
+    @pytest.mark.anyio
+    async def test_truncated_notification_still_settles_tracked_task(self) -> None:
+        notification = dict(_TASK_NOTIFICATION)
+        del notification["output_file"]
+        transport = _make_mock_transport([_TASK_STARTED, notification, self._MARKER])
+        q = Query(transport=transport, is_streaming_mode=True)
+        await q.start()
+        received = [msg async for msg in q.receive_messages()]
+        await q.close()
+
+        assert received == [_TASK_STARTED, self._MARKER]
+        assert not q._inflight_tasks
 
     @pytest.mark.anyio
     async def test_control_cancel_request_with_unhashable_id_and_inflight(

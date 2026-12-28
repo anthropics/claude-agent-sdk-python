@@ -193,16 +193,24 @@ async def _append_jsonl_file_in_batches(
 
 
 def _stage_jsonl_file(file_path: Path, staged_path: Path) -> Path:
-    """Validate a transcript and stage its entries before import."""
+    """Validate a transcript and stage source lines before import.
+
+    Keeping the original JSONL bytes avoids changing valid JSON strings that
+    contain escaped lone surrogates. Decode each line independently so a
+    truncated UTF-8 tail can be reported with its transcript line number.
+    """
     staged_path.parent.mkdir(parents=True, exist_ok=True)
-    with (
-        file_path.open(encoding="utf-8") as stream,
-        staged_path.open("w", encoding="utf-8") as staged,
-    ):
-        for line_number, line in enumerate(stream, start=1):
-            line = line.rstrip("\n")
-            if not line:
+    with file_path.open("rb") as stream, staged_path.open("wb") as staged:
+        for line_number, raw_line in enumerate(stream, start=1):
+            raw_line = raw_line.rstrip(b"\r\n")
+            if not raw_line:
                 continue
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise SessionImportError(
+                    file_path, line_number, f"invalid UTF-8: {error.reason}"
+                ) from error
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError as error:
@@ -211,8 +219,7 @@ def _stage_jsonl_file(file_path: Path, staged_path: Path) -> Path:
                 raise SessionImportError(
                     file_path, line_number, "JSON entry must be an object"
                 )
-            # Preserve JSON escapes that cannot be encoded as literal UTF-8.
-            staged.write(line + "\n")
+            staged.write(raw_line + b"\n")
     return staged_path
 
 

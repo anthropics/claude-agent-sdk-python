@@ -315,12 +315,17 @@ class ClaudeSDKClient:
             )
             await self._transport.write(json.dumps(message) + "\n")
         else:
-            # Handle AsyncIterable prompts - stream them
+            # A reconnect may reuse the same transport, but creates a new Query.
+            query = self._query
             async for msg in prompt:
+                if self._query is not query:
+                    raise CLIConnectionError(
+                        "Disconnected while streaming query input."
+                    )
                 # Ensure session_id is set on each message
                 if "session_id" not in msg:
                     msg["session_id"] = session_id
-                msg = self._query.track_prompt(
+                msg = query.track_prompt(
                     stamp_user_message(msg, self._verbatim_prompts)
                 )
                 await self._transport.write(json.dumps(msg) + "\n")

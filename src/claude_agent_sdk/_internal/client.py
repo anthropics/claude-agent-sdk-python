@@ -22,7 +22,10 @@ from .session_resume import (
 )
 from .session_store_validation import validate_session_store_options
 from .transport import Transport
-from .transport.subprocess_cli import SubprocessCLITransport
+from .transport.subprocess_cli import (
+    SubprocessCLITransport,
+    mcp_servers_for_initialize,
+)
 
 
 class InternalClient:
@@ -85,6 +88,9 @@ class InternalClient:
                 configured_options, materialized
             )
 
+        # Before connecting, so a refused mcp_servers setting starts nothing
+        mcp_servers_for_initialize(configured_options, transport)
+
         # Use provided transport or create subprocess transport
         if transport is not None:
             chosen_transport = transport
@@ -96,6 +102,13 @@ class InternalClient:
 
         # Connect transport
         await chosen_transport.connect()
+        # Read again: the options can change while connecting, up to the moment the
+        # command line is built
+        try:
+            mcp_servers = mcp_servers_for_initialize(configured_options, transport)
+        except Exception:
+            await chosen_transport.close()
+            raise
 
         # Extract SDK MCP servers from configured options
         sdk_mcp_servers = {}
@@ -145,6 +158,7 @@ class InternalClient:
             if configured_options.hooks
             else None,
             sdk_mcp_servers=sdk_mcp_servers,
+            mcp_servers=mcp_servers,
             initialize_timeout=initialize_timeout,
             agents=agents_dict,
             exclude_dynamic_sections=exclude_dynamic_sections,

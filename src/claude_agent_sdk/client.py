@@ -161,13 +161,19 @@ class ClaudeSDKClient:
             apply_materialized_options,
             build_mirror_batcher,
         )
-        from ._internal.transport.subprocess_cli import SubprocessCLITransport
+        from ._internal.transport.subprocess_cli import (
+            SubprocessCLITransport,
+            mcp_servers_for_initialize,
+        )
 
         # Validate and configure permission settings (matching TypeScript SDK logic)
         options = configure_can_use_tool(self.options)
 
         if self._materialized is not None:
             options = apply_materialized_options(options, self._materialized)
+
+        # Before connecting, so a refused mcp_servers setting starts nothing
+        mcp_servers_for_initialize(options, self._custom_transport)
 
         # Use provided custom transport or create subprocess transport
         if self._custom_transport:
@@ -178,6 +184,13 @@ class ClaudeSDKClient:
                 options=options,
             )
         await self._transport.connect()
+        # Read again: the options can change while connecting, up to the moment the
+        # command line is built
+        try:
+            mcp_servers = mcp_servers_for_initialize(options, self._custom_transport)
+        except Exception:
+            await self._transport.close()
+            raise
 
         # Extract SDK MCP servers from options
         sdk_mcp_servers = {}
@@ -226,6 +239,7 @@ class ClaudeSDKClient:
             if self.options.hooks
             else None,
             sdk_mcp_servers=sdk_mcp_servers,
+            mcp_servers=mcp_servers,
             initialize_timeout=initialize_timeout,
             agents=agents_dict,
             exclude_dynamic_sections=exclude_dynamic_sections,

@@ -277,6 +277,7 @@ class Query:
         verbatim_prompts: bool = False,
         run_end_ceiling_ms: int = DEFAULT_RUN_END_CEILING_MS,
         read_until_idle: bool = False,
+        mcp_servers: dict[str, Any] | None = None,
     ):
         """Initialize Query with transport and callbacks.
 
@@ -312,8 +313,12 @@ class Query:
                 (``receive_messages()`` still hides them) and give every
                 prompt a ``uuid`` so results can be matched to prompts. When
                 false, prompts are written unchanged and those frames dropped.
+            mcp_servers: Optional MCP server configs to send via initialize,
+                which the transport left off ``--mcp-config``. With them, the
+                first prompt of a stream gets a ``uuid`` if it has none
         """
         self._initialize_timeout = initialize_timeout
+        self._mcp_servers = mcp_servers
         self.transport = transport
         self.is_streaming_mode = is_streaming_mode
         self.can_use_tool = can_use_tool
@@ -386,6 +391,12 @@ class Query:
         # takes up after the run ended swaps in a fresh event (_reopen_run).
         self._run_ended_event = anyio.Event()
         self._result_received = False
+        # Uuid of stream_input's first prompt, until the CLI takes it up or drops it.
+        # Kept only with servers in initialize: they need --await-initialize, which
+        # makes turns that the CLI starts by itself wait until it has answered. The
+        # result and "idle" of such a turn can be read after the prompt is written,
+        # and are not the prompt's.
+        self._waiting_prompt: str | None = None
         # True once stream_input, having written no prompt, waits for a run the
         # CLI reported (_cli_has_run_under_way). "idle" then ends the run even
         # without a result.
@@ -604,6 +615,8 @@ class Query:
             request["forwardSubagentText"] = True
         if self._ask_when_auto_mode_cannot_check:
             request["askWhenAutoModeCannotCheck"] = True
+        if self._mcp_servers:
+            request["mcpServers"] = self._mcp_servers
 
         # Use longer timeout for initialize since MCP servers may take time to start
         response = await self._send_control_request(
@@ -628,6 +641,20 @@ class Query:
                     'Start a new session, or remove on_failure="block" from your '
                     "hooks."
                 )
+        # The key is absent on a Claude Code that predates it, which starts without
+        # the servers and says nothing of it, and false if nothing read them.
+        if self._mcp_servers and response.get("mcp_servers_applied") is not True:
+            version = response.get("claude_code_version")
+            reported = f" {version}" if version else ""
+            raise CLIConnectionError(
+                f"Claude Code{reported} did not load the MCP servers sent in the "
+                "initialize request, so the session was ended before any prompt was "
+                "sent. mcp_servers_delivery='initialize' needs Claude Code 2.1.326 or "
+                "newer, and a wrapper script or custom Transport must pass "
+                "--await-initialize on to it. mcp_servers_delivery='argv' works with "
+                "any version, but puts the servers' env and headers on the command "
+                "line."
+            )
         self._initialized = True
         self._initialization_result = response  # Store for later access
         return response
@@ -694,6 +721,16 @@ class Query:
                         if inflight:
                             inflight.cancel()
                     continue
+
+                elif msg_type == "command_lifecycle" and self._mcp_servers:
+                    # Not at "queued": the other turn's "idle" can still follow it
+                    if (
+                        message.get("command_uuid") == self._waiting_prompt
+                        and message.get("state") != "queued"
+                    ):
+                        self._waiting_prompt = None
+                    if not self.read_until_idle:
+                        continue
 
                 elif msg_type == "transcript_mirror":
                     # SessionStore write path: peel mirror frames off stdout
@@ -1191,6 +1228,9 @@ class Query:
                 len(self._inflight_tasks),
             )
             return
+        if self._waiting_prompt and not self._waits_without_prompt:
+            # The turn that ended is one the CLI started by itself.
+            return
         self._end_run()
 
     def _end_run(self) -> None:
@@ -1360,14 +1400,13 @@ class Query:
                 if self._closed:
                     break
                 # First, so that a prompt that can't be encoded leaves the run as it is.
-                line = (
-                    json.dumps(
-                        self.track_prompt(
-                            stamp_user_message(message, self._verbatim_prompts)
-                        )
-                    )
-                    + "\n"
+                message = self.track_prompt(
+                    stamp_user_message(message, self._verbatim_prompts)
                 )
+                if self._mcp_servers and not written and message.get("type") == "user":
+                    self._waiting_prompt = message.get("uuid") or str(uuid.uuid4())
+                    message = {**message, "uuid": self._waiting_prompt}
+                line = json.dumps(message) + "\n"
                 # This prompt owes a run of its own, result included: an
                 # earlier one having ended does not end it.
                 self._reopen_run()

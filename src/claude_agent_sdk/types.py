@@ -2645,7 +2645,9 @@ class ClaudeAgentOptions:
 
     Keys are server names, values are server configurations. May also be a path
     to an MCP config JSON file or an inline JSON string; either is passed as-is
-    to the ``--mcp-config`` CLI flag.
+    to the ``--mcp-config`` CLI flag, unless :attr:`mcp_servers_delivery` says
+    otherwise. That option can keep the servers' ``env`` and ``headers`` off the
+    command line.
     """
 
     strict_mcp_config: bool = False
@@ -3175,6 +3177,42 @@ class ClaudeAgentOptions:
     keep refusing the calls.
     """
 
+    mcp_servers_delivery: Literal["argv", "initialize"] | None = None
+    """How the stdio, SSE and HTTP servers in :attr:`mcp_servers` reach Claude Code.
+
+    - ``"argv"``, or ``None`` (default) — On its command line, in
+      ``--mcp-config``. Works with any Claude Code version, but other users of
+      the machine can read the servers' ``env`` and ``headers`` there.
+    - ``"initialize"`` — Over stdin, in the initialize request, so ``env`` and
+      ``headers`` stay off the command line. Requires Claude Code 2.1.326 or
+      newer; the bundled one is. If Claude Code did not read the servers,
+      connecting raises :class:`CLIConnectionError` and no prompt is sent. Before
+      2.1.261 it exits on the unknown flag, usually with :class:`ProcessError`.
+      As with ``"argv"``, a server that is invalid, blocked by a policy or can't
+      connect raises nothing.
+
+    With ``"initialize"``, an inline JSON string is parsed and sent like a dict.
+    A string that contains ``{`` but isn't a JSON object with an
+    ``"mcpServers"`` object raises ``ValueError``, so give a path that contains
+    ``{`` as a :class:`~pathlib.Path`. Claude Code does not hand these servers to
+    another Claude Code process it starts, such as a background session.
+
+    A cloud session (``cloud`` in :attr:`extra_args`) doesn't confirm servers sent
+    with ``"initialize"``, so connecting raises an error there.
+
+    Some things stay on the command line with either setting: the path of an MCP
+    config file, the name of an in-process server (``create_sdk_mcp_server``),
+    anything in :attr:`extra_args`, and every server when :attr:`extra_args` sets
+    ``sdk-url``. A stdio server's ``args`` are on that server's own command line.
+
+    If you pass a transport that wraps the SDK's one without subclassing it, give
+    both the same ``mcp_servers`` and delivery. With ``"initialize"`` only on the
+    inner one, the servers are left out without an error.
+
+    Matches the TypeScript SDK's ``mcpServersDelivery``, where ``"initialize"``
+    is the default.
+    """
+
 
 # SDK Control Protocol
 class SDKControlInterruptRequest(TypedDict):
@@ -3205,6 +3243,7 @@ class SDKControlInitializeRequest(TypedDict):
     skills: NotRequired[list[str]]
     forwardSubagentText: NotRequired[bool]
     askWhenAutoModeCannotCheck: NotRequired[bool]
+    mcpServers: NotRequired[dict[str, Any]]
 
 
 class SDKControlSetPermissionModeRequest(TypedDict):

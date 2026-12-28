@@ -540,6 +540,83 @@ class _LineFramer:
         return line
 
 
+def _inline_mcp_servers(options: ClaudeAgentOptions) -> dict[str, Any] | None:
+    """Return the servers ``options.mcp_servers`` names itself, not in a file.
+
+    That is the dict, or the ``mcpServers`` object of a JSON string. A path
+    gives None.
+
+    Raises:
+        ValueError: A string contains ``{`` but isn't such JSON. The message
+            leaves the string out, because it can hold credentials.
+    """
+    value = options.mcp_servers
+    if isinstance(value, dict):
+        return value
+    text = str(value)
+    if isinstance(value, Path) or "{" not in text:
+        return None
+    try:
+        # A byte order mark, which Claude Code accepts here and json doesn't
+        servers = json.loads(text.lstrip("\ufeff"))["mcpServers"]
+    except (ValueError, LookupError, TypeError, RecursionError):
+        servers = None
+    if not isinstance(servers, dict):
+        raise ValueError(
+            "mcp_servers_delivery='initialize' can't read this mcp_servers string. "
+            'Pass a JSON object with an "mcpServers" object, a dict of servers, or '
+            "a path to a config file. A path containing '{' must be a pathlib.Path."
+        )
+    return servers
+
+
+def mcp_servers_for_initialize(
+    options: ClaudeAgentOptions, transport: Transport | None = None
+) -> dict[str, Any] | None:
+    """Return the MCP servers to send in the initialize request, if any.
+
+    These are the servers the transport leaves off ``--mcp-config``, so the
+    code that sends the request and the code that builds the command line must
+    both read this. In-process servers are not among them: they hold only a type
+    and a name, and they stay on ``--mcp-config`` with any delivery.
+
+    Args:
+        options: The options of the session.
+        transport: The caller's own transport, if any. A
+            ``SubprocessCLITransport`` builds its command line from the options
+            it was given, so this reads those instead of ``options``.
+
+    Raises:
+        ValueError: ``mcp_servers_delivery`` has an unknown value, or
+            :func:`_inline_mcp_servers` can't read ``mcp_servers``.
+        TypeError: A server's config can't be written as JSON.
+    """
+    # isinstance raises if tests replaced this class with a mock, so check None first
+    if transport is not None and isinstance(transport, SubprocessCLITransport):
+        # An app's subclass may not have called __init__, which sets _options
+        own_options = getattr(transport, "_options", None)
+        if isinstance(own_options, ClaudeAgentOptions):
+            options = own_options
+    delivery = options.mcp_servers_delivery
+    if delivery not in (None, "argv", "initialize"):
+        raise ValueError(
+            "Invalid mcp_servers_delivery. Expected 'argv' or 'initialize'."
+        )
+    if delivery != "initialize" or not options.mcp_servers:
+        return None
+    # Claude Code refuses --await-initialize together with sdk-url
+    if "sdk-url" in {key.partition("=")[0] for key in options.extra_args}:
+        return None
+    servers = {
+        name: config
+        for name, config in (_inline_mcp_servers(options) or {}).items()
+        if not (isinstance(config, dict) and config.get("type") == "sdk")
+    }
+    # Raises now, before anything starts, as building --mcp-config would.
+    json.dumps(servers)
+    return servers or None
+
+
 def _parse_stdout_line(line: str) -> dict[str, Any] | None:
     """Parse one complete line of the CLI's NDJSON stdout.
 
@@ -1063,11 +1140,17 @@ class SubprocessCLITransport(Transport):
             for directory in self._options.add_dirs:
                 cmd.append(_flag_with_value("--add-dir", directory))
 
+        via_initialize = mcp_servers_for_initialize(self._options)
         if self._options.mcp_servers:
-            if isinstance(self._options.mcp_servers, dict):
+            mcp_servers = self._options.mcp_servers
+            if via_initialize:
+                mcp_servers = _inline_mcp_servers(self._options) or {}
+            if isinstance(mcp_servers, dict):
                 # Process all servers, stripping instance field from SDK servers
                 servers_for_cli: dict[str, Any] = {}
-                for name, config in self._options.mcp_servers.items():
+                for name, config in mcp_servers.items():
+                    if via_initialize and name in via_initialize:
+                        continue
                     if isinstance(config, dict) and config.get("type") == "sdk":
                         # For SDK servers, pass everything except the instance field
                         sdk_config: dict[str, object] = {
@@ -1206,7 +1289,8 @@ class SubprocessCLITransport(Transport):
         # On a resume, the CLI can rerun a tool call that a hook deferred, and do
         # it before it reads initialize, which registers the hooks. This flag
         # makes it read initialize first, and it exits if that isn't the first line.
-        if self._should_await_initialize():
+        # MCP servers sent in initialize are read only under this flag.
+        if via_initialize or self._should_await_initialize():
             cmd.append("--await-initialize")
 
         return cmd

@@ -157,27 +157,42 @@ class TestConformance:
 
 
 # ---------------------------------------------------------------------------
-# JSONB key-order semantics
+# Stored text
 # ---------------------------------------------------------------------------
 
 
-class TestJsonbOrdering:
-    """Postgres JSONB reorders object keys; the contract is deep-equal only."""
+class TestStoredText:
+    """A resumed session is sent to the API from these entries."""
 
     @pytest.mark.anyio
-    async def test_load_is_deep_equal_not_byte_equal(self, store: SessionStore) -> None:
-        # Intentionally non-sorted key order on input. JSONB will reorder
-        # (shorter keys first), but dict equality is order-insensitive — so
-        # the SessionStore contract holds.
+    async def test_load_keeps_key_order(self, store: SessionStore) -> None:
+        # jsonb would put shorter keys first.
         entry = {
             "type": "user",
             "zzz_long_key": 1,
             "a": 2,
-            "message": {"b": 1, "aa": 2},
+            "message": {"bb": 1, "a": 2},
         }
         await store.append({"project_key": "p", "session_id": "s"}, [entry])
         loaded = await store.load({"project_key": "p", "session_id": "s"})
-        assert loaded == [entry]
+        assert json.dumps(loaded) == json.dumps([entry])
+
+    @pytest.mark.anyio
+    async def test_nul_in_tool_output(self, store: SessionStore) -> None:
+        # jsonb would reject the batch. ``find -print0`` prints entries like this.
+        entry = {"type": "user", "toolUseResult": {"stdout": "./a\x00./b\x00"}}
+        await store.append({"project_key": "p", "session_id": "s"}, [entry])
+        assert await store.load({"project_key": "p", "session_id": "s"}) == [entry]
+
+    @pytest.mark.anyio
+    async def test_load_decodes_entry_encoded_twice(
+        self, pool: asyncpg.Pool, live_table: str, store: SessionStore
+    ) -> None:
+        # What append() stores on a pool with a json or jsonb codec.
+        entry = {"type": "user", "message": {"a": 1}}
+        await store.append({"project_key": "p", "session_id": "s"}, [entry])
+        await pool.execute(f"UPDATE {live_table} SET entry = to_json(entry::text)")
+        assert await store.load({"project_key": "p", "session_id": "s"}) == [entry]
 
 
 # ---------------------------------------------------------------------------
@@ -238,8 +253,7 @@ class TestRoundTrip:
             jsonl = (
                 result.config_dir / "projects" / project_key / f"{SESSION_ID}.jsonl"
             ).read_text()
-            # Deep-equal (not byte-equal): JSONB may have reordered keys, and
-            # _entries_to_jsonl re-serializes with "type" hoisted first.
+            # Same entries, the whitespace may differ.
             assert [json.loads(line) for line in jsonl.splitlines()] == main_entries
             sub_jsonl = (
                 result.config_dir

@@ -43,17 +43,21 @@ fi
 # Fetch valid labels from the repo
 VALID_LABELS=$(gh label list --limit 500 --json name --jq '.[].name')
 
+is_valid_label() {
+  [[ "$1" != *$'\n'* ]] && grep -qxF -e "$1" <<<"$VALID_LABELS"
+}
+
 # Filter to only labels that exist in the repo
 FILTERED_ADD=()
 for label in "${ADD_LABELS[@]}"; do
-  if echo "$VALID_LABELS" | grep -qxF "$label"; then
+  if is_valid_label "$label"; then
     FILTERED_ADD+=("$label")
   fi
 done
 
 FILTERED_REMOVE=()
 for label in "${REMOVE_LABELS[@]}"; do
-  if echo "$VALID_LABELS" | grep -qxF "$label"; then
+  if is_valid_label "$label"; then
     FILTERED_REMOVE+=("$label")
   fi
 done
@@ -61,6 +65,23 @@ done
 if [[ ${#FILTERED_ADD[@]} -eq 0 && ${#FILTERED_REMOVE[@]} -eq 0 ]]; then
   exit 0
 fi
+
+# Allow at most MAX_CALLS label edits per workflow run attempt. Each call creates a
+# numbered directory, and mkdir lets only one call create each number.
+MAX_CALLS=2
+CALLS_DIR="/tmp/edit-issue-labels-${GITHUB_RUN_ID:?GITHUB_RUN_ID not set}-${GITHUB_RUN_ATTEMPT:-1}"
+if ! mkdir -p "$CALLS_DIR" 2>/dev/null; then
+  echo "Error: could not create the directory that counts label edits, so no labels were changed" >&2
+  exit 1
+fi
+CALL=1
+until mkdir "$CALLS_DIR/$CALL" 2>/dev/null; do
+  CALL=$((CALL + 1))
+  if [[ $CALL -gt $MAX_CALLS ]]; then
+    echo "Error: this run has reached its limit of label edits ($MAX_CALLS), so no labels were changed" >&2
+    exit 1
+  fi
+done
 
 # Build gh command arguments
 GH_ARGS=("issue" "edit" "$ISSUE")

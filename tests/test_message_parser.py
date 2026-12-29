@@ -1,6 +1,9 @@
 """Tests for message parser error handling."""
 
+from typing import get_type_hints
+
 import pytest
+from pydantic import TypeAdapter
 
 from claude_agent_sdk._errors import MessageParseError
 from claude_agent_sdk._internal.message_parser import parse_message
@@ -14,6 +17,7 @@ from claude_agent_sdk.types import (
     ResultMessage,
     ServerToolResultBlock,
     ServerToolUseBlock,
+    StreamEvent,
     SystemMessage,
     TaskNotificationMessage,
     TaskProgressMessage,
@@ -260,6 +264,17 @@ class TestMessageParser:
         assert isinstance(message, UserMessage)
         assert message.content == "Simple string content"
         assert message.tool_use_result == tool_result_data
+
+    @pytest.mark.parametrize(
+        "result", [[{"type": "text", "text": "hi"}], "Error: denied", {"a": 1}]
+    )
+    def test_tool_use_result_matches_its_declared_type(self, result):
+        message = parse_message(
+            {"type": "user", "message": {"content": "x"}, "tool_use_result": result}
+        )
+        assert message.tool_use_result == result
+        declared = get_type_hints(UserMessage)["tool_use_result"]
+        TypeAdapter(declared).validate_python(message.tool_use_result)
 
     def test_parse_valid_assistant_message(self):
         """Test parsing a valid assistant message."""
@@ -909,6 +924,84 @@ class TestMessageParser:
         assert isinstance(message, ResultMessage)
         assert message.origin is not None
         assert message.origin["kind"] == "unclassified"
+
+    @pytest.mark.parametrize(
+        ("frame", "expected_type"),
+        [
+            pytest.param(
+                {
+                    "type": "assistant",
+                    "message": {"content": [], "model": "claude-opus-4-6"},
+                },
+                AssistantMessage,
+                id="assistant",
+            ),
+            pytest.param(
+                {
+                    "type": "stream_event",
+                    "uuid": "event-1",
+                    "session_id": "session_123",
+                    "event": {"type": "message_start"},
+                },
+                StreamEvent,
+                id="stream_event",
+            ),
+            *(
+                pytest.param(
+                    {
+                        "type": "result",
+                        "subtype": subtype,
+                        "duration_ms": 1000,
+                        "duration_api_ms": 500,
+                        "is_error": subtype != "success",
+                        "num_turns": 2,
+                        "session_id": "session_123",
+                    },
+                    ResultMessage,
+                    id=f"result-{subtype}",
+                )
+                for subtype in ("success", "error_during_execution")
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("uuid", "uuids"),
+        [
+            pytest.param(None, None, id="absent"),
+            # Older CLIs report only the single uuid.
+            pytest.param("user-1", None, id="single-only"),
+            pytest.param("user-2", ["user-1", "user-2"], id="merged"),
+        ],
+    )
+    def test_parse_user_message_uuids(self, frame, expected_type, uuid, uuids):
+        """The uuids of the answered user messages are surfaced as sent."""
+        data = dict(frame)
+        if uuid is not None:
+            data["user_message_uuid"] = uuid
+        if uuids is not None:
+            data["user_message_uuids"] = uuids
+        message = parse_message(data)
+        assert isinstance(message, expected_type)
+        assert message.user_message_uuid == uuid
+        assert message.user_message_uuids == uuids
+
+    def test_parse_result_message_empty_user_message_uuids(self):
+        """An empty list stays distinguishable from an absent one."""
+        message = parse_message(
+            {
+                "type": "result",
+                "subtype": "error_during_execution",
+                "duration_ms": 1000,
+                "duration_api_ms": 500,
+                "is_error": True,
+                "num_turns": 2,
+                "session_id": "session_123",
+                "user_message_uuids": [],
+            }
+        )
+        assert isinstance(message, ResultMessage)
+        assert message.user_message_uuid is None
+        assert message.user_message_uuids == []
 
     def test_parse_result_message_missing_terminal_reason_is_none(self):
         """A result message without terminal_reason parses to None."""

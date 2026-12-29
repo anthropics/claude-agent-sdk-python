@@ -2661,6 +2661,56 @@ class TestProcessExitAfterErrorResult:
 
         anyio.run(_test)
 
+    @pytest.mark.parametrize(
+        ("state", "error"),
+        [
+            ("completed", ResultError),
+            ("cancelled", ResultError),
+            ("discarded", ResultError),
+            ("queued", ProcessError),
+            ("started", ProcessError),
+        ],
+    )
+    def test_command_lifecycle_after_error_result(self, state, error):
+        """The CLI reports the end of a prompt sent with a uuid between the
+        result and its exit. That keeps the error; the announcement of another
+        command clears it."""
+
+        async def _test():
+            transport = self._make_transport_then_raise(
+                messages=[
+                    self._error_result(
+                        subtype="error_max_turns",
+                        errors=["Reached maximum number of turns (10)"],
+                    ),
+                    {
+                        "type": "command_lifecycle",
+                        "command_uuid": "u",
+                        "state": state,
+                        "session_id": "s",
+                    },
+                    {
+                        "type": "system",
+                        "subtype": "session_state_changed",
+                        "state": "idle",
+                        "session_id": "s",
+                    },
+                ],
+                exc=ProcessError(
+                    "Command failed with exit code 1", exit_code=1, stderr=""
+                ),
+            )
+            q = Query(transport=transport, is_streaming_mode=True)
+            await q.start()
+
+            with pytest.raises(ProcessError) as exc_info:
+                async for _ in q.receive_messages():
+                    pass
+            assert type(exc_info.value) is error
+            await q.close()
+
+        anyio.run(_test)
+
     def test_new_turn_after_error_result_keeps_original_message(self):
         """A new user turn invalidates the 'expecting imminent exit' state from
         a prior turn's error result; a crash mid-new-turn must surface as-is."""

@@ -2446,6 +2446,26 @@ class TestSubprocessCLITransport:
 
         anyio.run(_test)
 
+    def test_initially_empty_stderr_collector_receives_lines(self) -> None:
+        class Collector(list[str]):
+            def __call__(self, line: str) -> None:
+                self.append(line)
+
+        async def run() -> None:
+            collected = Collector()
+            transport = SubprocessCLITransport(
+                prompt="x", options=ClaudeAgentOptions(stderr=collected)
+            )
+
+            async def stderr_chunks() -> AsyncIterator[str]:
+                yield "first\nsecond\n"
+
+            transport._stderr_stream = stderr_chunks()  # type: ignore[assignment]
+            await transport._handle_stderr()
+            assert collected == ["first", "second"]
+
+        anyio.run(run)
+
     def test_stderr_line_split_across_chunks_is_reassembled(self) -> None:
         """``options.stderr`` is documented to receive lines, but the stream
         yields chunks — a long line split at a read boundary must be delivered

@@ -1351,7 +1351,7 @@ class SubprocessCLITransport(Transport):
             # raise in the user's callback doesn't terminate the loop and
             # silently drop every subsequent line for the rest of the
             # session.
-            if self._options.stderr:
+            if self._options.stderr is not None:
                 try:
                     self._options.stderr(line)
                 except Exception:

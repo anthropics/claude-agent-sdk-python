@@ -36,6 +36,7 @@ import anyio
 from ..types import ClaudeAgentOptions, SessionKey, SessionStore, SessionStoreFlushMode
 from .session_store_validation import _store_implements
 from .sessions import (
+    _TRANSCRIPT_ENTRY_TYPES,
     _agent_metadata_sidecar_path,
     _get_projects_dir,
     _split_agent_metadata,
@@ -280,7 +281,7 @@ async def _load_candidate(
 async def _resolve_continue_candidate(
     store: SessionStore, project_key: str, timeout_s: float
 ) -> tuple[str, list[Any]] | None:
-    """Pick the most-recently-modified non-sidechain session.
+    """Pick the most-recently-modified non-sidechain session with a transcript.
 
     Sidechain transcripts are mirrored as ordinary top-level keys and often
     have the highest mtime (their append lands after the main session's in
@@ -305,6 +306,15 @@ async def _resolve_continue_candidate(
             continue
         first = loaded[1][0]
         if isinstance(first, dict) and first.get("isSidechain") is True:
+            continue
+        # A new session can persist bookkeeping (e.g. permission-mode) before
+        # it records its first transcript entry. Keep looking in that case.
+        if not any(
+            isinstance(entry, dict)
+            and isinstance(kind := entry.get("type"), str)
+            and kind in _TRANSCRIPT_ENTRY_TYPES
+            for entry in loaded[1]
+        ):
             continue
         return loaded
     return None

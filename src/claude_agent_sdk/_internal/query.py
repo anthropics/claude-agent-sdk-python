@@ -60,6 +60,9 @@ logger = logging.getLogger(__name__)
 # or it will hang the query (see Query._track_task_lifecycle).
 DEFERRING_TASK_TYPES = frozenset({"local_agent", "local_workflow"})
 
+# command_lifecycle states after which the CLI does no more for a prompt.
+_FINISHED_PROMPT_STATES = ("completed", "cancelled", "discarded")
+
 # The CLI's own wait for background work once stdin is closed; the SDK bounds
 # its wait for the CLI's "idle" by the same value (Query._arm_run_end_ceiling).
 _RUN_END_CEILING_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
@@ -390,6 +393,11 @@ class Query:
         # CLI reported (_cli_has_run_under_way). "idle" then ends the run even
         # without a result.
         self._waits_without_prompt = False
+        # The uuid the app gave the last prompt, and those the CLI has reported
+        # finished. It skips a prompt whose uuid the session already has, with
+        # no result: "idle" then ends the run.
+        self._last_prompt_uuid: str | None = None
+        self._finished_prompts: set[str] = set()
         # The CLI's latest session_state_changed state, or None while it sends
         # none (a CLI too old to honor CLAUDE_CODE_SDK_READS_SESSION_STATE).
         # A CLI that reports state stays "running" while a background agent
@@ -469,9 +477,10 @@ class Query:
         Also wakes a ``receive_frame()`` waiting with a ``stop`` check, so a
         response waiting past its result can end before the new prompt's turn.
         """
+        prompt_uuid = message.get("uuid")
+        self._last_prompt_uuid = prompt_uuid if isinstance(prompt_uuid, str) else None
         if not self.read_until_idle or message.get("type") != "user":
             return message
-        prompt_uuid = message.get("uuid")
         if not isinstance(prompt_uuid, str) or not prompt_uuid:
             prompt_uuid = str(uuid.uuid4())
             message = {**message, "uuid": prompt_uuid}
@@ -537,7 +546,7 @@ class Query:
         """
         prompt_uuid = message.get("command_uuid")
         if (
-            message.get("state") in ("completed", "cancelled", "discarded")
+            message.get("state") in _FINISHED_PROMPT_STATES
             and isinstance(prompt_uuid, str)
             and prompt_uuid in self._pending_prompts
         ):
@@ -722,6 +731,13 @@ class Query:
                         # read_until_idle.
                         if is_host_only_frame(message) and not self.read_until_idle:
                             continue
+
+                if (
+                    msg_type == "command_lifecycle"
+                    and message.get("state") in _FINISHED_PROMPT_STATES
+                    and isinstance(message.get("command_uuid"), str)
+                ):
+                    self._finished_prompts.add(message["command_uuid"])
 
                 # Track results for proper stream closure
                 if msg_type == "result":
@@ -912,7 +928,13 @@ class Query:
                     "response": response_data,
                 },
             }
-            await self.transport.write(json.dumps(success_response) + "\n")
+            try:
+                await self.transport.write(json.dumps(success_response) + "\n")
+            except CLIConnectionError as e:
+                if not self._run_final:
+                    raise
+                # stdin is closed, so no answer can reach the CLI any more.
+                logger.debug("Dropping the answer to a late %s request: %s", subtype, e)
 
         except anyio.get_cancelled_exc_class():
             # Request was cancelled via control_cancel_request; the CLI has
@@ -1162,7 +1184,11 @@ class Query:
         """Track the CLI's ``session_state_changed`` state (#1190)."""
         self._session_state = state
         if state == "idle":
-            if self._result_received or self._waits_without_prompt:
+            if (
+                self._result_received
+                or self._waits_without_prompt
+                or self._last_prompt_uuid in self._finished_prompts
+            ):
                 self._maybe_end_run()
             return
         # Work the CLI took up after the run ended (a finished background task
@@ -1313,7 +1339,9 @@ class Query:
         first result with no tracked tasks in flight. A result frame ends one
         turn, not necessarily the run: background tasks keep running past it,
         or have just finished and still wake the parent for a follow-up turn,
-        and those turns need stdin for control responses (#1088, #1190).
+        and those turns need stdin for control responses (#1088, #1190). A
+        prompt the CLI skips gets no result (``_finished_prompts``): "idle"
+        ends that run by itself.
 
         The wait is bounded between turns: if the CLI still reports
         "running" ``CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`` (10 minutes by
@@ -1327,8 +1355,9 @@ class Query:
         Known limitation: from a CLI that reports no session state, a result
         for an earlier prompt of an ``AsyncIterable`` still ends the run even
         when a later prompt is already queued CLI-side, so control requests
-        from that later turn can find stdin closed. Single-message and string
-        prompts, the common one-shot shapes, are fully covered.
+        from that later turn can find stdin closed, and a skipped prompt does
+        not end the run. String prompts and single messages the CLI does not
+        skip, the common one-shot shapes, are fully covered.
         """
         if self._has_bidirectional_needs():
             logger.debug(
@@ -1368,8 +1397,8 @@ class Query:
                     )
                     + "\n"
                 )
-                # This prompt owes a run of its own, result included: an
-                # earlier one having ended does not end it.
+                # This prompt owes a run of its own, result included unless the
+                # CLI skips it: an earlier one having ended does not end it.
                 self._reopen_run()
                 self._result_received = False
                 self._clear_run_end_ceiling()

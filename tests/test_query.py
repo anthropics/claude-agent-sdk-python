@@ -836,6 +836,17 @@ def _session_state(state, *, sdk_host_only=True):
     return frame
 
 
+def _prompt_state(command_uuid, state):
+    """The CLI's report on a prompt that was written with a uuid."""
+    return {
+        "type": "command_lifecycle",
+        "command_uuid": command_uuid,
+        "state": state,
+        "uuid": f"uuid-{command_uuid}-{state}",
+        "session_id": "test",
+    }
+
+
 def _assistant(parent_tool_use_id=None):
     return dict(_ASSISTANT_AND_RESULT[0], parent_tool_use_id=parent_tool_use_id)
 
@@ -1116,6 +1127,134 @@ class TestStdinStaysOpenUntilIdle:
             "open_after_second_result": True,
             "closed_at_second_idle": True,
         }
+
+    def test_prompt_the_cli_skips_ends_the_run_at_idle(self):
+        """The CLI skips a prompt whose uuid the session already has. No result
+        comes for it, only "completed" and "idle".
+        """
+        checks = {}
+
+        async def prompt():
+            yield {**_user_prompt(), "uuid": "prompt-1"}
+
+        async def frames(end_input_calls, writes):
+            await _until(lambda: len(writes) == 1)
+            yield _prompt_state("prompt-1", "completed")
+            await _let_waiter_run()
+            checks["open_before_idle"] = not end_input_calls
+            yield _session_state("idle")
+            await _let_waiter_run()
+            checks["closed_at_idle"] = bool(end_input_calls)
+
+        _run_query_over(frames, prompt=prompt())
+
+        assert checks == {"open_before_idle": True, "closed_at_idle": True}
+
+    def test_skipped_prompt_does_not_end_the_next_prompts_run(self):
+        checks = {}
+
+        async def prompt():
+            yield {**_user_prompt("first"), "uuid": "prompt-1"}
+            yield {**_user_prompt("second"), "uuid": "prompt-2"}
+
+        async def frames(end_input_calls, writes):
+            await _until(lambda: len(writes) == 2)
+            yield _prompt_state("prompt-1", "completed")
+            yield _session_state("idle")
+            await _let_waiter_run()
+            checks["open_after_skipped_prompt"] = not end_input_calls
+            yield _session_state("running")
+            yield _make_result("uuid-r2")
+            yield _prompt_state("prompt-2", "completed")
+            yield _session_state("idle")
+            await _let_waiter_run()
+            checks["closed_at_second_idle"] = bool(end_input_calls)
+
+        _run_query_over(frames, prompt=prompt())
+
+        assert checks == {
+            "open_after_skipped_prompt": True,
+            "closed_at_second_idle": True,
+        }
+
+    def test_prompt_sent_again_in_the_same_query_ends_the_run_at_idle(self):
+        """The CLI reports "completed" only once: the repeat gets a bare "idle"."""
+        checks = {}
+        answered = anyio.Event()
+
+        async def prompt():
+            yield {**_user_prompt(), "uuid": "prompt-1"}
+            await answered.wait()
+            yield {**_user_prompt(), "uuid": "prompt-1"}
+
+        async def frames(end_input_calls, writes):
+            await _until(lambda: len(writes) == 1)
+            yield _make_result("uuid-r1")
+            yield _prompt_state("prompt-1", "completed")
+            yield _session_state("idle")
+            await _let_waiter_run()
+            answered.set()
+            await _until(lambda: len(writes) == 2)
+            await _let_waiter_run()
+            checks["open_before_idle"] = not end_input_calls
+            yield _session_state("idle")
+            await _let_waiter_run()
+            checks["closed_at_idle"] = bool(end_input_calls)
+
+        _run_query_over(frames, prompt=prompt())
+
+        assert checks == {"open_before_idle": True, "closed_at_idle": True}
+
+    @pytest.mark.anyio
+    async def test_answer_ready_after_stdin_closed_is_dropped(self):
+        """A CLI that skips a prompt can be idle while it still connects to an
+        SDK MCP server, so the answer can come too late to be written. During
+        the run the same failure is still an error.
+        """
+        transport = AsyncMock()
+        server = create_sdk_mcp_server("greeter")["instance"]
+        q = Query(
+            transport=transport,
+            is_streaming_mode=True,
+            sdk_mcp_servers={"greeter": server},
+        )
+        q._run_final = True
+        transport.write.side_effect = CLIConnectionError("not ready for writing")
+
+        await q._handle_control_request(_MCP_CONTROL_REQUESTS[0])
+
+        transport.write.assert_awaited_once()
+
+        q._run_final = False
+        with pytest.raises(CLIConnectionError):
+            await q._handle_control_request(_MCP_CONTROL_REQUESTS[0])
+
+    @pytest.mark.anyio
+    async def test_callback_error_after_stdin_closed_is_not_hidden(self):
+        async def hook(input_data, tool_use_id, context):
+            raise ValueError("from the app")
+
+        transport = AsyncMock()
+        q = Query(transport=transport, is_streaming_mode=True)
+        q.hook_callbacks["hook_0"] = hook
+        q._run_final = True
+        transport.write.side_effect = CLIConnectionError("not ready for writing")
+
+        with pytest.raises(CLIConnectionError) as raised:
+            await q._handle_control_request(
+                {
+                    "type": "control_request",
+                    "request_id": "hook_1",
+                    "request": {
+                        "subtype": "hook_callback",
+                        "callback_id": "hook_0",
+                        "input": {"hook_event_name": "PreToolUse"},
+                        "tool_use_id": None,
+                    },
+                }
+            )
+
+        assert isinstance(raised.value.__context__, ValueError)
 
     @pytest.mark.parametrize(
         "wake_frame",

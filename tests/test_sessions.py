@@ -6,6 +6,7 @@ import json
 import os
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -18,6 +19,7 @@ from claude_agent_sdk import (
     list_sessions,
     list_subagents,
 )
+from claude_agent_sdk._internal import sessions
 from claude_agent_sdk._internal.sessions import (
     _build_conversation_chain,
     _extract_first_prompt_from_head,
@@ -912,7 +914,11 @@ class TestGetSessionMessages:
         assert page[1].uuid == uuids[1]
 
         # offset=2, limit=2
-        page = get_session_messages(sid, directory=project_path, limit=2, offset=2)
+        with patch.object(
+            sessions, "_to_session_message", wraps=sessions._to_session_message
+        ) as convert:
+            page = get_session_messages(sid, directory=project_path, limit=2, offset=2)
+        assert convert.call_count == 2
         assert len(page) == 2
         assert page[0].uuid == uuids[2]
         assert page[1].uuid == uuids[3]
@@ -2370,9 +2376,13 @@ class TestGetSubagentMessages:
         page = get_subagent_messages(sid, "p", directory=project_path, limit=2)
         assert [m.uuid for m in page] == uuids[:2]
 
-        page = get_subagent_messages(
-            sid, "p", directory=project_path, limit=2, offset=2
-        )
+        with patch.object(
+            sessions, "_to_session_message", wraps=sessions._to_session_message
+        ) as convert:
+            page = get_subagent_messages(
+                sid, "p", directory=project_path, limit=2, offset=2
+            )
+        assert convert.call_count == 2
         assert [m.uuid for m in page] == uuids[2:4]
 
         page = get_subagent_messages(sid, "p", directory=project_path, offset=4)

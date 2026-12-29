@@ -30,6 +30,12 @@ async def main():
 anyio.run(main)
 ```
 
+> Local development runs can pick up an existing Claude Code login. For CI or
+> containers, configure `ANTHROPIC_API_KEY` or credentials for a supported cloud
+> provider. The [Agent SDK quickstart](https://code.claude.com/docs/en/agent-sdk/quickstart)
+> lists the options and explains when third-party products need approval to offer
+> Claude.ai login.
+
 ## Basic Usage: query()
 
 `query()` is an async function for querying Claude Code. It returns an `AsyncIterator` of response messages. See [src/claude_agent_sdk/query.py](src/claude_agent_sdk/query.py).

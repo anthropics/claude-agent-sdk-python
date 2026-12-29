@@ -370,17 +370,43 @@ def tool(
     return decorator
 
 
-def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
+def _python_type_to_json_schema(
+    py_type: Any,
+    bindings: dict[TypeVar, dict[str, Any]] | None = None,
+    active: tuple[type, ...] = (),
+) -> dict[str, Any]:
     """Convert a Python type annotation to a JSON Schema dict."""
+
+    def convert(annotation: Any) -> dict[str, Any]:
+        return _python_type_to_json_schema(annotation, bindings, active)
+
+    if isinstance(py_type, TypeVar) and bindings and py_type in bindings:
+        # Annotated may add a description specific to this occurrence.
+        return dict(bindings[py_type])
+
     origin = get_origin(py_type)
+    if is_typeddict(origin):
+        # Resolve arguments in the outer scope before binding this TypedDict's
+        # parameters. The same TypeVar can be reused by unrelated classes.
+        if origin in active:
+            return {"type": "object"}
+        parameters = getattr(origin, "__parameters__", ())
+        args = get_args(py_type)
+        # Variadic generics have no one-to-one parameter mapping.
+        if len(parameters) != len(args) or not all(
+            isinstance(p, TypeVar) for p in parameters
+        ):
+            return {"type": "object"}
+        arguments = dict(zip(parameters, map(convert, args), strict=True))
+        return _typeddict_to_json_schema(origin, arguments, (*active, origin))
 
     # NotRequired/Required/ReadOnly survive include_extras=True; unwrap them
     if getattr(origin, "_name", None) in ("NotRequired", "Required", "ReadOnly"):
-        return _python_type_to_json_schema(get_args(py_type)[0])
+        return convert(get_args(py_type)[0])
 
     if origin is Annotated:
         args = get_args(py_type)
-        schema = _python_type_to_json_schema(args[0])
+        schema = convert(args[0])
         for meta in args[1:]:
             if isinstance(meta, str):
                 schema["description"] = meta
@@ -402,13 +428,13 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
         args = py_type.__args__
         non_none = [a for a in args if a is not builtin_types.NoneType]
         if len(non_none) == 1:
-            return _python_type_to_json_schema(non_none[0])
-        return {"anyOf": [_python_type_to_json_schema(a) for a in non_none]}
+            return convert(non_none[0])
+        return {"anyOf": [convert(a) for a in non_none]}
 
     if origin is list:
         item_args = getattr(py_type, "__args__", None)
         if item_args:
-            return {"type": "array", "items": _python_type_to_json_schema(item_args[0])}
+            return {"type": "array", "items": convert(item_args[0])}
         return {"type": "array"}
     if origin is dict:
         return {"type": "object"}
@@ -419,7 +445,10 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
         return {"type": "object"}
 
     if is_typeddict(py_type):
-        return _typeddict_to_json_schema(py_type)
+        if py_type in active:
+            return {"type": "object"}
+        # A bare TypedDict does not bind its caller's type parameters.
+        return _typeddict_to_json_schema(py_type, active=(*active, py_type))
 
     return {"type": "string"}
 
@@ -436,7 +465,11 @@ def _required_marker(hint: Any) -> str | None:
         hint = get_args(hint)[0]
 
 
-def _typeddict_to_json_schema(td_class: type) -> dict[str, Any]:
+def _typeddict_to_json_schema(
+    td_class: type,
+    bindings: dict[TypeVar, dict[str, Any]] | None = None,
+    active: tuple[type, ...] = (),
+) -> dict[str, Any]:
     """Convert a TypedDict class to a JSON Schema dict."""
     hints = _get_type_hints(td_class, include_extras=True)
 
@@ -446,7 +479,9 @@ def _typeddict_to_json_schema(td_class: type) -> dict[str, Any]:
     required_keys = set(getattr(td_class, "__required_keys__", hints))
     properties: dict[str, Any] = {}
     for field_name, field_type in hints.items():
-        properties[field_name] = _python_type_to_json_schema(field_type)
+        properties[field_name] = _python_type_to_json_schema(
+            field_type, bindings, active
+        )
         marker = _required_marker(field_type)
         if marker == "Required":
             required_keys.add(field_name)
@@ -480,8 +515,10 @@ def _build_input_schema(tool_def: SdkMcpTool[Any]) -> dict[str, Any]:
             "properties": properties,
             "required": list(properties.keys()),
         }
-    if is_typeddict(tool_def.input_schema):
-        return _typeddict_to_json_schema(tool_def.input_schema)
+    if is_typeddict(tool_def.input_schema) or is_typeddict(
+        get_origin(tool_def.input_schema)
+    ):
+        return _python_type_to_json_schema(tool_def.input_schema)
     return {"type": "object", "properties": {}}
 
 

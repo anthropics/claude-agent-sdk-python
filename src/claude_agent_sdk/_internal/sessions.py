@@ -1369,6 +1369,19 @@ def get_session_messages(
     return _entries_to_session_messages(entries, limit, offset)
 
 
+def _message_page(
+    visible: list[_TranscriptEntry],
+    limit: int | None,
+    offset: int,
+) -> list[_TranscriptEntry]:
+    """Page visible entries before allocating SessionMessage objects."""
+    if limit is not None and limit > 0:
+        return visible[offset : offset + limit]
+    if offset > 0:
+        return visible[offset:]
+    return visible
+
+
 def _entries_to_session_messages(
     entries: list[_TranscriptEntry],
     limit: int | None,
@@ -1380,14 +1393,7 @@ def _entries_to_session_messages(
     """
     chain = _build_conversation_chain(entries)
     visible = [e for e in chain if _is_visible_message(e)]
-    messages = [_to_session_message(e) for e in visible]
-
-    # Apply offset and limit
-    if limit is not None and limit > 0:
-        return messages[offset : offset + limit]
-    if offset > 0:
-        return messages[offset:]
-    return messages
+    return [_to_session_message(e) for e in _message_page(visible, limit, offset)]
 
 
 # ---------------------------------------------------------------------------
@@ -1751,17 +1757,11 @@ def _entries_to_subagent_messages(
     a subagent transcript shares the same parent ids.
     """
     chain = _build_subagent_chain(entries)
-    messages = [
+    visible = [e for e in chain if e.get("type") in ("user", "assistant")]
+    return [
         _to_session_message(e, parent_tool_use_id, parent_agent_id)
-        for e in chain
-        if e.get("type") in ("user", "assistant")
+        for e in _message_page(visible, limit, offset)
     ]
-
-    if limit is not None and limit > 0:
-        return messages[offset : offset + limit]
-    if offset > 0:
-        return messages[offset:]
-    return messages
 
 
 # ---------------------------------------------------------------------------

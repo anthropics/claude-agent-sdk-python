@@ -10,12 +10,13 @@ import base64
 import gc
 import json
 import logging
+import sys
 import threading
 import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from itertools import count
-from typing import Any
+from typing import Any, Generic, TypeVar
 from unittest.mock import AsyncMock, Mock
 
 import anyio
@@ -41,6 +42,11 @@ from claude_agent_sdk import (
 from claude_agent_sdk._internal import sdk_mcp_bridge
 from claude_agent_sdk._internal._mcp_compat import MCP_MAJOR
 from claude_agent_sdk._internal.query import Query
+
+if sys.version_info >= (3, 11):
+    from typing import TypedDict as _GenericTypedDict
+else:
+    from typing_extensions import TypedDict as _GenericTypedDict
 
 INITIALIZE_PARAMS = {
     "protocolVersion": "2025-06-18",
@@ -2104,8 +2110,89 @@ class TestTypedDictToJsonSchema:
         }
 
 
+_T = TypeVar("_T")
+
+
+class _Envelope(_GenericTypedDict, Generic[_T]):
+    value: _T
+
+
+class _Node(_GenericTypedDict):
+    child: _Envelope["_Node"]
+
+
+def test_only_explicitly_forwarded_type_arguments_are_bound() -> None:
+    class Pair(_GenericTypedDict, Generic[_T]):
+        raw: _Envelope
+        typed: _Envelope[_T]
+
+    props = python_type_to_json_schema(Pair[int])["properties"]
+    assert props["raw"] == python_type_to_json_schema(_Envelope)
+    assert props["typed"]["properties"]["value"] == {"type": "integer"}
+
+
+def test_recursive_generic_argument_stops_at_object() -> None:
+    schema = python_type_to_json_schema(_Node)
+    child = schema["properties"]["child"]
+    assert child["properties"]["value"] == {"type": "object"}
+
+
+def test_variadic_generic_typeddict_does_not_require_one_argument_per_parameter() -> (
+    None
+):
+    if sys.version_info < (3, 11):
+        pytest.skip("stdlib TypeVarTuple requires Python 3.11")
+
+    from typing import TypeVarTuple, Unpack
+
+    ts = TypeVarTuple("ts")
+
+    class Values(_GenericTypedDict, Generic[Unpack[ts]]):
+        values: tuple[Unpack[ts]]
+
+    assert python_type_to_json_schema(Values[int, str]) == {"type": "object"}
+    assert python_type_to_json_schema(Values[()]) == {"type": "object"}
+
+
 class TestTypedDictMcpIntegration:
     """Tests for TypedDict schemas flowing through create_sdk_mcp_server."""
+
+    @pytest.mark.anyio
+    async def test_specialized_typeddict_in_tool_call(self) -> None:
+        from typing_extensions import NotRequired
+
+        class Batch(_GenericTypedDict, Generic[_T]):
+            items: list[_T]
+            fallback: NotRequired[_T]
+
+        @tool("total", "Sum a batch", {"batch": Batch[int]})
+        async def total(args: dict[str, Any]) -> dict[str, Any]:
+            value = sum(args["batch"]["items"])
+            return {"content": [{"type": "text", "text": str(value)}]}
+
+        config = create_sdk_mcp_server(name="batches", tools=[total])
+        async with connected(config) as client:
+            result = await client.call_tool(
+                "srv", "total", {"batch": {"items": [2, 3]}}
+            )
+            assert texts(result) == ["5"]
+            [listed] = await client.list_tools("srv")
+            schema = listed["inputSchema"]["properties"]["batch"]
+            assert schema["required"] == ["items"]
+            assert schema["properties"]["items"]["items"] == {"type": "integer"}
+            assert schema["properties"]["fallback"] == {"type": "integer"}
+
+    @pytest.mark.anyio
+    async def test_specialized_typeddict_as_tool_schema(self) -> None:
+        @tool("echo", "Echo input", _Envelope[bool])
+        async def echo(args: dict[str, Any]) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": str(args["value"])}]}
+
+        config = create_sdk_mcp_server(name="typed", tools=[echo])
+        async with connected(config) as client:
+            [listed] = await client.list_tools("srv")
+            assert listed["inputSchema"]["properties"] == {"value": {"type": "boolean"}}
+            assert listed["inputSchema"]["required"] == ["value"]
 
     @pytest.mark.anyio
     async def test_typeddict_tool_schema_in_list_tools(self) -> None:

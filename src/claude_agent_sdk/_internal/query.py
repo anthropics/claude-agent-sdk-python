@@ -756,11 +756,14 @@ class Query:
                 elif not (
                     msg_type == "system"
                     and message.get("subtype") == "session_state_changed"
+                ) and not (
+                    msg_type == "command_lifecycle"
+                    and message.get("state") not in ("queued", "started")
                 ):
                     # Anything other than the post-turn session_state_changed
-                    # marker means the conversation moved on; a ProcessError
-                    # now is a fresh crash, not the expected exit from a prior
-                    # error result. Mirrors the TypeScript SDK's reset logic.
+                    # marker, or the end of a prompt sent with a uuid, means
+                    # the conversation moved on; a ProcessError now is a fresh
+                    # crash, not the expected exit from a prior error result.
                     self._last_error_result = None
                     # A main-thread turn is under way, so the ceiling stops
                     # (it counts only the wait between turns, as the CLI's

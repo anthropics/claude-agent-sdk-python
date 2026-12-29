@@ -35,6 +35,7 @@ import anyio
 
 from ..types import ClaudeAgentOptions, SessionKey, SessionStore, SessionStoreFlushMode
 from .session_store_validation import _store_implements
+from .session_summary import _first_explicit_sidechain_flag
 from .sessions import (
     _agent_metadata_sidecar_path,
     _get_projects_dir,
@@ -303,8 +304,8 @@ async def _resolve_continue_candidate(
         loaded = await _load_candidate(store, project_key, sid, timeout_s)
         if loaded is None:
             continue
-        first = loaded[1][0]
-        if isinstance(first, dict) and first.get("isSidechain") is True:
+        # Keep resume selection aligned with the incrementally folded summary.
+        if _first_explicit_sidechain_flag(loaded[1]):
             continue
         return loaded
     return None

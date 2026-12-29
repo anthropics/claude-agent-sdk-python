@@ -189,6 +189,41 @@ class TestFoldSessionSummary:
         # created_at still picks up the first parseable timestamp.
         assert s["data"]["created_at"] == 1704067200000
 
+    def test_sidechain_flag_skips_metadata_prefix(self) -> None:
+        """A metadata-only prefix must not hide a later sidechain marker."""
+        s = fold_session_summary(
+            None,
+            KEY,
+            [
+                {"type": "summary", "summary": "internal"},
+                {"type": "user", "isSidechain": True},
+            ],
+        )
+        assert s["data"]["is_sidechain"] is True
+
+    @pytest.mark.parametrize("flag", [False, True])
+    def test_sidechain_flag_matches_across_append_splits(self, flag: bool) -> None:
+        """Every split of the same entries must fold to the first explicit flag."""
+        entries: list[Any] = [
+            {"type": "summary", "summary": "internal"},
+            {"type": "user", "isSidechain": flag},
+            {"type": "user", "isSidechain": not flag},
+        ]
+        for cut in range(len(entries) + 1):
+            for second_cut in range(cut, len(entries) + 1):
+                batches = [entries[:cut], entries[cut:second_cut], entries[second_cut:]]
+                summary: SessionSummaryEntry | None = None
+                for batch in batches:
+                    summary = fold_session_summary(summary, KEY, batch)
+                assert summary is not None
+                assert summary["data"]["is_sidechain"] is flag, (cut, second_cut)
+
+    def test_metadata_only_append_leaves_sidechain_unset(self) -> None:
+        s = fold_session_summary(
+            None, KEY, [{"type": "summary", "summary": "internal"}]
+        )
+        assert "is_sidechain" not in s["data"]
+
     def test_first_prompt_skips_meta_tool_result_and_compact(self) -> None:
         s = fold_session_summary(
             None,

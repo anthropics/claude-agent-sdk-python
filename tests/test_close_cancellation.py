@@ -244,6 +244,30 @@ async def test_cancelled_client_context_leaves_no_child(tmp_path: Path) -> None:
     assert _process_state(pid) == "gone"
 
 
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_cancelled_close_untracks_an_already_exited_child(
+    restore_active_children: None,
+) -> None:
+    """Cancellation can arrive before close() reaches the process wait."""
+    process = MagicMock()
+    process.stdin = MagicMock(aclose=AsyncMock(side_effect=asyncio.CancelledError))
+    with patch("anyio.open_process", return_value=process):
+        transport = SubprocessCLITransport(
+            prompt="hi", options=ClaudeAgentOptions(cli_path="/usr/bin/claude")
+        )
+        await transport.connect()
+    assert process in _ACTIVE_CHILDREN
+    process.returncode = 0
+
+    with pytest.raises(asyncio.CancelledError):
+        await transport.close()
+
+    assert process not in _ACTIVE_CHILDREN
+    process.wait.assert_not_called()
+    process.terminate.assert_not_called()
+    process.kill.assert_not_called()
+
+
 async def test_still_running_child_stays_tracked_for_atexit_reaper(
     restore_active_children: None,
 ) -> None:

@@ -1389,8 +1389,13 @@ class SubprocessCLITransport(Transport):
             await self._close()
         except asyncio.CancelledError:
             # A raw asyncio cancellation gets past the shield in _close().
-            if process is not None and process.returncode is None:
-                await _stop_after_cancel(process)
+            if process is not None:
+                if process.returncode is None:
+                    await _stop_after_cancel(process)
+                else:
+                    # Cancellation can skip the untracking in _close() even
+                    # when the CLI has already exited.
+                    _ACTIVE_CHILDREN.discard(process)
             raise
 
     async def _close(self) -> None:

@@ -503,6 +503,29 @@ class TestHappyPath:
         assert await materialize_resume_session(opts) is None
 
     @pytest.mark.anyio
+    async def test_continue_skips_transcript_with_only_metadata(
+        self, cwd: Path, project_key: str, isolated_home: Path
+    ) -> None:
+        store = InMemorySessionStore()
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID},
+            [{"type": "permission-mode"}, {"type": "user", "uuid": "old"}],
+        )
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID_2},
+            [{"type": "permission-mode"}],
+        )
+        opts = ClaudeAgentOptions(
+            cwd=cwd, session_store=store, continue_conversation=True
+        )
+        materialized = await materialize_resume_session(opts)
+        assert materialized is not None
+        try:
+            assert materialized.resume_session_id == SESSION_ID
+        finally:
+            await materialized.cleanup()
+
+    @pytest.mark.anyio
     async def test_continue_tie_break_is_deterministic(
         self, cwd: Path, project_key: str, isolated_home: Path
     ) -> None:
@@ -1110,7 +1133,7 @@ class TestClientIntegration:
             await client.disconnect()
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("contents", ["empty", "only_sidechains"])
+    @pytest.mark.parametrize("contents", ["empty", "only_sidechains", "metadata_only"])
     async def test_connect_continue_with_nothing_in_store_starts_fresh(
         self, cwd: Path, project_key: str, isolated_home: Path, contents: str
     ) -> None:
@@ -1121,6 +1144,11 @@ class TestClientIntegration:
             await store.append(
                 {"project_key": project_key, "session_id": str(uuid.uuid4())},
                 [{"type": "user", "isSidechain": True}],
+            )
+        elif contents == "metadata_only":
+            await store.append(
+                {"project_key": project_key, "session_id": str(uuid.uuid4())},
+                [{"type": "permission-mode"}],
             )
         captured: dict[str, Any] = {}
         mock_transport = _make_mock_transport()

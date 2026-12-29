@@ -48,19 +48,20 @@ def _iso_to_epoch_ms(ts: Any) -> int | None:
         return None
 
 
-def _first_explicit_sidechain_flag(entries: list[SessionStoreEntry]) -> bool:
+def _first_explicit_sidechain_flag(entries: list[SessionStoreEntry]) -> bool | None:
     """Return the first boolean ``isSidechain`` flag in a transcript batch.
 
     Metadata entries can precede the first message and omit the flag. Treat
     those entries as unknown instead of latching ``False`` before a later
-    message identifies the transcript as a sidechain.
+    message identifies the transcript as a sidechain. Returns ``None`` when
+    the batch carries no boolean flag, so a later append can still supply it.
     """
     for raw in entries:
         entry = cast("dict[str, Any]", raw)
         flag = entry.get("isSidechain")
         if isinstance(flag, bool):
             return flag
-    return False
+    return None
 
 
 def _entry_text_blocks(entry: dict[str, Any]) -> list[str]:
@@ -169,8 +170,10 @@ def fold_session_summary(
         summary = {"session_id": key["session_id"], "mtime": 0, "data": {}}
     data = summary["data"]
 
-    if entries and "is_sidechain" not in data:
-        data["is_sidechain"] = _first_explicit_sidechain_flag(entries)
+    if "is_sidechain" not in data:
+        sidechain = _first_explicit_sidechain_flag(entries)
+        if sidechain is not None:
+            data["is_sidechain"] = sidechain
 
     for raw in entries:
         # SessionStoreEntry is a permissive TypedDict; widen to a plain dict

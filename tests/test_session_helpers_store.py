@@ -868,10 +868,12 @@ class TestForkSessionViaStore:
             await fork_session_via_store(store, "not-a-uuid", directory=DIR)
         sid = str(uuid_mod.uuid4())
         await _seed_chain(store, sid)
-        with pytest.raises(ValueError, match="Invalid up_to_message_id"):
-            await fork_session_via_store(
-                store, sid, directory=DIR, up_to_message_id="not-a-uuid"
-            )
+        for cutoff in ("not-a-uuid", ""):
+            with pytest.raises(ValueError, match="Invalid up_to_message_id"):
+                await fork_session_via_store(
+                    store, sid, directory=DIR, up_to_message_id=cutoff
+                )
+        assert store.size == 1  # An empty cutoff must not fork the full session.
 
     async def test_fork_preserves_chain_and_stamps_synthetic_entries(self) -> None:
         """Parity with TS forkSession test: UUIDs remapped, parentUuid chain

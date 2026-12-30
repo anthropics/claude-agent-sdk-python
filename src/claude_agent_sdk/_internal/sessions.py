@@ -6,6 +6,7 @@ extracts metadata from stat + head/tail reads without full JSONL parsing.
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import os
@@ -421,16 +422,20 @@ class _LiteSessionFile:
         self.tail = tail
 
 
-def _read_session_lite(file_path: Path) -> _LiteSessionFile | None:
+def _read_session_lite(
+    file_path: Path, *, newer_than: int | None = None
+) -> _LiteSessionFile | None:
     """Opens a session file, stats it, and reads head + tail.
 
-    Returns None on any error or if file is empty.
+    Returns None on a read error, an empty file, or an mtime at or below the cutoff.
     """
     try:
         with file_path.open("rb") as f:
             stat = os.fstat(f.fileno())
             size = stat.st_size
             mtime = int(stat.st_mtime * 1000)
+            if newer_than is not None and mtime <= newer_than:
+                return None
 
             head_bytes = f.read(LITE_READ_BUF_SIZE)
             if not head_bytes:
@@ -588,12 +593,12 @@ def _parse_session_info_from_lite(
 
 
 def _read_sessions_from_dir(
-    project_dir: Path, project_path: str | None = None
+    project_dir: Path, project_path: str | None = None, *, page_end: int | None = None
 ) -> list[SDKSessionInfo]:
     """Reads session files from a single project directory.
 
-    Each file gets a stat + head/tail read. Filters out sidechain sessions
-    and metadata-only sessions (no title/summary/prompt).
+    Filters out sidechain and metadata-only sessions. For a bounded single-project
+    page, skip head/tail reads once a transcript is too old to enter the page.
     """
     try:
         entries = list(project_dir.iterdir())
@@ -601,6 +606,10 @@ def _read_sessions_from_dir(
         return []
 
     results: list[SDKSessionInfo] = []
+    newest_mtimes: list[int] = []
+    cutoff: int | None = None
+    if page_end is not None and page_end >= len(entries):
+        page_end = None
 
     for entry in entries:
         name = entry.name
@@ -610,13 +619,24 @@ def _read_sessions_from_dir(
         if not session_id:
             continue
 
-        lite = _read_session_lite(entry)
+        lite = _read_session_lite(entry, newer_than=cutoff)
         if lite is None:
             continue
 
         info = _parse_session_info_from_lite(session_id, lite, project_path)
-        if info is not None:
-            results.append(info)
+        if info is None:
+            continue
+        results.append(info)
+
+        if page_end is not None:
+            if len(newest_mtimes) < page_end:
+                heapq.heappush(newest_mtimes, lite.mtime)
+            else:
+                heapq.heapreplace(newest_mtimes, lite.mtime)
+            # Count eligible sessions only. On a tie the stable sort keeps
+            # the earlier directory entry, so a later equal mtime can be skipped.
+            if len(newest_mtimes) == page_end:
+                cutoff = newest_mtimes[0]
 
     return results
 
@@ -670,7 +690,10 @@ def _list_sessions_for_project(
         project_dir = _find_project_dir(canonical_dir)
         if project_dir is None:
             return []
-        sessions = _read_sessions_from_dir(project_dir, canonical_dir)
+        page_end = max(0, offset) + limit if limit is not None and limit > 0 else None
+        sessions = _read_sessions_from_dir(
+            project_dir, canonical_dir, page_end=page_end
+        )
         return _apply_sort_limit_offset(sessions, limit, offset)
 
     # The user's actual directory first (handles subdirectories like

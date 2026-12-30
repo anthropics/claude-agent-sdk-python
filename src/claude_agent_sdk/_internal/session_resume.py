@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -150,7 +151,8 @@ async def materialize_resume_session(
     path. For ``continue_conversation`` this means a fresh session; for an
     explicit ``resume`` value the CLI receives it unchanged.
 
-    Raises ``RuntimeError`` if a store call fails or times out.
+    Raises ``RuntimeError`` if a store call fails or times out, or if a user
+    settings file is still being saved after about five seconds.
     """
     store = options.session_store
     if store is None:
@@ -185,7 +187,7 @@ async def materialize_resume_session(
         # The subprocess will run with CLAUDE_CONFIG_DIR=tmp_base. Copy auth
         # config from the caller's effective config locations so it can
         # authenticate. Missing files are fine (API-key auth, etc.).
-        _copy_auth_files(tmp_base, options.env)
+        await _copy_auth_files(tmp_base, options.env)
 
         # Materialize subagent transcripts if the store can enumerate them.
         if _store_implements(store, "list_subkeys"):
@@ -335,7 +337,7 @@ def _write_jsonl(path: Path, entries: list[Any]) -> None:
         path.chmod(0o600)
 
 
-def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
+async def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     """Seed ``tmp_base`` with the caller's auth and user config: ``.credentials.json``
     (refreshToken redacted), ``.claude.json``, and user ``settings.json`` /
     ``cowork_settings.json`` (plugin declarations stripped).
@@ -384,7 +386,7 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
         if caller_config_dir
         else Path.home() / ".claude.json"
     )
-    _copy_if_present(claude_json_src, tmp_base / ".claude.json")
+    await _copy_if_present(claude_json_src, tmp_base / ".claude.json")
 
     # User settings carry ``apiKeyHelper`` (a fourth auth mechanism alongside
     # .credentials.json / Keychain / env) plus env/hooks/permissions. Without
@@ -394,7 +396,7 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     # through _strip_settings_for_resume so plugin declarations don't
     # reconcile against the empty tmp_base plugin cache.
     for name in ("settings.json", "cowork_settings.json"):
-        _copy_if_present(
+        await _copy_if_present(
             source_config_dir / name, tmp_base / name, _strip_settings_for_resume
         )
 
@@ -486,12 +488,66 @@ def _read_if_present(src: Path) -> bytes | None:
         return None
 
 
-def _copy_if_present(
+_SETTINGS_READ_ATTEMPTS = 100
+_SETTINGS_READ_INTERVAL_S = 0.05
+# How long a save may pause. A file that isn't JSON after that is taken as it is.
+_SETTINGS_SAVE_PAUSE_S = 2.0
+
+
+async def _read_settings_if_present(src: Path) -> bytes | None:
+    """Like :func:`_read_if_present`, but waits for another process to finish
+    saving ``src``.
+
+    Raises ``RuntimeError`` if that takes more than about five seconds.
+    """
+    had_text = False  # If it had, and is now missing, a save is replacing it.
+    for attempt in range(_SETTINGS_READ_ATTEMPTS):
+        if attempt:
+            await anyio.sleep(_SETTINGS_READ_INTERVAL_S)
+        content = _read_if_present(src)
+        had_text = had_text or bool(content)
+        if content is None and not had_text:
+            # The file may be about to be written again, so look again if its folder
+            # has just changed. Not for cowork_settings.json: few apps have one.
+            with suppress(OSError):
+                age = abs(time.time() - src.parent.stat().st_mtime)
+                if src.name == "settings.json" and age < 0.05 and attempt < 3:
+                    continue
+            return None
+        # A mix of two saves can be JSON, so two reads must agree. The second is
+        # immediate, to fit between saves.
+        if content is None or content != _read_if_present(src):
+            continue
+        with suppress(ValueError):
+            json.loads(content.decode(json.detect_encoding(content), "replace"))
+            return content
+        with suppress(OSError):
+            info = src.stat()
+            # Where there is no settings file, the Linux sandbox keeps an empty,
+            # read-only one there during a command.
+            if not content and stat.S_IMODE(info.st_mode) == 0o444:
+                return content
+            # A file server's clock can be wrong, so wait a little in any case.
+            age = abs(time.time() - info.st_mtime)
+            if attempt >= 3 and age >= _SETTINGS_SAVE_PAUSE_S:
+                return content
+    raise RuntimeError(
+        f"Couldn't resume the session because {src} kept changing or became "
+        "unreadable. Try again."
+    )
+
+
+async def _copy_if_present(
     src: Path, dst: Path, transform: Callable[[bytes], bytes] | None = None
 ) -> None:
     """Copy ``src`` to ``dst`` (mode 0o600) if it exists, through an optional
-    ``transform``. See :func:`_read_if_present` for the skip policy."""
-    content = _read_if_present(src)
+    ``transform``. See :func:`_read_if_present` for the skip policy. With a
+    ``transform``, ``src`` is a settings file, and :func:`_read_settings_if_present`
+    can raise."""
+    if transform:
+        content = await _read_settings_if_present(src)
+    else:
+        content = _read_if_present(src)
     if content is None:
         return
     try:

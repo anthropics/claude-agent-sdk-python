@@ -973,3 +973,27 @@ class TestDeleteSessionLongPathFallback:
 
         delete_session(sid, directory=project_a)
         assert not file_a.exists()
+
+
+def test_fork_logical_parent_skips_omitted_progress(claude_config_dir: Path):
+    project_dir = _make_project_dir(claude_config_dir, "/proj")
+    sid, file_path, uuids = _make_transcript_session(project_dir, num_turns=1)
+    progress_id = str(uuid.uuid4())
+    added = [
+        {"type": "progress", "uuid": progress_id, "parentUuid": uuids[-1]},
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": str(uuid.uuid4()),
+            "parentUuid": None,
+            "logicalParentUuid": progress_id,
+        },
+    ]
+    with file_path.open("a", encoding="utf-8") as f:
+        f.writelines(json.dumps(entry) + "\n" for entry in added)
+
+    result = fork_session(sid)
+    fork_path = project_dir / f"{result.session_id}.jsonl"
+    forked = [json.loads(line) for line in fork_path.read_text().splitlines()]
+    assert [entry["type"] for entry in forked[:3]] == ["user", "assistant", "system"]
+    assert forked[2]["logicalParentUuid"] == forked[1]["uuid"]

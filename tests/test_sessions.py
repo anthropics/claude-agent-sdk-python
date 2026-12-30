@@ -195,6 +195,13 @@ class TestHelpers:
         assert _extract_json_string_field(text, "cwd") == "/done"
         assert _extract_last_json_string_field(text, "cwd") == "/done"
 
+    @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+    @pytest.mark.parametrize("cut", ["/cut", "/cut\\"])
+    def test_extract_json_string_field_skips_interrupted_line(self, cut, newline):
+        text = f'{{"cwd": "{cut}{newline}{{"cwd":"/good"}}'
+        assert _extract_json_string_field(text, "cwd") == "/good"
+        assert _extract_last_json_string_field(text, "cwd") == "/good"
+
     def test_extract_first_prompt_simple(self):
         head = json.dumps({"type": "user", "message": {"content": "Hello!"}}) + "\n"
         assert _extract_first_prompt_from_head(head) == "Hello!"
@@ -1959,6 +1966,20 @@ class TestGetSessionInfo:
         assert info is not None
         assert info.session_id == sid
         assert info.summary == "search all"
+
+    @pytest.mark.parametrize("cut", ["/cut", "/cut\\"])
+    def test_cwd_skips_interrupted_line(self, claude_config_dir: Path, cut: str):
+        """A half-written line does not leak into the next record's cwd."""
+        project_dir = _make_project_dir(claude_config_dir, "/some/project")
+        sid = str(uuid.uuid4())
+        entry = {"type": "user", "cwd": "/good", "message": {"content": "hi"}}
+        (project_dir / f"{sid}.jsonl").write_text(
+            f'{{"cwd": "{cut}\n{json.dumps(entry, **_COMPACT)}\n', encoding="utf-8"
+        )
+
+        info = get_session_info(sid)
+        assert info is not None
+        assert info.cwd == "/good"
 
     def test_returns_none_for_sidechain(self, claude_config_dir: Path, tmp_path: Path):
         """Sidechain sessions return None (filtered by parse helper)."""

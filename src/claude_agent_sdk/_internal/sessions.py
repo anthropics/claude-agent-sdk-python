@@ -289,8 +289,8 @@ def _iter_json_string_fields(text: str, key: str) -> Iterator[str]:
             return
         value_start = match.end()
         i = value_start
-        while i < len(text):
-            if text[i] == "\\":
+        while i < len(text) and text[i] not in "\r\n":
+            if text[i] == "\\" and text[i + 1 : i + 2] not in ("\r", "\n"):
                 i += 2
                 continue
             if text[i] == '"':

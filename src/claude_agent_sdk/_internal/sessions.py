@@ -13,7 +13,7 @@ import re
 import subprocess
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1109,9 +1109,18 @@ def _same_writer(a: _TranscriptEntry, b: _TranscriptEntry) -> bool:
     ) == b.get("agentId")
 
 
-def _timestamp_sort_key(entry: _TranscriptEntry) -> str:
+def _timestamp_sort_key(entry: _TranscriptEntry) -> datetime:
     timestamp = entry.get("timestamp")
-    return timestamp if isinstance(timestamp, str) else ""
+    if isinstance(timestamp, str):
+        try:
+            # Python 3.10 needs an explicit UTC offset for a trailing Z.
+            if timestamp.endswith("Z"):
+                timestamp = timestamp[:-1] + "+00:00"
+            dt = datetime.fromisoformat(timestamp)
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _recover_orphaned_parallel_tool_results(

@@ -1306,6 +1306,27 @@ class TestBuildConversationChain:
             "answer",
         ]
 
+    @pytest.mark.parametrize(
+        ("earlier", "later"),
+        [
+            ("2026-01-01T00:00:02Z", "2026-01-01T00:00:02.100Z"),
+            ("2026-01-01T01:00:02+01:00", "2026-01-01T00:00:03Z"),
+        ],
+    )
+    def test_recovered_results_compare_instants(self, earlier: str, later: str):
+        calls, results = _parallel_tool_turn("s", "prompt", 3, [1, 0, 2])
+        results[0]["timestamp"] = earlier
+        results[1]["timestamp"] = later
+        results[2]["timestamp"] = "2026-01-01T00:00:04Z"
+        entries = [
+            {"type": "user", "uuid": "prompt", "parentUuid": None},
+            *calls,
+            *results,
+        ]
+
+        chain = _build_conversation_chain(entries)
+        assert [e["uuid"] for e in chain[-3:]] == ["result-1", "result-0", "result-2"]
+
     def test_recovered_calls_are_in_timestamp_order(self):
         """Recovered sibling calls are ordered by timestamp, not file order."""
         calls, results = _parallel_tool_turn("s", "prompt", 3, [1, 2, 0])

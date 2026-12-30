@@ -73,6 +73,31 @@ class TestQueryFunction:
 
         anyio.run(_test)
 
+    @pytest.mark.parametrize(
+        ("prompt", "type_name"),
+        [
+            (None, "NoneType"),
+            ([], "list"),
+            ((message for message in ()), "generator"),
+        ],
+    )
+    def test_query_rejects_invalid_prompt_before_starting_transport(
+        self, prompt, type_name
+    ):
+        async def _test():
+            with patch(
+                "claude_agent_sdk._internal.client.SubprocessCLITransport"
+            ) as mock_transport_class:
+                mock_transport_class.side_effect = AssertionError(
+                    "transport must not be created"
+                )
+                with pytest.raises(TypeError, match=f"prompt.*{type_name}"):
+                    async for _ in query(prompt=prompt):  # type: ignore[arg-type]
+                        pass
+                mock_transport_class.assert_not_called()
+
+        anyio.run(_test)
+
     def test_query_with_cwd(self):
         """Test query with custom working directory."""
 

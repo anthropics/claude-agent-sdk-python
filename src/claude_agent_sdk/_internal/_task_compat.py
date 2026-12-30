@@ -166,6 +166,12 @@ def spawn_detached(coro: Coroutine[Any, Any, Any]) -> TaskHandle:
             exc: BaseException | None = None
             try:
                 with handle._cancel_scope:
+                    # Trio delivers cancellation at checkpoints. If cancelled
+                    # before startup, don't run even the synchronous part of
+                    # a hook before its first await.
+                    if handle._cancel_scope.cancel_called:
+                        coro.close()
+                        return
                     await coro
             except BaseException as e:  # noqa: BLE001
                 # System tasks must not raise (would crash trio). Store

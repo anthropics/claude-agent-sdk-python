@@ -2115,6 +2115,31 @@ class TestControlCancelRequest:
     """
 
     @pytest.mark.anyio
+    async def test_cancel_before_hook_starts(self):
+        # Both frames can arrive in the same stdout chunk, without a
+        # scheduling checkpoint between the request and its cancellation.
+        transport = _make_mock_transport(
+            messages=[
+                {
+                    "type": "control_request",
+                    "request_id": "hook_1",
+                    "request": {"subtype": "hook_callback", "callback_id": "hook_0"},
+                },
+                {"type": "control_cancel_request", "request_id": "hook_1"},
+            ]
+        )
+        q = Query(transport=transport, is_streaming_mode=True)
+        hook = AsyncMock(return_value={})
+        q.hook_callbacks["hook_0"] = hook
+
+        await q._read_messages()
+        for task in list(q._child_tasks):
+            await task.wait()
+
+        hook.assert_not_called()
+        transport.write.assert_not_called()
+
+    @pytest.mark.anyio
     async def test_cancel_request_cancels_inflight_hook(self):
         """A control_cancel_request should cancel the matching hook task."""
         hook_started = anyio.Event()

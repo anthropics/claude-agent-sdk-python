@@ -39,6 +39,12 @@ class InternalClient:
     ) -> AsyncIterator[Message]:
         """Process a query through transport and Query."""
 
+        if not isinstance(prompt, (str, AsyncIterable)):
+            raise TypeError(
+                "prompt must be a string or an async iterable, "
+                f"got {type(prompt).__name__}"
+            )
+
         # Fail fast on invalid session_store option combinations before
         # spawning the subprocess.
         validate_session_store_options(options)

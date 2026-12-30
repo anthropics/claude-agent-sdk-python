@@ -428,20 +428,22 @@ def _build_fork_lines(
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     lines: list[str] = []
 
-    for i, original in enumerate(writable):
-        new_uuid = uuid_mapping[original["uuid"]]
-
-        # Resolve parentUuid, skipping progress ancestors.
-        new_parent_uuid: str | None = None
-        parent_id: str | None = original.get("parentUuid")
-        while parent_id:
+    def remap_parent(parent_id: str | None) -> str | None:
+        # Neither physical nor logical parents can point to omitted progress entries.
+        seen: set[str] = set()
+        while parent_id and parent_id not in seen:
             parent = by_uuid.get(parent_id)
             if not parent:
-                break
+                return None
             if parent.get("type") != "progress":
-                new_parent_uuid = uuid_mapping.get(parent_id)
-                break
+                return uuid_mapping.get(parent_id)
+            seen.add(parent_id)
             parent_id = parent.get("parentUuid")
+        return None
+
+    for i, original in enumerate(writable):
+        new_uuid = uuid_mapping[original["uuid"]]
+        new_parent_uuid = remap_parent(original.get("parentUuid"))
 
         # Only update timestamp on the last message (leaf detection on resume).
         timestamp = now if i == len(writable) - 1 else original.get("timestamp", now)
@@ -449,7 +451,7 @@ def _build_fork_lines(
         # Remap logicalParentUuid (compact-boundary backpointer).
         logical_parent = original.get("logicalParentUuid")
         new_logical_parent = (
-            uuid_mapping.get(logical_parent) if logical_parent else logical_parent
+            remap_parent(logical_parent) if logical_parent else logical_parent
         )
 
         forked = {

@@ -292,7 +292,7 @@ def fork_session(
     """
     if not _validate_uuid(session_id):
         raise ValueError(f"Invalid session_id: {session_id}")
-    if up_to_message_id and not _validate_uuid(up_to_message_id):
+    if up_to_message_id is not None and not _validate_uuid(up_to_message_id):
         raise ValueError(f"Invalid up_to_message_id: {up_to_message_id}")
 
     source = _find_session_file_with_dir(session_id, directory)
@@ -396,7 +396,7 @@ def _build_fork_lines(
     if not transcript:
         raise ValueError(f"Session {session_id} has no messages to fork")
 
-    if up_to_message_id:
+    if up_to_message_id is not None:
         cutoff = -1
         for i, entry in enumerate(transcript):
             if entry.get("uuid") == up_to_message_id:
@@ -951,7 +951,7 @@ async def fork_session_via_store(
     """
     if not _validate_uuid(session_id):
         raise ValueError(f"Invalid session_id: {session_id}")
-    if up_to_message_id and not _validate_uuid(up_to_message_id):
+    if up_to_message_id is not None and not _validate_uuid(up_to_message_id):
         raise ValueError(f"Invalid up_to_message_id: {up_to_message_id}")
     project_key = project_key_for_directory(directory)
     src_key: SessionKey = {"project_key": project_key, "session_id": session_id}

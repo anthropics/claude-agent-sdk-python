@@ -617,6 +617,14 @@ class TestForkSession:
         with pytest.raises(ValueError, match="Invalid up_to_message_id"):
             fork_session(str(uuid.uuid4()), up_to_message_id="not-valid")
 
+    def test_empty_cutoff_does_not_fork_full_session(self, claude_config_dir: Path):
+        project_dir = _make_project_dir(claude_config_dir, "/any/project")
+        sid, source, _ = _make_transcript_session(project_dir)
+
+        with pytest.raises(ValueError, match="Invalid up_to_message_id"):
+            fork_session(sid, up_to_message_id="")
+        assert list(project_dir.glob("*.jsonl")) == [source]
+
     def test_fork_creates_new_session(self, claude_config_dir: Path, tmp_path: Path):
         """Fork creates a new session file with a different session_id."""
         project_path = str(tmp_path / "proj")

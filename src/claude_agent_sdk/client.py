@@ -1,6 +1,5 @@
 """Claude SDK Client for interacting with Claude Code."""
 
-import json
 import os
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import asdict
@@ -238,6 +237,7 @@ class ClaudeSDKClient:
             verbatim_prompts=self._verbatim_prompts,
             run_end_ceiling_ms=run_end_ceiling_ms(self.options.env),
             read_until_idle=self.options.wait_for_background_agents,
+            skip_resume_task_results=not self.options.wait_for_background_agents,
         )
 
         if self.options.session_store is not None:
@@ -268,10 +268,9 @@ class ClaudeSDKClient:
                 "parent_tool_use_id": None,
                 "session_id": "default",
             }
-            message = self._query.track_prompt(
+            await self._query.write_prompt(
                 stamp_user_message(message, self._verbatim_prompts)
             )
-            await self._transport.write(json.dumps(message) + "\n")
         elif prompt is not None and isinstance(prompt, AsyncIterable):
             self._query.spawn_task(self._query.stream_input(prompt))
 
@@ -310,20 +309,18 @@ class ClaudeSDKClient:
                 "parent_tool_use_id": None,
                 "session_id": session_id,
             }
-            message = self._query.track_prompt(
+            await self._query.write_prompt(
                 stamp_user_message(message, self._verbatim_prompts)
             )
-            await self._transport.write(json.dumps(message) + "\n")
         else:
             # Handle AsyncIterable prompts - stream them
             async for msg in prompt:
                 # Ensure session_id is set on each message
                 if "session_id" not in msg:
                     msg["session_id"] = session_id
-                msg = self._query.track_prompt(
+                await self._query.write_prompt(
                     stamp_user_message(msg, self._verbatim_prompts)
                 )
-                await self._transport.write(json.dumps(msg) + "\n")
 
     async def interrupt(self) -> None:
         """Send interrupt signal (only works with streaming mode)."""
@@ -611,17 +608,17 @@ class ClaudeSDKClient:
 
     async def receive_response(self) -> AsyncIterator[Message]:
         """
-        Receive messages from Claude until and including a ResultMessage.
+        Receive messages from Claude through the terminating ResultMessage.
 
-        This async iterator yields all messages in sequence and automatically terminates
-        after yielding a ResultMessage (which indicates the response is complete).
         It's a convenience method over receive_messages() for single-response workflows.
 
         **Stopping Behavior:**
-        - Yields each message as it's received
-        - Terminates immediately after yielding a ResultMessage
-        - The ResultMessage IS included in the yielded messages
-        - If no ResultMessage is received, the iterator continues indefinitely
+        - Yields messages in order through the terminating ResultMessage.
+        - On resume, when a prompt is pending, skips the empty result of an
+          unfinished background task recovered from the previous process.
+          Use ``receive_messages()`` to read these results too.
+        - If no terminating ResultMessage is received, the iterator continues
+          until the stream closes.
 
         With ``ClaudeAgentOptions.wait_for_background_agents`` set, the
         response goes on past a ResultMessage while Claude Code reports it is
@@ -662,6 +659,12 @@ class ClaudeSDKClient:
                 yield message
             return
         async for message in self.receive_messages():
+            if (
+                isinstance(message, ResultMessage)
+                and self._query is not None
+                and self._query.last_result_was_unfinished_resume is True
+            ):
+                continue
             yield message
             if isinstance(message, ResultMessage):
                 return

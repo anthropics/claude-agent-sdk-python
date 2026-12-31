@@ -277,6 +277,7 @@ class Query:
         verbatim_prompts: bool = False,
         run_end_ceiling_ms: int = DEFAULT_RUN_END_CEILING_MS,
         read_until_idle: bool = False,
+        skip_resume_task_results: bool = False,
     ):
         """Initialize Query with transport and callbacks.
 
@@ -312,6 +313,9 @@ class Query:
                 (``receive_messages()`` still hides them) and give every
                 prompt a ``uuid`` so results can be matched to prompts. When
                 false, prompts are written unchanged and those frames dropped.
+            skip_resume_task_results: Recognize the empty result from a task
+                that did not finish in the previous CLI process, so the
+                default ``receive_response()`` can reach the requested result.
         """
         self._initialize_timeout = initialize_timeout
         self.transport = transport
@@ -332,6 +336,10 @@ class Query:
         self._verbatim_prompts = verbatim_prompts
         self._run_end_ceiling_ms = run_end_ceiling_ms
         self.read_until_idle = read_until_idle
+        self._skip_resume_task_results = skip_resume_task_results
+        self._resume_prompts_submitted = 0
+        self._unfinished_resume_session: str | None = None
+        self.last_result_was_unfinished_resume = False
 
         # Control protocol state
         self.pending_control_responses: dict[str, anyio.Event] = {}
@@ -481,6 +489,64 @@ class Query:
         self.prompts_written += 1
         self._notify_message_arrived()
         return message
+
+    async def write_prompt(self, message: dict[str, Any]) -> None:
+        line = json.dumps(self.track_prompt(message)) + "\n"
+        # The reader may see a result while this write is still awaiting I/O.
+        track = self._skip_resume_task_results and message.get("type") == "user"
+        if track:
+            self._resume_prompts_submitted += 1
+        try:
+            await self.transport.write(line)
+        except BaseException:
+            if track:
+                self._resume_prompts_submitted -= 1
+            raise
+
+    def _note_resume_task_frame(self, message: dict[str, Any]) -> None:
+        message_type = message.get("type")
+        if message_type == "result":
+            origin = message.get("origin")
+            # The resume notification and result are separate frames. Require
+            # both the recovery reason and a result with no prompt attribution
+            # or output. A prompt can otherwise be folded into a task turn.
+            self.last_result_was_unfinished_resume = (
+                self._resume_prompts_submitted > 0
+                and self._unfinished_resume_session is not None
+                and message.get("session_id") == self._unfinished_resume_session
+                and message.get("subtype") == "success"
+                and message.get("is_error") is False
+                and message.get("num_turns") == 0
+                and message.get("duration_api_ms") == 0
+                and message.get("result") == ""
+                and isinstance(origin, dict)
+                and origin.get("kind") == "task-notification"
+                and origin.get("subkind") is None
+                and message.get("user_message_uuid") is None
+                and message.get("user_message_uuids") is None
+                and message.get("structured_output") is None
+                and message.get("deferred_tool_use") is None
+                and message.get("stop_reason") is None
+                and message.get("terminal_reason") is None
+                and not message.get("permission_denials")
+                and not message.get("errors")
+            )
+            self._unfinished_resume_session = None
+            if not self.last_result_was_unfinished_resume:
+                self._skip_resume_task_results = False
+        elif message_type == "system" and message.get("subtype") == "task_notification":
+            session_id = message.get("session_id")
+            self._unfinished_resume_session = (
+                session_id
+                if isinstance(session_id, str)
+                and message.get("status") == "stopped"
+                and message.get("reason") == "unfinished_at_resume"
+                else None
+            )
+        elif message_type in ("assistant", "stream_event") and starts_main_turn(
+            message
+        ):
+            self._unfinished_resume_session = None
 
     @property
     def unanswered_prompts(self) -> int:
@@ -1438,6 +1504,8 @@ class Query:
             if isinstance(exc, Exception):
                 raise exc
             raise Exception(message.get("error", "Unknown error"))
+        if self._skip_resume_task_results:
+            self._note_resume_task_frame(message)
         if not self.read_until_idle:
             return message
         if is_session_state_frame(message):

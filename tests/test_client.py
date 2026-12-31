@@ -1,12 +1,19 @@
 """Tests for Claude SDK client functionality."""
 
+import json
 import os
 from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
 import pytest
 
-from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, query
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    Transport,
+    query,
+)
 from claude_agent_sdk.types import TextBlock
 
 
@@ -462,3 +469,55 @@ class TestClaudeSDKClientResourceCleanup:
                 receive_stream.receive_nowait()
 
         anyio.run(_test)
+
+
+class _FalsyTransport(Transport):
+    def __init__(self) -> None:
+        self._send, self._recv = anyio.create_memory_object_stream(16)
+
+    def __bool__(self) -> bool:
+        return False
+
+    async def connect(self) -> None:
+        pass
+
+    async def write(self, data: str) -> None:
+        msg = json.loads(data)
+        if msg["type"] == "control_request":
+            await self._send.send(
+                {
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": msg["request_id"],
+                        "response": {"commands": []},
+                    },
+                }
+            )
+
+    def read_messages(self):
+        return self._read()
+
+    async def _read(self):
+        async for msg in self._recv:
+            yield msg
+
+    async def end_input(self) -> None:
+        await self._send.aclose()
+
+    def is_ready(self) -> bool:
+        return True
+
+    async def close(self) -> None:
+        self._send.close()
+
+
+def test_falsy_custom_transport_is_used():
+    async def _test():
+        transport = _FalsyTransport()
+        client = ClaudeSDKClient(transport=transport)
+        await client.connect()
+        assert client._transport is transport
+        await client.disconnect()
+
+    anyio.run(_test)

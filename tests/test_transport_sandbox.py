@@ -335,14 +335,18 @@ class TestKeysTheMergeDoesNotKnow:
                 {"network": {"ask": ["b.com"]}},
                 "network.ask",
             ),
-            ({"filesystem": {"deny": ["./a"]}}, {"enabled": True}, "filesystem.deny"),
-            ({"enabled": True}, {"future": ("x",)}, "future"),
+            ({"future": ["x"]}, {"enabled": True, "future": False}, "future"),
+            ({"excludedCommands": ["docker"]}, {"future": ("x",)}, "future"),
             (
                 {"network": {"httpProxyPort": 1}},
                 {"network": {"allow": []}},
                 "network.allow",
             ),
-            ({"filesystem": {"deny": ["./a"]}}, {}, "filesystem.deny"),
+            (
+                {"credentials": {"sigv4": {"future": ["a"]}}},
+                {"credentials": {"sigv4": {"future": ["b"]}}},
+                "credentials.sigv4.future",
+            ),
         ],
     )
     def test_combining_them_raises(self, inline: Any, option: Any, named: str):
@@ -375,11 +379,29 @@ class TestKeysTheMergeDoesNotKnow:
             "network": {"futureMode": "all", "allowedDomains": ["b.com"]},
         }
 
-    def test_file_with_them_raises(self, tmp_path: Path):
+    def test_sigv4_switches_are_merged(self):
+        assert merged_sandbox(
+            {"credentials": {"sigv4": {"streaming": "deny"}}},
+            {"credentials": {"sigv4": {"presigned": "deny"}}},
+        ) == {"credentials": {"sigv4": {"streaming": "deny", "presigned": "deny"}}}
+
+    @pytest.mark.parametrize("option", [{}, {"network": None}, {"enabled": True}])
+    def test_option_that_sets_at_most_enabled_keeps_them(self, option: Any):
+        inline = {"enabled": True, "filesystem": {"deny": ["/a"]}}
+        assert merged_sandbox(inline, option) == inline
+
+    def test_settings_that_only_set_enabled_keep_them(self):
+        option: Any = {"network": {"deny": ["b.com"]}}
+        assert merged_sandbox({"enabled": True}, option) == {"enabled": True, **option}
+
+    @pytest.mark.parametrize("option", [{}, {"enabled": True}, {"network": {}}])
+    def test_file_with_them_raises(self, tmp_path: Path, option: Any):
         file = tmp_path / "settings.json"
         file.write_text('{"sandbox": {"filesystem": {"deny": ["./private"]}}}')
-        with pytest.raises(CLIConnectionError, match=r"filesystem\.deny"):
-            settings_arg(settings=str(file), sandbox={"enabled": True})
+        with pytest.raises(
+            CLIConnectionError, match=r"filesystem\.deny .* in the settings file"
+        ):
+            settings_arg(settings=str(file), sandbox=option)
 
 
 class TestSandboxFilesystemDisabled:

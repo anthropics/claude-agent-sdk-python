@@ -111,10 +111,11 @@ _SANDBOX_MERGEABLE_KEYS = frozenset(
         "credentials.files",
         "credentials.envVars",
         "credentials.awsPairs",
-        "credentials.sigv4",
     }
 )
-_SANDBOX_GROUPS = frozenset({"network", "filesystem", "credentials"})
+_SANDBOX_GROUPS = frozenset(
+    {"network", "filesystem", "credentials", "credentials.sigv4"}
+)
 
 
 def _unmergeable_keys(block: dict[str, Any], path: str = "") -> list[str]:
@@ -123,7 +124,7 @@ def _unmergeable_keys(block: dict[str, Any], path: str = "") -> list[str]:
     for key, value in block.items():
         key_path = f"{path}{key}"
         if key_path in _SANDBOX_GROUPS:
-            # Claude Code reports a group that isn't an object.
+            # A group that isn't an object is invalid, so it holds no limit to keep.
             if isinstance(value, dict):
                 found += _unmergeable_keys(value, f"{key_path}.")
         elif (
@@ -131,6 +132,32 @@ def _unmergeable_keys(block: dict[str, Any], path: str = "") -> list[str]:
         ):
             found.append(key_path)
     return found
+
+
+def _reject_unmergeable_keys(
+    base: dict[str, Any], option: dict[str, Any], *, from_file: bool
+) -> None:
+    """Raise if merging the two sandbox blocks could drop a limit."""
+    # A block that sets at most `enabled` leaves the other's lists as written.
+    if base.keys() - {"enabled"} and option.keys() - {"enabled"}:
+        keys = _unmergeable_keys(base) + _unmergeable_keys(option)
+    elif from_file:
+        # _make_paths_absolute can't find the relative paths under these keys.
+        keys = _unmergeable_keys(base)
+    else:
+        keys = []
+    if not keys:
+        return
+    advice = (
+        "the settings file and leave the sandbox option unset"
+        if from_file
+        else "one of the two"
+    )
+    raise CLIConnectionError(
+        "The settings and sandbox options both configure the sandbox, and the SDK "
+        f"can't combine {', '.join(sorted(set(keys)))} without risking the loss of "
+        f"a limit. Put the whole sandbox configuration in {advice}."
+    )
 
 
 def _without_none(value: Any) -> Any:
@@ -219,7 +246,7 @@ def _reopens_any(allowed: str, denied_paths: list[str]) -> bool:
 
 
 def _merge_sandbox_settings(
-    base: Any, sandbox: dict[str, Any], home: str
+    base: Any, sandbox: dict[str, Any], home: str, *, from_file: bool
 ) -> dict[str, Any]:
     """Combine the settings' ``sandbox`` block with the sandbox option.
 
@@ -227,14 +254,8 @@ def _merge_sandbox_settings(
     for this call, so it may be changed. ``home`` is what ``~`` stands for.
     """
     option = _without_none(sandbox)
-    if isinstance(base, dict) and base:
-        keys = sorted({*_unmergeable_keys(base), *_unmergeable_keys(option)})
-        if keys:
-            raise CLIConnectionError(
-                "The settings and sandbox options both configure the sandbox, and "
-                f"the SDK can't combine {', '.join(keys)} without risking the loss "
-                "of a limit. Put the whole sandbox configuration in one of the two."
-            )
+    if isinstance(base, dict):
+        _reject_unmergeable_keys(base, option, from_file=from_file)
     merged = _merge_sandbox_block(base, option)
 
     option_filesystem = option.get("filesystem")
@@ -919,6 +940,7 @@ class SubprocessCLITransport(Transport):
                 os.fsdecode(
                     self._options.env.get(home_variable) or os.path.expanduser("~")  # noqa: PTH111
                 ),
+                from_file=settings_file is not None,
             )
             if settings_file is not None:
                 _protect_settings_file(settings_obj, settings_file, self._options)

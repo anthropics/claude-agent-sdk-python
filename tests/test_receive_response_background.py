@@ -5,7 +5,7 @@ own, ending in its own result. A CLI that reports session state stays
 ``running`` while such a turn is owed and reports ``idle`` once it is not.
 With ``ClaudeAgentOptions.wait_for_background_agents`` set, receive_response()
 reads up to that ``idle``. Without state events, or with the option off (the
-default), it stops at the first result, as before.
+default), it ordinarily stops at the first result.
 """
 
 import json
@@ -24,6 +24,7 @@ from claude_agent_sdk import (
     SystemMessage,
 )
 from claude_agent_sdk._errors import ProcessError, ResultError
+from claude_agent_sdk._internal.message_parser import parse_message
 from claude_agent_sdk._internal.query import Query, run_end_ceiling_seconds
 from claude_agent_sdk._internal.transport import Transport
 
@@ -239,6 +240,172 @@ def test_old_cli_without_state_events_stops_at_first_result() -> None:
             # Unchanged behavior: with no state to go on, the background
             # turn's result ends the next call.
             assert (await collect(client))[-1] == "result:BACKGROUND_FOLLOWUP"
+
+    anyio.run(_test)
+
+
+UNFINISHED_AT_RESUME = {
+    **task_notification(),
+    "status": "stopped",
+    "reason": "unfinished_at_resume",
+}
+RESUME_TASK_RESULT = {
+    **result("", origin={"kind": "task-notification"}),
+    "num_turns": 0,
+    "duration_api_ms": 0,
+}
+
+
+@pytest.mark.parametrize(
+    "resume_options",
+    [{"resume": SID}, {"extra_args": {"resume": SID}}],
+    ids=["resume-option", "resume-flag"],
+)
+def test_resume_response_waits_for_the_prompt_after_an_unfinished_task(
+    resume_options: dict[str, Any],
+) -> None:
+    """Replay the order emitted by CLI 2.1.358 after its process was killed."""
+
+    async def _test() -> None:
+        transport = ScriptedCLI(
+            [UNFINISHED_AT_RESUME, init(), RESUME_TASK_RESULT, *PROMPT_2_TURN]
+        )
+        async with ClaudeSDKClient(
+            options=ClaudeAgentOptions(**resume_options), transport=transport
+        ) as client:
+            await client.query("prompt 2")
+            assert await collect(client) == [
+                "task_notification",
+                "init",
+                "init",
+                "assistant:Answer to prompt 2",
+                "result:ANSWER_2",
+            ]
+
+    run_on_both_backends(_test)
+
+
+def test_resume_response_yields_the_unfinished_task_result_without_a_prompt() -> None:
+    async def _test() -> None:
+        transport = ScriptedCLI()
+        async with ClaudeSDKClient(
+            options=ClaudeAgentOptions(resume=SID), transport=transport
+        ) as client:
+            for frame in (UNFINISHED_AT_RESUME, init(), RESUME_TASK_RESULT):
+                await transport._send.send(frame)
+            assert await collect(client) == ["task_notification", "init", "result:"]
+
+    anyio.run(_test)
+
+
+def test_one_resume_notification_does_not_mask_a_second_result() -> None:
+    async def _test() -> None:
+        transport = ScriptedCLI(
+            [
+                UNFINISHED_AT_RESUME,
+                init(),
+                RESUME_TASK_RESULT,
+                init(),
+                {**RESUME_TASK_RESULT, "uuid": "another-result"},
+            ]
+        )
+        async with ClaudeSDKClient(
+            options=ClaudeAgentOptions(resume=SID), transport=transport
+        ) as client:
+            await client.query("prompt 2")
+            with anyio.fail_after(2):
+                results = [
+                    message
+                    async for message in client.receive_response()
+                    if isinstance(message, ResultMessage)
+                ]
+            assert [message.uuid for message in results] == ["another-result"]
+
+    anyio.run(_test)
+
+
+@pytest.mark.parametrize(
+    "intervening",
+    [{**task_notification(), "task_id": "another-task"}, assistant("A new turn")],
+    ids=["another-task", "main-turn-output"],
+)
+def test_intervening_frame_clears_the_resume_marker(
+    intervening: dict[str, Any],
+) -> None:
+    async def _test() -> None:
+        transport = ScriptedCLI(
+            [UNFINISHED_AT_RESUME, intervening, init(), RESUME_TASK_RESULT]
+        )
+        async with ClaudeSDKClient(
+            options=ClaudeAgentOptions(resume=SID), transport=transport
+        ) as client:
+            await client.query("prompt 2")
+            assert (await collect(client))[-1] == "result:"
+
+    anyio.run(_test)
+
+
+@pytest.mark.parametrize(
+    "notification, result_frame",
+    [
+        (task_notification(), RESUME_TASK_RESULT),
+        (UNFINISHED_AT_RESUME, {**RESUME_TASK_RESULT, "is_error": True}),
+        (UNFINISHED_AT_RESUME, {**RESUME_TASK_RESULT, "origin": {"kind": "human"}}),
+        (UNFINISHED_AT_RESUME, {**RESUME_TASK_RESULT, "origin": None}),
+        (UNFINISHED_AT_RESUME, {**RESUME_TASK_RESULT, "user_message_uuid": "prompt-2"}),
+        (
+            UNFINISHED_AT_RESUME,
+            {**RESUME_TASK_RESULT, "user_message_uuids": ["prompt-2"]},
+        ),
+        (UNFINISHED_AT_RESUME, {**RESUME_TASK_RESULT, "structured_output": {}}),
+        (UNFINISHED_AT_RESUME, {**RESUME_TASK_RESULT, "stop_reason": "end_turn"}),
+        (
+            UNFINISHED_AT_RESUME,
+            {**RESUME_TASK_RESULT, "permission_denials": [{"tool_name": "Bash"}]},
+        ),
+    ],
+)
+def test_default_resume_response_preserves_other_zero_turn_results(
+    notification: dict[str, Any], result_frame: dict[str, Any]
+) -> None:
+    async def _test() -> None:
+        transport = ScriptedCLI([notification, init(), result_frame])
+
+        async def prompts() -> AsyncIterator[dict[str, Any]]:
+            yield {
+                "type": "user",
+                "uuid": "prompt-2",
+                "message": {"role": "user", "content": "prompt 2"},
+            }
+
+        async with ClaudeSDKClient(
+            options=ClaudeAgentOptions(resume=SID), transport=transport
+        ) as client:
+            await client.query(prompts())
+            with anyio.fail_after(2):
+                messages = [message async for message in client.receive_response()]
+            assert messages[-1] == parse_message(result_frame)
+
+    anyio.run(_test)
+
+
+def test_receive_messages_still_yields_the_unfinished_task_result() -> None:
+    async def _test() -> None:
+        transport = ScriptedCLI(
+            [UNFINISHED_AT_RESUME, init(), RESUME_TASK_RESULT, *PROMPT_2_TURN]
+        )
+        async with ClaudeSDKClient(
+            options=ClaudeAgentOptions(resume=SID), transport=transport
+        ) as client:
+            await client.query("prompt 2")
+            assert await drain(client) == [
+                "task_notification",
+                "init",
+                "result:",
+                "init",
+                "assistant:Answer to prompt 2",
+                "result:ANSWER_2",
+            ]
 
     anyio.run(_test)
 

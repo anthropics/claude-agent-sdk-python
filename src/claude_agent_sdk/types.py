@@ -1601,8 +1601,8 @@ send each one with a ``uuid`` and look for it in the result::
     if my_uuid == result.user_message_uuid or my_uuid in uuids:
         ...  # this turn took in the prompt sent with my_uuid
 
-Read with ``receive_messages()``: ``receive_response()`` stops at the first
-result, which can be an injected turn's. See
+Read with ``receive_messages()``: ``receive_response()`` ordinarily stops at
+the first result, which can be an injected turn's. See
 :attr:`ResultMessage.user_message_uuid` for how to send the ``uuid``. Prompts
 sent as a plain string have none; for those, ``origin`` being ``None`` or of
 kind ``human`` is only a best effort.
@@ -2886,7 +2886,7 @@ class ClaudeAgentOptions:
     wait_for_background_agents: bool = False
     """Make ``ClaudeSDKClient.receive_response()`` wait for background sub-agents.
 
-    By default ``receive_response()`` stops at the first ``ResultMessage``.
+    With this option off, ``receive_response()`` normally stops at the first ``ResultMessage``.
     A sub-agent Claude started in the background can still be running then.
     When it finishes, Claude runs a turn of its own to handle the result, and
     that turn's messages wait for the next read. If the app calls

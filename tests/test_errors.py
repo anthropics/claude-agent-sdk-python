@@ -110,3 +110,15 @@ class TestErrorTypes:
             assert error.line == "{invalid json}"
             assert error.original_error == e
             assert "Failed to decode JSON" in str(error)
+
+
+def test_json_decode_error_survives_pickle_and_copy():
+    import copy
+    import pickle
+
+    error = CLIJSONDecodeError("{bad", ValueError("x"))
+    for clone in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+        assert type(clone) is CLIJSONDecodeError
+        assert str(clone) == str(error)
+        assert clone.line == "{bad"
+        assert isinstance(clone.original_error, ValueError)

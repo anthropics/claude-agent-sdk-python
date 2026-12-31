@@ -988,6 +988,29 @@ def test_an_unread_idle_does_not_end_a_read_begun_before_the_next_prompt() -> No
     run_on_both_backends(_test)
 
 
+@pytest.mark.anyio
+async def test_running_clears_the_idle_grace_in_an_open_turn() -> None:
+    """The idle grace no longer applies once the CLI reports work again."""
+
+    transport = ScriptedCLI(
+        [
+            state("running"),
+            *LAUNCH_TURN,
+            task_notification(),
+            init(),
+            state("idle"),
+            state("running"),
+            0.2,
+            result("BACKGROUND_FOLLOWUP", origin=BG_ORIGIN),
+            state("idle"),
+        ]
+    )
+    async with ClaudeSDKClient(options=opted_in(), transport=transport) as client:
+        await client.query("start a background agent")
+        with patch("claude_agent_sdk.client._IDLE_RESULT_GRACE_S", 0.05):
+            assert (await collect(client))[-1] == "result:BACKGROUND_FOLLOWUP"
+
+
 def test_idle_in_an_open_turn_gets_a_short_grace() -> None:
     async def _test() -> None:
         transport = ScriptedCLI(

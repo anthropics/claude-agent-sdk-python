@@ -98,7 +98,6 @@ async def test_agent_definition_with_query_function():
                 f"test-agent-query should be available, got: {agents}"
             )
             found_agent = True
-            break
 
     assert found_agent, "Should have received init message with agents"
 
@@ -127,7 +126,6 @@ async def test_large_agents_with_query_function():
     async for message in query(prompt="What is 2 + 2?", options=options):
         if isinstance(message, SystemMessage) and message.subtype == "init":
             found_agents = message.data.get("agents", [])
-            break
 
     # Check all our agents are registered
     for agent_name in agents:

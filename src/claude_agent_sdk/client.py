@@ -768,6 +768,10 @@ class ClaudeSDKClient:
                         # (can_use_tool) or an elicitation, which the ceiling
                         # must not cut off.
                         deadline = None
+                    elif state == "running" and turn_open:
+                        # The turn is still active. A preceding idle's short
+                        # grace period must no longer cut off its result.
+                        deadline = None
                     elif not turn_open:
                         deadline = between_turns()
                 elif (

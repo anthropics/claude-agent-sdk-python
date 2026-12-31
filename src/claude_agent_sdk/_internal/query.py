@@ -85,10 +85,12 @@ def run_end_ceiling_ms(options_env: Mapping[str, str]) -> int:
     if raw is None:
         return DEFAULT_RUN_END_CEILING_MS
     try:
-        value = int(raw)
-    except (TypeError, ValueError):
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_RUN_END_CEILING_MS
-    return value if value >= 0 else DEFAULT_RUN_END_CEILING_MS
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_RUN_END_CEILING_MS
+    return int(value)
 
 
 def run_end_ceiling_seconds(options_env: Mapping[str, str]) -> float | None:

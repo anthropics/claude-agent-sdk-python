@@ -2721,3 +2721,9 @@ class TestProcessExitAfterErrorResult:
             assert isinstance(q.pending_control_results["req_1"], ProcessError)
 
         anyio.run(_test)
+
+
+def test_run_end_ceiling_accepts_scientific_notation():
+    env = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+    assert run_end_ceiling_ms({env: "1e6"}) == 1_000_000
+    assert run_end_ceiling_ms({env: "1e2"}) == 100

@@ -101,6 +101,7 @@ class TestMessageParser:
                         "id": "tool_456",
                         "name": "Read",
                         "input": {"file_path": "/example.txt"},
+                        "caller": {"type": "direct"},
                     },
                 ]
             },
@@ -113,6 +114,7 @@ class TestMessageParser:
         assert message.content[1].id == "tool_456"
         assert message.content[1].name == "Read"
         assert message.content[1].input == {"file_path": "/example.txt"}
+        assert message.content[1].caller == {"type": "direct"}
 
     def test_parse_user_message_with_tool_result(self):
         """Test parsing a user message with tool_result block."""
@@ -298,6 +300,70 @@ class TestMessageParser:
         assert len(message.content) == 2
         assert isinstance(message.content[0], TextBlock)
         assert isinstance(message.content[1], ToolUseBlock)
+        assert message.content[1].caller is None
+
+    def test_tool_caller_is_preserved_per_block(self):
+        """A programmatic call points to the server tool that made it."""
+        tool = {"type": "tool_use", "name": "get_order", "input": {"order_id": "A42"}}
+        data = {
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_parent",
+            "message": {
+                "model": "claude-sonnet-4-5",
+                "content": [
+                    {
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_1",
+                        "name": "code_execution",
+                        "input": {"code": "await get_order(order_id='A42')"},
+                        "caller": {"type": "direct"},
+                    },
+                    {
+                        **tool,
+                        "id": "toolu_1",
+                        "caller": {
+                            "type": "code_execution_20260120",
+                            "tool_id": "srvtoolu_1",
+                        },
+                    },
+                    {**tool, "id": "toolu_2", "caller": {"type": "direct"}},
+                ],
+            },
+        }
+        message = parse_message(data)
+        assert isinstance(message, AssistantMessage)
+        assert message.parent_tool_use_id == "toolu_parent"
+        execution, programmatic, direct = message.content
+        assert isinstance(execution, ServerToolUseBlock)
+        assert execution.caller == {"type": "direct"}
+        assert isinstance(programmatic, ToolUseBlock)
+        assert programmatic.caller == {
+            "type": "code_execution_20260120",
+            "tool_id": execution.id,
+        }
+        assert isinstance(direct, ToolUseBlock)
+        assert direct.caller == {"type": "direct"}
+
+    @pytest.mark.parametrize(
+        ("role", "kind", "name"),
+        [
+            ("user", "tool_use", "Read"),
+            ("assistant", "tool_use", "get_order"),
+            ("assistant", "server_tool_use", "web_search"),
+        ],
+    )
+    def test_tool_caller_shape(self, role, kind, name):
+        """Ignore malformed callers while retaining new kinds and extra fields."""
+        block = {"type": kind, "id": "tool_1", "name": name, "input": {}}
+        data = {"type": role, "message": {"model": "test", "content": [block]}}
+        assert parse_message(data).content[0].caller is None
+        for invalid in (None, "direct", [], 1, {}, {"type": False}):
+            block["caller"] = invalid
+            assert parse_message(data).content[0].caller is None, invalid
+
+        future = {"type": "future", "extra": "keep"}
+        block["caller"] = future
+        assert parse_message(data).content[0].caller == future
 
     def test_parse_assistant_message_with_thinking(self):
         """Test parsing an assistant message with thinking block."""
@@ -351,6 +417,7 @@ class TestMessageParser:
         assert message.content[0].id == "srvtoolu_01ABC"
         assert message.content[0].name == "advisor"
         assert message.content[0].input == {}
+        assert message.content[0].caller is None
 
     def test_parse_assistant_message_with_server_tool_result(self):
         """Server-side tool result blocks (e.g. advisor) surface with their raw content dict.

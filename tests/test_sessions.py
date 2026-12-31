@@ -20,6 +20,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk._internal.sessions import (
     _build_conversation_chain,
+    _build_subagent_chain,
     _extract_first_prompt_from_head,
     _extract_json_string_field,
     _extract_last_json_string_field,
@@ -2700,3 +2701,24 @@ class TestLongPathFallback:
         assert sessions
         for s in sessions:
             assert get_session_info(s.session_id, directory=main) is not None
+
+
+def test_subagent_chain_recovers_parallel_tool_calls():
+    calls, results = _parallel_tool_turn("s", "prompt", 3, [1, 2, 0])
+    entries = [
+        {"type": "user", "uuid": "prompt", "parentUuid": None},
+        *calls,
+        *results,
+        {"type": "assistant", "uuid": "answer", "parentUuid": "result-0"},
+    ]
+    chain = _build_subagent_chain(entries)
+    assert [e["uuid"] for e in chain] == [
+        "prompt",
+        "call-0",
+        "call-1",
+        "call-2",
+        "result-1",
+        "result-2",
+        "result-0",
+        "answer",
+    ]

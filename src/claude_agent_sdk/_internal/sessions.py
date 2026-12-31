@@ -1539,7 +1539,7 @@ def _build_subagent_chain(entries: list[_TranscriptEntry]) -> list[_TranscriptEn
         current = by_uuid.get(parent) if parent else None
 
     chain.reverse()
-    return chain
+    return _recover_orphaned_parallel_tool_results(by_uuid, chain, seen)
 
 
 def list_subagents(

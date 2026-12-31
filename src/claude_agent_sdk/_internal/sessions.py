@@ -14,6 +14,7 @@ import subprocess
 import time
 import unicodedata
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1903,7 +1904,11 @@ async def _derive_infos_via_load(
 
     async with anyio.create_task_group() as tg:
         for i, e in enumerate(listing):
-            tg.start_soon(_bounded_load, i, e["session_id"])
+            # partial(), because mypy targets Python 3.10, where it reads anyio 4.17's
+            # type hints as taking only functions with exactly one argument.
+            tg.start_soon(
+                partial(_bounded_load, i, e["session_id"]), name="_bounded_load"
+            )
 
     results: list[SDKSessionInfo] = []
     for entry, outcome in zip(listing, settled, strict=True):

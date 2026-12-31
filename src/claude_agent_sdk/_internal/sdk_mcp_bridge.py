@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 import anyio
@@ -144,7 +145,12 @@ class _Session:
                 served = anyio.Event()
                 async with anyio.create_task_group() as tg:
                     self._tasks = tg
-                    tg.start_soon(self._serve, server_read, server_write, served)
+                    # partial(), because mypy targets Python 3.10, where it reads anyio 4.17's
+                    # type hints as taking only functions with exactly one argument.
+                    tg.start_soon(
+                        partial(self._serve, server_read, server_write, served),
+                        name="SdkMcpBridge._serve",
+                    )
                     self._ready.set()
                     async for item in from_server:
                         await self._deliver(item)

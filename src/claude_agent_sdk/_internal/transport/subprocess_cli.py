@@ -11,6 +11,7 @@ import shutil
 import signal
 from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import suppress
+from functools import partial
 from pathlib import Path, PurePath
 from subprocess import PIPE
 from typing import Any, cast
@@ -1217,7 +1218,9 @@ class SubprocessCLITransport(Transport):
             return
 
         if self._cli_path is None:
-            self._cli_path = await anyio.to_thread.run_sync(self._find_cli)
+            # partial(), because mypy targets Python 3.10, where it reads anyio 4.17's
+            # type hints as taking only functions with exactly one argument.
+            self._cli_path = await anyio.to_thread.run_sync(partial(self._find_cli))
 
         # Validate the resolved CLI before spawning it.
         self._reject_windows_batch_cli(self._cli_path)
@@ -1607,7 +1610,8 @@ class SubprocessCLITransport(Transport):
         try:
             if not self._meets_derived_client_app_minimum(__cli_version__):
                 return None
-            return await anyio.to_thread.run_sync(self._derive_for_bundled_cli)
+            # partial() for mypy, as in connect().
+            return await anyio.to_thread.run_sync(partial(self._derive_for_bundled_cli))
         except Exception:  # noqa: BLE001 - a label must never break connect()
             logger.debug("Could not derive an app label", exc_info=True)
             return None

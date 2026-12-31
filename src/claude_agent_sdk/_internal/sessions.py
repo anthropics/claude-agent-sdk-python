@@ -868,7 +868,7 @@ def _try_read_session_file(project_dir: Path, file_name: str) -> str | None:
     """Tries to read a session JSONL file from a project directory."""
     try:
         return (project_dir / file_name).read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -1649,7 +1649,7 @@ def get_subagent_messages(
 
     try:
         content = match.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
     if not content:
         return []

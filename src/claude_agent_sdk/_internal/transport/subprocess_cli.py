@@ -1309,7 +1309,14 @@ class SubprocessCLITransport(Transport):
 
             # Setup stderr stream if piped
             if stderr_dest is PIPE and self._process.stderr:
-                self._stderr_stream = TextReceiveStream(self._process.stderr)
+                # stderr carries free-form diagnostics from the CLI and anything
+                # it spawns, so it is not guaranteed to be valid UTF-8. With the
+                # default strict decoder one bad byte ends the reader, nothing
+                # drains the pipe after that, and the CLI blocks on its next
+                # stderr write once the OS pipe buffer fills (#1650).
+                self._stderr_stream = TextReceiveStream(
+                    self._process.stderr, errors="replace"
+                )
                 # Spawn the stderr reader via spawn_detached (not a manually-
                 # entered TaskGroup) so cleanup has no trio task-affinity —
                 # same pattern as Query._read_task.
@@ -1372,7 +1379,9 @@ class SubprocessCLITransport(Transport):
         except anyio.ClosedResourceError:
             pass  # Stream closed, exit normally
         except Exception:
-            logger.debug("stderr stream read failed", exc_info=True)
+            # Nothing reads the pipe after this, so a CLI that keeps writing
+            # to stderr will eventually block: make the failure visible.
+            logger.warning("stderr stream read failed", exc_info=True)
         finally:
             # In a `finally` so the last partial line still reaches the callback
             # when close() cancels this task: cancellation arrives as a

@@ -3,13 +3,13 @@
 import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from dataclasses import asdict
 from typing import Any
 
 from ..types import (
     ClaudeAgentOptions,
     Message,
     _hooks_to_internal_format,
+    agents_to_dict,
 )
 from .message_parser import parse_message
 from .permissions import configure_can_use_tool
@@ -123,10 +123,7 @@ class InternalClient:
         # Convert agents to dict format for initialize request
         agents_dict = None
         if configured_options.agents:
-            agents_dict = {
-                name: {k: v for k, v in asdict(agent_def).items() if v is not None}
-                for name, agent_def in configured_options.agents.items()
-            }
+            agents_dict = agents_to_dict(configured_options.agents)
 
         # Match ClaudeSDKClient.connect() — without this, query() ignores the env var
         initialize_timeout_ms = int(

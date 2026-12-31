@@ -3,7 +3,7 @@
 import sys
 import warnings
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 
@@ -124,6 +124,24 @@ class AgentDefinition:
     background: bool | None = None
     effort: EffortLevel | int | None = None
     permissionMode: PermissionMode | None = None  # noqa: N815
+
+
+def agents_to_dict(
+    agents: dict[str, "AgentDefinition | dict[str, Any]"],
+) -> dict[str, dict[str, Any]]:
+    converted: dict[str, dict[str, Any]] = {}
+    for name, value in agents.items():
+        if isinstance(value, dict):
+            agent = AgentDefinition(**value)
+        elif isinstance(value, AgentDefinition):
+            agent = value
+        else:
+            raise TypeError(
+                f"ClaudeAgentOptions.agents[{name!r}] must be an AgentDefinition "
+                f"or a dict, got {type(value).__name__}"
+            )
+        converted[name] = {k: v for k, v in asdict(agent).items() if v is not None}
+    return converted
 
 
 # Permission Update types (matching TypeScript SDK)
@@ -2958,7 +2976,7 @@ class ClaudeAgentOptions:
     assistant UUID is refused by design.
     """
 
-    agents: dict[str, AgentDefinition] | None = None
+    agents: dict[str, AgentDefinition | dict[str, Any]] | None = None
     """Programmatically define custom subagents invokable via the Agent tool.
 
     Keys are agent names, values are agent definitions.

@@ -3,7 +3,6 @@
 import json
 import os
 from collections.abc import AsyncIterable, AsyncIterator
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -24,6 +23,7 @@ from .types import (
     ResultMessage,
     SDKControlSetPermissionModeResponse,
     _hooks_to_internal_format,
+    agents_to_dict,
 )
 
 # How long receive_response() waits for a turn's result after an 'idle' that
@@ -210,10 +210,7 @@ class ClaudeSDKClient:
         # Convert agents to dict format for initialize request
         agents_dict: dict[str, dict[str, Any]] | None = None
         if self.options.agents:
-            agents_dict = {
-                name: {k: v for k, v in asdict(agent_def).items() if v is not None}
-                for name, agent_def in self.options.agents.items()
-            }
+            agents_dict = agents_to_dict(self.options.agents)
 
         self._verbatim_prompts = self.options.verbatim_prompts
 

@@ -462,3 +462,13 @@ class TestClaudeSDKClientResourceCleanup:
                 receive_stream.receive_nowait()
 
         anyio.run(_test)
+
+
+def test_agents_accepts_plain_dict():
+    from claude_agent_sdk.types import agents_to_dict
+
+    agents = {"reviewer": {"description": "Reviews code", "prompt": "You review."}}
+    assert agents_to_dict(agents) == agents
+
+    with pytest.raises(TypeError, match=r"agents\['reviewer'\]"):
+        agents_to_dict({"reviewer": "not an agent"})

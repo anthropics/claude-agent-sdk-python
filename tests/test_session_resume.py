@@ -1631,3 +1631,19 @@ def test_materialized_resume_dataclass() -> None:
         cleanup=noop,
     )
     assert m.config_dir == Path("/tmp/x")
+
+
+def test_redacted_credentials_strips_hybrid_and_chat_history(tmp_path):
+    from claude_agent_sdk._internal.session_resume import _write_redacted_credentials
+
+    creds = {
+        "claudeAiOauth": {"refreshToken": "a"},
+        "hybridOauth": {"refreshToken": "b"},
+        "chatHistoryOauth": {"refreshToken": "c"},
+    }
+    dst = tmp_path / ".credentials.json"
+    _write_redacted_credentials(json.dumps(creds), dst)
+    written = json.loads(dst.read_text())
+    assert "refreshToken" not in written["claudeAiOauth"]
+    assert "refreshToken" not in written["hybridOauth"]
+    assert "chatHistoryOauth" not in written

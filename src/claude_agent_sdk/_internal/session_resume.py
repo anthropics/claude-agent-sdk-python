@@ -455,9 +455,17 @@ def _write_redacted_credentials(creds_json: str | None, dst: Path) -> None:
     out = creds_json
     try:
         data = json.loads(creds_json)
-        oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
-        if isinstance(oauth, dict) and "refreshToken" in oauth:
-            del oauth["refreshToken"]
+        changed = False
+        if isinstance(data, dict):
+            for name in ("claudeAiOauth", "hybridOauth"):
+                oauth = data.get(name)
+                if isinstance(oauth, dict) and "refreshToken" in oauth:
+                    del oauth["refreshToken"]
+                    changed = True
+            if "chatHistoryOauth" in data:
+                del data["chatHistoryOauth"]
+                changed = True
+        if changed:
             out = json.dumps(data)
     except (json.JSONDecodeError, ValueError):
         # Unparseable — write through; subprocess will fail to parse it too.

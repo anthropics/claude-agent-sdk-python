@@ -583,7 +583,7 @@ class SessionEndHookInput(BaseHookInput):
     reason: Literal["clear", "resume", "logout", "prompt_input_exit", "other"]
 
 
-class StopFailureHookInput(BaseHookInput):
+class StopFailureHookInput(BaseHookInput, _SubagentContextMixin):
     """Input data for StopFailure hook events."""
 
     hook_event_name: Literal["StopFailure"]
@@ -631,7 +631,7 @@ class PostModelSwitchHookInput(BaseHookInput):
     pricing: Literal["configured", "catalog", "default"]
 
 
-class PermissionDeniedHookInput(BaseHookInput):
+class PermissionDeniedHookInput(BaseHookInput, _SubagentContextMixin):
     """Input data for PermissionDenied hook events."""
 
     hook_event_name: Literal["PermissionDenied"]
@@ -662,7 +662,7 @@ class TeammateIdleHookInput(BaseHookInput):
     team_name: str
 
 
-class TaskCreatedHookInput(BaseHookInput):
+class TaskCreatedHookInput(BaseHookInput, _SubagentContextMixin):
     """Input data for TaskCreated hook events."""
 
     hook_event_name: Literal["TaskCreated"]
@@ -673,7 +673,7 @@ class TaskCreatedHookInput(BaseHookInput):
     team_name: NotRequired[str]
 
 
-class TaskCompletedHookInput(BaseHookInput):
+class TaskCompletedHookInput(BaseHookInput, _SubagentContextMixin):
     """Input data for TaskCompleted hook events."""
 
     hook_event_name: Literal["TaskCompleted"]

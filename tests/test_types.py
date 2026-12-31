@@ -560,7 +560,7 @@ class TestHookInputTypes:
         "SessionEndHookInput": ({"hook_event_name", "reason"}, set()),
         "StopFailureHookInput": (
             {"hook_event_name", "error"},
-            {"error_details", "last_assistant_message"},
+            {"error_details", "last_assistant_message", "agent_id", "agent_type"},
         ),
         "PostCompactHookInput": (
             {"hook_event_name", "trigger", "compact_summary"},
@@ -598,7 +598,7 @@ class TestHookInputTypes:
         ),
         "PermissionDeniedHookInput": (
             {"hook_event_name", "tool_name", "tool_input", "tool_use_id", "reason"},
-            {"mcp_server"},
+            {"mcp_server", "agent_id", "agent_type"},
         ),
         "SetupHookInput": ({"hook_event_name", "trigger"}, set()),
         "TeammateIdleHookInput": (
@@ -607,11 +607,23 @@ class TestHookInputTypes:
         ),
         "TaskCreatedHookInput": (
             {"hook_event_name", "task_id", "task_subject"},
-            {"task_description", "teammate_name", "team_name"},
+            {
+                "task_description",
+                "teammate_name",
+                "team_name",
+                "agent_id",
+                "agent_type",
+            },
         ),
         "TaskCompletedHookInput": (
             {"hook_event_name", "task_id", "task_subject"},
-            {"task_description", "teammate_name", "team_name"},
+            {
+                "task_description",
+                "teammate_name",
+                "team_name",
+                "agent_id",
+                "agent_type",
+            },
         ),
         "ElicitationHookInput": (
             {"hook_event_name", "mcp_server_name", "message"},

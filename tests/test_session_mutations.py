@@ -973,3 +973,20 @@ class TestDeleteSessionLongPathFallback:
 
         delete_session(sid, directory=project_a)
         assert not file_a.exists()
+
+
+def test_fork_skips_progress_cycle():
+    from claude_agent_sdk._internal.session_mutations import _build_fork_lines
+
+    entries = [
+        {
+            "type": "user",
+            "uuid": "u1",
+            "parentUuid": "p1",
+            "sessionId": "s",
+            "message": {"role": "user", "content": "hi"},
+        },
+        {"type": "progress", "uuid": "p1", "parentUuid": "p1", "sessionId": "s"},
+    ]
+    _, lines = _build_fork_lines(entries, [], "s", None, "t", lambda: "t")
+    assert json.loads(lines[0])["parentUuid"] is None

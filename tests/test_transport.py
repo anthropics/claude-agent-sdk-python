@@ -3295,3 +3295,25 @@ class TestWindowsCmdMetacharacterRejection:
             cmd = transport._build_command()
         assert "--resume=title & % | notes" in cmd
         assert "--session-id=a>b" in cmd
+
+
+def test_connect_clears_stale_exit_error():
+    async def _test():
+        options = make_options()
+        with patch("anyio.open_process", new_callable=AsyncMock) as mock_open_process:
+            mock_process = MagicMock()
+            mock_process.stdout = MagicMock()
+            mock_process.stderr = None
+            mock_stdin = MagicMock()
+            mock_stdin.aclose = AsyncMock()
+            mock_process.stdin = mock_stdin
+            mock_process.returncode = None
+            mock_open_process.return_value = mock_process
+
+            transport = SubprocessCLITransport(prompt="test", options=options)
+            transport._exit_error = RuntimeError("stale")
+            await transport.connect()
+
+            assert transport._exit_error is None
+
+    anyio.run(_test)

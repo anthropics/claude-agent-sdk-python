@@ -1319,6 +1319,7 @@ class SubprocessCLITransport(Transport):
             if self._process.stdin:
                 self._stdin_stream = TextSendStream(self._process.stdin)
 
+            self._exit_error = None
             self._ready = True
 
         except FileNotFoundError as e:

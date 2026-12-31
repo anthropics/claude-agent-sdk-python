@@ -482,7 +482,7 @@ class TestHookInputTypes:
 
     def test_hook_event_matches_typescript_sdk(self):
         """Test HookEvent names every event in the TypeScript SDK's HOOK_EVENTS."""
-        # From @anthropic-ai/claude-agent-sdk 0.3.283.
+        # From @anthropic-ai/claude-agent-sdk 0.3.358.
         ts_hook_events = {
             "PreToolUse",
             "PostToolUse",
@@ -495,6 +495,7 @@ class TestHookInputTypes:
             "SessionEnd",
             "Stop",
             "StopFailure",
+            "Interrupt",
             "SubagentStart",
             "SubagentStop",
             "PreCompact",
@@ -517,6 +518,7 @@ class TestHookInputTypes:
             "FileChanged",
             "DirectoryAdded",
             "MessageDisplay",
+            "PreSkillShellCommand",
         }
         events = {name for lit in get_args(HookEvent) for name in get_args(lit)}
         assert events == ts_hook_events

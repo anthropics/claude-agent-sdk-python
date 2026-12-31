@@ -316,6 +316,8 @@ HookEvent = (
     | Literal["FileChanged"]
     | Literal["DirectoryAdded"]
     | Literal["MessageDisplay"]
+    | Literal["Interrupt"]
+    | Literal["PreSkillShellCommand"]
 )
 
 
@@ -774,6 +776,36 @@ class MessageDisplayHookInput(BaseHookInput):
     delta: str
 
 
+class InterruptHookInput(BaseHookInput):
+    """Input data for Interrupt hook events.
+
+    Fires when an interrupt ends the main conversation's turn. The CLI ignores
+    the hook's output.
+    """
+
+    hook_event_name: Literal["Interrupt"]
+    source: Literal["user", "session", "system"]
+    """Who stopped the turn. ``ClaudeSDKClient.interrupt()`` reports ``"user"``."""
+    reason: Literal["stop", "permission_denied", "rewind", "other"]
+    via: NotRequired[Literal["terminal", "client"]]
+
+
+class PreSkillShellCommandHookInput(BaseHookInput):
+    """Input data for PreSkillShellCommand hook events.
+
+    Fires before a shell command embedded in a skill or slash command runs.
+    """
+
+    hook_event_name: Literal["PreSkillShellCommand"]
+    tool_name: str
+    tool_input: dict[str, Any]
+    tool_use_id: str
+    """Identifies this command. It doesn't match a tool call in the transcript."""
+    command_name: str
+    command_source: NotRequired[str]
+    invoked_by: Literal["user", "claude", "other"]
+
+
 # Union type for all hook inputs
 HookInput = (
     PreToolUseHookInput
@@ -809,6 +841,8 @@ HookInput = (
     | FileChangedHookInput
     | DirectoryAddedHookInput
     | MessageDisplayHookInput
+    | InterruptHookInput
+    | PreSkillShellCommandHookInput
 )
 
 

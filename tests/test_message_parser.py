@@ -1449,3 +1449,19 @@ class TestMessageParser:
         assert message.hook_event_name == "Stop"
         assert message.session_id is None
         assert message.uuid is None
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {
+            "type": "system",
+            "subtype": "hook_started",
+            "hook_event": {"not": "a string"},
+        },
+        {"type": "user", "message": {"role": "user", "content": 42}},
+    ],
+)
+def test_wrong_scalar_types_raise_message_parse_error(frame):
+    with pytest.raises(MessageParseError):
+        parse_message(frame)

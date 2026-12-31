@@ -80,6 +80,11 @@ def parse_message(data: dict[str, Any]) -> Message | None:
             or data.get("hook_event_name")
             or ""
         )
+        if not isinstance(hook_event_name, str):
+            raise MessageParseError(
+                f"Invalid hook_event_name (expected str, got {type(hook_event_name).__name__})",
+                data,
+            )
         return HookEventMessage(
             subtype=data["subtype"],
             hook_event_name=hook_event_name,
@@ -135,6 +140,11 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                         parent_tool_use_id=parent_tool_use_id,
                         tool_use_result=tool_use_result,
                         origin=origin,
+                    )
+                if not isinstance(data["message"]["content"], str):
+                    raise MessageParseError(
+                        f"Invalid user content (expected str or list, got {type(data['message']['content']).__name__})",
+                        data,
                     )
                 return UserMessage(
                     content=data["message"]["content"],

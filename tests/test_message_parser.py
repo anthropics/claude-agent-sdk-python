@@ -1449,3 +1449,26 @@ class TestMessageParser:
         assert message.hook_event_name == "Stop"
         assert message.session_id is None
         assert message.uuid is None
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"type": "user", "message": "not a dict"},
+        {"type": "assistant", "message": None},
+        {
+            "type": "result",
+            "subtype": "success",
+            "duration_ms": 1,
+            "duration_api_ms": 1,
+            "is_error": False,
+            "num_turns": 1,
+            "session_id": "s",
+            "deferred_tool_use": "not a dict",
+        },
+        {"type": "rate_limit_event", "rate_limit_info": ["bad"]},
+    ],
+)
+def test_non_dict_nested_payload_raises_message_parse_error(frame):
+    with pytest.raises(MessageParseError):
+        parse_message(frame)

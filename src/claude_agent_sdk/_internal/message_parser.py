@@ -99,6 +99,13 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                 tool_use_result = data.get("tool_use_result")
                 uuid = data.get("uuid")
                 origin = _parse_origin(data)
+                if "message" not in data:
+                    raise KeyError("message")
+                if not isinstance(data["message"], dict):
+                    raise MessageParseError(
+                        f"Invalid message payload (expected dict, got {type(data['message']).__name__})",
+                        data,
+                    )
                 if isinstance(data["message"]["content"], list):
                     user_content_blocks: list[ContentBlock] = []
                     for block in data["message"]["content"]:
@@ -150,6 +157,13 @@ def parse_message(data: dict[str, Any]) -> Message | None:
 
         case "assistant":
             try:
+                if "message" not in data:
+                    raise KeyError("message")
+                if not isinstance(data["message"], dict):
+                    raise MessageParseError(
+                        f"Invalid message payload (expected dict, got {type(data['message']).__name__})",
+                        data,
+                    )
                 raw_content = data["message"]["content"]
                 if not isinstance(raw_content, list):
                     raise MessageParseError(
@@ -310,6 +324,11 @@ def parse_message(data: dict[str, Any]) -> Message | None:
         case "result":
             try:
                 deferred = data.get("deferred_tool_use")
+                if deferred is not None and not isinstance(deferred, dict):
+                    raise MessageParseError(
+                        f"Invalid deferred_tool_use (expected dict, got {type(deferred).__name__})",
+                        data,
+                    )
                 return ResultMessage(
                     subtype=data["subtype"],
                     duration_ms=data["duration_ms"],
@@ -362,6 +381,11 @@ def parse_message(data: dict[str, Any]) -> Message | None:
         case "rate_limit_event":
             try:
                 info = data["rate_limit_info"]
+                if not isinstance(info, dict):
+                    raise MessageParseError(
+                        f"Invalid rate_limit_info (expected dict, got {type(info).__name__})",
+                        data,
+                    )
                 return RateLimitEvent(
                     rate_limit_info=RateLimitInfo(
                         status=info["status"],

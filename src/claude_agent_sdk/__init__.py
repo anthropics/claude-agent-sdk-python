@@ -631,6 +631,11 @@ def create_sdk_mcp_server(
         - ClaudeAgentOptions: Configuration for using servers with query()
     """
     tools = tools or []
+    seen_names: set[str] = set()
+    for tool_def in tools:
+        if tool_def.name in seen_names:
+            raise ValueError(f"Duplicate tool name: {tool_def.name}")
+        seen_names.add(tool_def.name)
     tools_by_name = {tool_def.name: tool_def for tool_def in tools}
     schemas = {tool_def.name: _build_input_schema(tool_def) for tool_def in tools}
     wire_tools = [

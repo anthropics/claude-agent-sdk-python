@@ -2195,3 +2195,16 @@ class TestTypedDictMcpIntegration:
             first = await client.list_tools("srv")
             second = await client.list_tools("srv")
         assert first == second
+
+
+def test_duplicate_tool_names_raise():
+    @tool("dup", "first", {"a": str})
+    async def first(args):
+        return {"content": []}
+
+    @tool("dup", "second", {"b": str})
+    async def second(args):
+        return {"content": []}
+
+    with pytest.raises(ValueError, match="Duplicate tool name: dup"):
+        create_sdk_mcp_server("srv", tools=[first, second])

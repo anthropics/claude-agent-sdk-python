@@ -311,6 +311,99 @@ class TestSandboxMerge:
         assert "failIfUnavailable" not in result
 
 
+class TestKeysTheMergeDoesNotKnow:
+    @pytest.mark.parametrize(
+        ("inline", "option", "named"),
+        [
+            (
+                {"network": {"deny": ["a.com"]}},
+                {"network": {"deny": ["b.com"]}},
+                "network.deny",
+            ),
+            (
+                {"filesystem": {"deny": ["~/a"]}},
+                {"filesystem": {"denyRead": ["~/b"]}},
+                "filesystem.deny",
+            ),
+            (
+                {"filesystem": {"disabled": True}},
+                {"future": {"files": [{"path": "~/b", "mode": "deny"}]}},
+                "future",
+            ),
+            (
+                {"network": {"httpProxyPort": 8080}},
+                {"network": {"ask": ["b.com"]}},
+                "network.ask",
+            ),
+            ({"future": ["x"]}, {"enabled": True, "future": False}, "future"),
+            ({"excludedCommands": ["docker"]}, {"future": ("x",)}, "future"),
+            (
+                {"network": {"httpProxyPort": 1}},
+                {"network": {"allow": []}},
+                "network.allow",
+            ),
+            (
+                {"credentials": {"sigv4": {"future": ["a"]}}},
+                {"credentials": {"sigv4": {"future": ["b"]}}},
+                "credentials.sigv4.future",
+            ),
+        ],
+    )
+    def test_combining_them_raises(self, inline: Any, option: Any, named: str):
+        with pytest.raises(CLIConnectionError, match=f"can't combine {named} "):
+            merged_sandbox(inline, option)
+
+    def test_every_one_is_named(self):
+        with pytest.raises(CLIConnectionError, match=r"future, network\.deny "):
+            merged_sandbox(
+                {"future": {"names": ["A"]}},
+                {"network": {"deny": ["b.com"]}},
+            )
+
+    @pytest.mark.parametrize("settings", [None, "{}", '{"sandbox": {}}'])
+    def test_option_alone_is_sent_as_written(self, settings: str | None):
+        option: Any = {"network": {"deny": ["b.com"]}, "future": {"names": ["A"]}}
+        assert settings_arg(settings=settings, sandbox=option)["sandbox"] == option
+
+    def test_settings_alone_are_sent_as_written(self):
+        sandbox = {"network": {"deny": ["a.com"]}}
+        sent = settings_arg(settings=json.dumps({"sandbox": sandbox}))
+        assert sent["sandbox"] == sandbox
+
+    def test_switches_are_merged(self):
+        assert merged_sandbox(
+            {"futureSwitch": True, "network": {"futureMode": "all"}},
+            {"network": {"allowedDomains": ["b.com"]}},
+        ) == {
+            "futureSwitch": True,
+            "network": {"futureMode": "all", "allowedDomains": ["b.com"]},
+        }
+
+    def test_sigv4_switches_are_merged(self):
+        assert merged_sandbox(
+            {"credentials": {"sigv4": {"streaming": "deny"}}},
+            {"credentials": {"sigv4": {"presigned": "deny"}}},
+        ) == {"credentials": {"sigv4": {"streaming": "deny", "presigned": "deny"}}}
+
+    @pytest.mark.parametrize("option", [{}, {"network": None}, {"enabled": True}])
+    def test_option_that_sets_at_most_enabled_keeps_them(self, option: Any):
+        inline = {"enabled": True, "filesystem": {"deny": ["/a"]}}
+        assert merged_sandbox(inline, option) == inline
+
+    def test_settings_that_only_set_enabled_keep_them(self):
+        option: Any = {"network": {"deny": ["b.com"]}}
+        assert merged_sandbox({"enabled": True}, option) == {"enabled": True, **option}
+
+    @pytest.mark.parametrize("option", [{}, {"enabled": True}, {"network": {}}])
+    def test_file_with_them_raises(self, tmp_path: Path, option: Any):
+        file = tmp_path / "settings.json"
+        file.write_text('{"sandbox": {"filesystem": {"deny": ["./private"]}}}')
+        with pytest.raises(
+            CLIConnectionError, match=r"filesystem\.deny .* in the settings file"
+        ):
+            settings_arg(settings=str(file), sandbox=option)
+
+
 class TestSandboxFilesystemDisabled:
     @pytest.mark.parametrize(
         "option",

@@ -92,6 +92,74 @@ _SANDBOX_COMBINED_LISTS = frozenset(
 _SANDBOX_REPLACED_WHOLE = frozenset({"ripgrep", "network.tlsTerminate"})
 
 
+# The sandbox keys that the merge below was written for. A list or object under
+# any other key may limit something that the merge would drop, so it is refused.
+_SANDBOX_MERGEABLE_KEYS = frozenset(
+    {
+        "excludedCommands",
+        "ignoreViolations",
+        "ripgrep",
+        "network.allowedDomains",
+        "network.deniedDomains",
+        "network.allowUnixSockets",
+        "network.allowMachLookup",
+        "network.tlsTerminate",
+        "filesystem.allowWrite",
+        "filesystem.denyWrite",
+        "filesystem.denyRead",
+        "filesystem.allowRead",
+        "credentials.files",
+        "credentials.envVars",
+        "credentials.awsPairs",
+    }
+)
+_SANDBOX_GROUPS = frozenset(
+    {"network", "filesystem", "credentials", "credentials.sigv4"}
+)
+
+
+def _unmergeable_keys(block: dict[str, Any], path: str = "") -> list[str]:
+    """Return the dotted paths of the lists and objects that can't be merged."""
+    found: list[str] = []
+    for key, value in block.items():
+        key_path = f"{path}{key}"
+        if key_path in _SANDBOX_GROUPS:
+            # A group that isn't an object is invalid, so it holds no limit to keep.
+            if isinstance(value, dict):
+                found += _unmergeable_keys(value, f"{key_path}.")
+        elif (
+            isinstance(value, (dict, list)) and key_path not in _SANDBOX_MERGEABLE_KEYS
+        ):
+            found.append(key_path)
+    return found
+
+
+def _reject_unmergeable_keys(
+    base: dict[str, Any], option: dict[str, Any], *, from_file: bool
+) -> None:
+    """Raise if merging the two sandbox blocks could drop a limit."""
+    # A block that sets at most `enabled` leaves the other's lists as written.
+    if base.keys() - {"enabled"} and option.keys() - {"enabled"}:
+        keys = _unmergeable_keys(base) + _unmergeable_keys(option)
+    elif from_file:
+        # _make_paths_absolute can't find the relative paths under these keys.
+        keys = _unmergeable_keys(base)
+    else:
+        keys = []
+    if not keys:
+        return
+    advice = (
+        "the settings file and leave the sandbox option unset"
+        if from_file
+        else "one of the two"
+    )
+    raise CLIConnectionError(
+        "The settings and sandbox options both configure the sandbox, and the SDK "
+        f"can't combine {', '.join(sorted(set(keys)))} without risking the loss of "
+        f"a limit. Put the whole sandbox configuration in {advice}."
+    )
+
+
 def _without_none(value: Any) -> Any:
     """Copy a value from the sandbox option, leaving out every None.
 
@@ -178,7 +246,7 @@ def _reopens_any(allowed: str, denied_paths: list[str]) -> bool:
 
 
 def _merge_sandbox_settings(
-    base: Any, sandbox: dict[str, Any], home: str
+    base: Any, sandbox: dict[str, Any], home: str, *, from_file: bool
 ) -> dict[str, Any]:
     """Combine the settings' ``sandbox`` block with the sandbox option.
 
@@ -186,6 +254,8 @@ def _merge_sandbox_settings(
     for this call, so it may be changed. ``home`` is what ``~`` stands for.
     """
     option = _without_none(sandbox)
+    if isinstance(base, dict):
+        _reject_unmergeable_keys(base, option, from_file=from_file)
     merged = _merge_sandbox_block(base, option)
 
     option_filesystem = option.get("filesystem")
@@ -870,6 +940,7 @@ class SubprocessCLITransport(Transport):
                 os.fsdecode(
                     self._options.env.get(home_variable) or os.path.expanduser("~")  # noqa: PTH111
                 ),
+                from_file=settings_file is not None,
             )
             if settings_file is not None:
                 _protect_settings_file(settings_obj, settings_file, self._options)

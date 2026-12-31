@@ -3031,6 +3031,14 @@ class ClaudeAgentOptions:
     folder. Links are not followed, and wildcards in ``denyRead`` are not
     expanded.
 
+    When both blocks set more than ``enabled`` and either holds a list or an
+    object under a key that :class:`SandboxSettings` doesn't list, connecting
+    raises ``CLIConnectionError``, because combining them could drop a limit. Put
+    the whole sandbox configuration in one of the two instead. A settings file
+    with such a key raises whenever this option is set. Keep the configuration in
+    the file and leave this option unset: relative paths moved into this option
+    no longer start from the file's folder.
+
     With this option set, ``extra_args["settings"]`` is used in place of
     ``settings`` when ``settings`` is unset, and is never sent as a second
     ``--settings`` flag, which would replace the merged value.

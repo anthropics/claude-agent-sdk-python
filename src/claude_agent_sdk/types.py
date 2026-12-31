@@ -349,10 +349,9 @@ class BaseHookInput(TypedDict):
 # agent_id/agent_type are present on BaseHookInput in the CLI's schema but are
 # declared per-hook here because SubagentStartHookInput/SubagentStopHookInput
 # need them as *required*, and PEP 655 forbids narrowing NotRequired->Required
-# in a TypedDict subclass. The four tool-lifecycle types below and
-# PostToolBatchHookInput are the only ones the CLI actually populates (the
-# other BaseHookInput consumers don't have a toolUseContext in scope at their
-# build site).
+# in a TypedDict subclass. They are declared on the tool-lifecycle types and on
+# the other types the CLI is known to populate inside a sub-agent. With --agent,
+# further events can carry agent_type at runtime.
 class _SubagentContextMixin(TypedDict, total=False):
     """Optional sub-agent attribution fields for tool-lifecycle hooks.
 
@@ -554,7 +553,7 @@ class UserPromptExpansionHookInput(BaseHookInput):
 class SessionStartHookInput(BaseHookInput):
     """Input data for SessionStart hook events.
 
-    As of CLI 2.1.283, SessionStart events fired while the CLI process starts
+    As of CLI 2.1.358, SessionStart events fired while the CLI process starts
     (``source`` of ``"startup"``, ``"resume"`` or ``"fork"``) run before the
     SDK registers its hook callbacks, so SDK callbacks do not receive them.
     Callbacks do receive SessionStart events fired later in the session, such
@@ -573,7 +572,12 @@ class SessionStartHookInput(BaseHookInput):
 
 
 class SessionEndHookInput(BaseHookInput):
-    """Input data for SessionEnd hook events."""
+    """Input data for SessionEnd hook events.
+
+    As of CLI 2.1.358, SDK callbacks receive this event when ``/clear`` ends a
+    session, but not when the CLI process exits. To run code at exit, run it
+    after disconnecting.
+    """
 
     hook_event_name: Literal["SessionEnd"]
     reason: Literal["clear", "resume", "logout", "prompt_input_exit", "other"]
@@ -640,7 +644,11 @@ class PermissionDeniedHookInput(BaseHookInput):
 
 
 class SetupHookInput(BaseHookInput):
-    """Input data for Setup hook events."""
+    """Input data for Setup hook events.
+
+    As of CLI 2.1.358, Setup runs before the SDK registers its hook callbacks,
+    so SDK callbacks do not receive it.
+    """
 
     hook_event_name: Literal["Setup"]
     trigger: Literal["init", "maintenance"]
@@ -727,7 +735,7 @@ class WorktreeRemoveHookInput(BaseHookInput):
     worktree_path: str
 
 
-class InstructionsLoadedHookInput(BaseHookInput):
+class InstructionsLoadedHookInput(BaseHookInput, _SubagentContextMixin):
     """Input data for InstructionsLoaded hook events."""
 
     hook_event_name: Literal["InstructionsLoaded"]
@@ -790,7 +798,7 @@ class InterruptHookInput(BaseHookInput):
     via: NotRequired[Literal["terminal", "client"]]
 
 
-class PreSkillShellCommandHookInput(BaseHookInput):
+class PreSkillShellCommandHookInput(BaseHookInput, _SubagentContextMixin):
     """Input data for PreSkillShellCommand hook events.
 
     Fires before a shell command embedded in a skill or slash command runs.

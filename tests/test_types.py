@@ -523,6 +523,147 @@ class TestHookInputTypes:
         events = {name for lit in get_args(HookEvent) for name in get_args(lit)}
         assert events == ts_hook_events
 
+    # (required keys, optional keys) each new hook input adds to BaseHookInput,
+    # matching the TypeScript SDK's types. Checked against the TypedDict key sets
+    # because mypy does not run over tests/.
+    _INPUT_KEYS: dict[str, tuple[set[str], set[str]]] = {
+        "PostToolBatchToolCall": (
+            {"tool_name", "tool_input", "tool_use_id"},
+            {"tool_response"},
+        ),
+        "PostToolBatchHookInput": (
+            {"hook_event_name", "tool_calls"},
+            {"agent_id", "agent_type"},
+        ),
+        "UserPromptExpansionHookInput": (
+            {
+                "hook_event_name",
+                "expansion_type",
+                "command_name",
+                "command_args",
+                "prompt",
+            },
+            {"command_source"},
+        ),
+        "SessionStartHookInput": (
+            {"hook_event_name", "source"},
+            {
+                "agent_type",
+                "model",
+                "session_title",
+                "seconds_since_last_response",
+                "context_tokens",
+                "prompt_cache_likely_expired",
+                "estimated_cache_write_usd",
+            },
+        ),
+        "SessionEndHookInput": ({"hook_event_name", "reason"}, set()),
+        "StopFailureHookInput": (
+            {"hook_event_name", "error"},
+            {"error_details", "last_assistant_message"},
+        ),
+        "PostCompactHookInput": (
+            {"hook_event_name", "trigger", "compact_summary"},
+            set(),
+        ),
+        "PreModelSwitchHookInput": (
+            {
+                "hook_event_name",
+                "from_model",
+                "to_model",
+                "requested_model",
+                "source",
+                "context_tokens",
+                "prompt_cache_warm",
+                "cache_ttl",
+                "estimated_cache_write_usd",
+                "pricing",
+            },
+            set(),
+        ),
+        "PostModelSwitchHookInput": (
+            {
+                "hook_event_name",
+                "from_model",
+                "to_model",
+                "requested_model",
+                "source",
+                "context_tokens",
+                "prompt_cache_warm",
+                "cache_ttl",
+                "estimated_cache_write_usd",
+                "pricing",
+            },
+            set(),
+        ),
+        "PermissionDeniedHookInput": (
+            {"hook_event_name", "tool_name", "tool_input", "tool_use_id", "reason"},
+            {"mcp_server"},
+        ),
+        "SetupHookInput": ({"hook_event_name", "trigger"}, set()),
+        "TeammateIdleHookInput": (
+            {"hook_event_name", "teammate_name", "team_name"},
+            set(),
+        ),
+        "TaskCreatedHookInput": (
+            {"hook_event_name", "task_id", "task_subject"},
+            {"task_description", "teammate_name", "team_name"},
+        ),
+        "TaskCompletedHookInput": (
+            {"hook_event_name", "task_id", "task_subject"},
+            {"task_description", "teammate_name", "team_name"},
+        ),
+        "ElicitationHookInput": (
+            {"hook_event_name", "mcp_server_name", "message"},
+            {"mode", "url", "elicitation_id", "requested_schema"},
+        ),
+        "ElicitationResultHookInput": (
+            {"hook_event_name", "mcp_server_name", "action"},
+            {"elicitation_id", "mode", "content"},
+        ),
+        "ConfigChangeHookInput": ({"hook_event_name", "source"}, {"file_path"}),
+        "WorktreeCreateHookInput": ({"hook_event_name", "name"}, set()),
+        "WorktreeRemoveHookInput": ({"hook_event_name", "worktree_path"}, set()),
+        "InstructionsLoadedHookInput": (
+            {"hook_event_name", "file_path", "memory_type", "load_reason"},
+            {
+                "globs",
+                "trigger_file_path",
+                "parent_file_path",
+                "agent_id",
+                "agent_type",
+            },
+        ),
+        "CwdChangedHookInput": ({"hook_event_name", "old_cwd", "new_cwd"}, set()),
+        "FileChangedHookInput": ({"hook_event_name", "file_path", "event"}, set()),
+        "DirectoryAddedHookInput": ({"hook_event_name", "directory", "source"}, set()),
+        "MessageDisplayHookInput": (
+            {"hook_event_name", "turn_id", "message_id", "index", "final", "delta"},
+            set(),
+        ),
+        "InterruptHookInput": ({"hook_event_name", "source", "reason"}, {"via"}),
+        "PreSkillShellCommandHookInput": (
+            {
+                "hook_event_name",
+                "tool_name",
+                "tool_input",
+                "tool_use_id",
+                "command_name",
+                "invoked_by",
+            },
+            {"command_source", "agent_id", "agent_type"},
+        ),
+    }
+
+    def test_new_input_key_sets_match_typescript(self):
+        import claude_agent_sdk
+
+        base = BaseHookInput.__annotations__.keys()
+        for name, (required, optional) in self._INPUT_KEYS.items():
+            typed_dict = getattr(claude_agent_sdk, name)
+            assert typed_dict.__required_keys__ - base == required, name
+            assert typed_dict.__optional_keys__ - base == optional, name
+
     def test_every_hook_event_has_one_input_type(self):
         """Test each HookEvent has exactly one input type in HookInput."""
         events = [name for lit in get_args(HookEvent) for name in get_args(lit)]

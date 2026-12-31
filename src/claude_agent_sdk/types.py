@@ -639,7 +639,7 @@ class PermissionDeniedHookInput(BaseHookInput, _SubagentContextMixin):
     tool_input: dict[str, Any]
     tool_use_id: str
     reason: str
-    mcp_server: NotRequired[dict[str, str]]
+    mcp_server: NotRequired[dict[str, Any]]
     """The MCP server serving the tool, as ``{"name": ..., "source": ...}``."""
 
 

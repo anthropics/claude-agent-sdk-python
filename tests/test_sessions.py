@@ -795,6 +795,29 @@ class TestGetSessionMessages:
         # All SessionMessage instances
         assert all(isinstance(m, SessionMessage) for m in messages)
 
+    def test_negative_offset_with_limit(self, claude_config_dir: Path, tmp_path: Path):
+        project_path = str(tmp_path / "proj")
+        Path(project_path).mkdir(parents=True)
+        project_dir = _make_project_dir(
+            claude_config_dir, os.path.realpath(project_path)
+        )
+        sid = str(uuid.uuid4())
+        entries = []
+        parent = None
+        for i in range(6):
+            entry_uuid = str(uuid.uuid4())
+            entry_type = "user" if i % 2 == 0 else "assistant"
+            entries.append(
+                _make_transcript_entry(
+                    entry_type, entry_uuid, parent, sid, content=str(i)
+                )
+            )
+            parent = entry_uuid
+        _write_transcript(project_dir, sid, entries)
+
+        messages = get_session_messages(sid, directory=project_path, limit=2, offset=-1)
+        assert [m.message["content"] for m in messages] == ["0", "1"]
+
     def test_filters_meta_messages(self, claude_config_dir: Path, tmp_path: Path):
         """isMeta entries in the chain are filtered from output."""
         project_path = str(tmp_path / "proj")

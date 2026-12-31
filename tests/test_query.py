@@ -2721,3 +2721,15 @@ class TestProcessExitAfterErrorResult:
             assert isinstance(q.pending_control_results["req_1"], ProcessError)
 
         anyio.run(_test)
+
+
+def test_invalid_prompt_types_raise_type_error():
+    async def _test():
+        for prompt in (["hi"], (x for x in []), None):
+            with pytest.raises(
+                TypeError, match="prompt must be a str or an AsyncIterable"
+            ):
+                async for _ in query(prompt=prompt, options=ClaudeAgentOptions()):
+                    pass
+
+    anyio.run(_test)

@@ -1460,6 +1460,9 @@ class ToolUseBlock:
     id: str
     name: str
     input: dict[str, Any]
+    caller: dict[str, Any] | None = None
+    """For programmatic calls, ``caller["tool_id"]`` identifies the code execution
+    step that called the tool. ``None`` means the caller is unknown."""
 
 
 @dataclass
@@ -1496,6 +1499,8 @@ class ServerToolUseBlock:
     id: str
     name: ServerToolName
     input: dict[str, Any]
+    caller: dict[str, Any] | None = None
+    """Caller metadata, if available. See ``ToolUseBlock.caller``."""
 
 
 @dataclass

@@ -47,6 +47,14 @@ def _parse_origin(data: dict[str, Any]) -> MessageOrigin | None:
     return None
 
 
+def _parse_tool_caller(block: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep caller metadata with a string type, including future caller kinds."""
+    caller = block.get("caller")
+    if isinstance(caller, dict) and isinstance(caller.get("type"), str):
+        return caller
+    return None
+
+
 def parse_message(data: dict[str, Any]) -> Message | None:
     """
     Parse message from CLI output into typed Message objects.
@@ -119,6 +127,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                                         id=block["id"],
                                         name=block["name"],
                                         input=block["input"],
+                                        caller=_parse_tool_caller(block),
                                     )
                                 )
                             case "tool_result":
@@ -181,6 +190,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                                     id=block["id"],
                                     name=block["name"],
                                     input=block["input"],
+                                    caller=_parse_tool_caller(block),
                                 )
                             )
                         case "tool_result":
@@ -197,6 +207,7 @@ def parse_message(data: dict[str, Any]) -> Message | None:
                                     id=block["id"],
                                     name=block["name"],
                                     input=block["input"],
+                                    caller=_parse_tool_caller(block),
                                 )
                             )
                         case "advisor_tool_result":

@@ -922,3 +922,17 @@ class TestForkSessionViaStore:
         assert cr_out["sessionId"] == result.session_id
         assert isinstance(cr_out["uuid"], str) and cr_out["uuid"]
         assert isinstance(cr_out["timestamp"], str)
+
+
+def test_in_memory_store_empty_append_is_noop():
+    import anyio
+
+    async def _test():
+        store = InMemorySessionStore()
+        key = {"project_key": "p", "session_id": "never-written"}
+        await store.append(key, [])
+        assert await store.load(key) is None
+        assert await store.list_sessions("p") == []
+        assert store.size == 0
+
+    anyio.run(_test)

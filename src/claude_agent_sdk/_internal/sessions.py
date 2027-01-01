@@ -1861,13 +1861,12 @@ def _filter_transcript_entries(entries: list[Any]) -> list[_TranscriptEntry]:
 
 
 async def _load_store_entries_as_jsonl(
-    store: SessionStore, session_id: str, directory: str | None
+    store: SessionStore, session_id: str, project_key: str
 ) -> str | None:
     """Load entries from a SessionStore and serialize to a JSONL string.
 
     Returns ``None`` if the session has no entries.
     """
-    project_key = project_key_for_directory(directory)
     key: SessionKey = {"project_key": project_key, "session_id": session_id}
     entries = await store.load(key)
     if not entries:
@@ -1878,7 +1877,7 @@ async def _load_store_entries_as_jsonl(
 async def _derive_infos_via_load(
     session_store: SessionStore,
     listing: list[Any],
-    directory: str | None,
+    project_key: str,
     project_path: str,
 ) -> list[SDKSessionInfo]:
     """Derive ``SDKSessionInfo`` for each ``listing`` entry via per-session
@@ -1896,7 +1895,7 @@ async def _derive_infos_via_load(
         async with limiter:
             try:
                 settled[i] = await _load_store_entries_as_jsonl(
-                    session_store, sid, directory
+                    session_store, sid, project_key
                 )
             except Exception as e:  # noqa: BLE001 - adapter is user code
                 settled[i] = e
@@ -2052,7 +2051,7 @@ async def list_sessions_from_store(
             to_fill = [sl for sl in page if sl["info"] is None]
             if to_fill:
                 filled = await _derive_infos_via_load(
-                    session_store, to_fill, directory, project_path
+                    session_store, to_fill, project_key, project_path
                 )
                 by_sid = {f.session_id: f for f in filled}
                 for sl in to_fill:
@@ -2080,7 +2079,7 @@ async def list_sessions_from_store(
     # happens before pagination so ``limit``/``offset`` index the same
     # filtered set as the disk path.
     results = await _derive_infos_via_load(
-        session_store, listing, directory, project_path
+        session_store, listing, project_key, project_path
     )
     return _apply_sort_limit_offset(results, limit, offset)
 
@@ -2107,11 +2106,13 @@ async def get_session_info_from_store(
     """
     if not _validate_uuid(session_id):
         return None
-    jsonl = await _load_store_entries_as_jsonl(session_store, session_id, directory)
+    project_path = _canonicalize_path(str(directory) if directory is not None else ".")
+    jsonl = await _load_store_entries_as_jsonl(
+        session_store, session_id, _sanitize_path(project_path)
+    )
     if jsonl is None:
         return None
     lite = _jsonl_to_lite(jsonl, _mtime_from_jsonl_tail(jsonl))
-    project_path = _canonicalize_path(str(directory) if directory is not None else ".")
     return _parse_session_info_from_lite(session_id, lite, project_path)
 
 

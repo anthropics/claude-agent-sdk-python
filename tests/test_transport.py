@@ -3295,3 +3295,33 @@ class TestWindowsCmdMetacharacterRejection:
             cmd = transport._build_command()
         assert "--resume=title & % | notes" in cmd
         assert "--session-id=a>b" in cmd
+
+
+def test_stderr_invalid_utf8_reaches_callback():
+    async def _test():
+        received: list[str] = []
+        err_send, err_recv = anyio.create_memory_object_stream(10)
+        out_send, out_recv = anyio.create_memory_object_stream(10)
+        in_send, in_recv = anyio.create_memory_object_stream(10)
+
+        proc = MagicMock()
+        proc.stdout = out_recv
+        proc.stderr = err_recv
+        proc.stdin = in_recv
+        proc.returncode = None
+        proc.pid = 12345
+        proc.wait = AsyncMock(return_value=0)
+
+        with patch("anyio.open_process", new_callable=AsyncMock) as mock_open:
+            mock_open.return_value = proc
+            transport = SubprocessCLITransport(
+                prompt="x", options=make_options(stderr=received.append)
+            )
+            await transport.connect()
+            await err_send.send(b"warn \xff\xfe\n")
+            await anyio.sleep(0.1)
+            await transport.close()
+
+        assert received == ["warn \ufffd\ufffd"]
+
+    anyio.run(_test)

@@ -598,6 +598,23 @@ def _flag_with_value(flag: str, value: object) -> str:
     return flag + "=" + _argument_text(flag, value)
 
 
+def _check_system_prompt_size(prompt: str) -> None:
+    """Reject prompts that cannot fit in one argv element on Linux."""
+    if platform.system() != "Linux":
+        return
+    try:
+        limit = 32 * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return
+    size = len(prompt.encode("utf-8"))
+    if size >= limit:
+        raise CLIConnectionError(
+            f"system_prompt is {size} bytes, over the {limit} byte limit for one "
+            'argument on Linux. Pass it as a file instead: system_prompt={"type": '
+            '"file", "path": "/path/to/prompt.txt"}'
+        )
+
+
 def _flag_and_value(flag: str, value: object) -> list[str]:
     """Return an option and its value as one argument or two.
 
@@ -941,6 +958,7 @@ class SubprocessCLITransport(Transport):
         if self._options.system_prompt is None:
             cmd.append(_flag_with_value("--system-prompt", ""))
         elif isinstance(self._options.system_prompt, str):
+            _check_system_prompt_size(self._options.system_prompt)
             cmd.append(_flag_with_value("--system-prompt", self._options.system_prompt))
         else:
             sp = self._options.system_prompt
@@ -951,6 +969,7 @@ class SubprocessCLITransport(Transport):
                     )
                 )
             elif sp.get("type") == "custom":
+                _check_system_prompt_size(cast(SystemPromptCustom, sp)["prompt"])
                 cmd.append(
                     _flag_with_value(
                         "--system-prompt", cast(SystemPromptCustom, sp)["prompt"]

@@ -235,6 +235,16 @@ class TestSubprocessCLITransport:
         cmd = transport._build_command()
         assert flag_value(cmd, "--effort") == "xhigh"
 
+    def test_build_command_rejects_oversized_system_prompt_on_linux(self, monkeypatch):
+        monkeypatch.setattr("platform.system", lambda: "Linux")
+        monkeypatch.setattr("os.sysconf", lambda name: 4096)
+        transport = SubprocessCLITransport(
+            prompt="test",
+            options=make_options(system_prompt="x" * 131072),
+        )
+        with pytest.raises(CLIConnectionError, match="131072 bytes"):
+            transport._build_command()
+
     def test_build_command_with_system_prompt_string(self):
         """Test building CLI command with system prompt as string."""
         transport = SubprocessCLITransport(

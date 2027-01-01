@@ -1782,24 +1782,20 @@ def project_key_for_directory(directory: str | Path | None = None) -> str:
     return _sanitize_path(abs_path)
 
 
-def _entries_to_jsonl(entries: list[Any]) -> str:
-    """Serialize store entries to a JSONL string (one ``json.dumps`` per line).
+def _serialize_store_entry(entry: Any) -> str:
+    """Keep type first for both store lookups and materialized transcripts.
 
-    The ``SessionStore.load`` contract permits adapters to reorder object keys
-    (e.g. Postgres JSONB), but ``_parse_session_info_from_lite`` scans for
-    ``{"type":"tag"`` as a line prefix. Hoist ``type`` to the front so the
-    store path matches the byte shape the disk path produces.
+    Adapters such as Postgres JSONB may reorder keys, but the lite session
+    reader recognizes tags by the ``{"type":"tag"`` line prefix.
     """
+    if isinstance(entry, dict) and "type" in entry and next(iter(entry)) != "type":
+        entry = {"type": entry["type"], **entry}
+    return json.dumps(entry, separators=(",", ":"))
 
-    def _type_first(e: Any) -> Any:
-        if isinstance(e, dict) and "type" in e:
-            return {"type": e["type"], **e}
-        return e
 
-    return (
-        "\n".join(json.dumps(_type_first(e), separators=(",", ":")) for e in entries)
-        + "\n"
-    )
+def _entries_to_jsonl(entries: list[Any]) -> str:
+    """Serialize store entries to a JSONL string."""
+    return "\n".join(_serialize_store_entry(e) for e in entries) + "\n"
 
 
 def _jsonl_to_lite(jsonl: str, mtime: int) -> _LiteSessionFile:

@@ -185,17 +185,25 @@ def _read_session_project_path(file_path: Path) -> str | None:
             if entry.get("type") == "relocated" and isinstance(cwd, str):
                 return cwd
     # Line by line rather than from lite.head: a long first prompt can push the
-    # first complete entry with a cwd past the head window.
+    # first complete entry with a cwd past the head window, and a relocated
+    # stamp can fall outside the tail window once the transcript grows.
+    first_cwd: str | None = None
+    relocated_cwd: str | None = None
     try:
         with file_path.open("rb") as f:
             for raw in f:
-                if b'"cwd"' in raw:
+                if b'"relocatedCwd"' in raw:
+                    entry = _parse_entry(raw)
+                    cwd = entry.get("relocatedCwd")
+                    if entry.get("type") == "relocated" and isinstance(cwd, str):
+                        relocated_cwd = cwd
+                if first_cwd is None and b'"cwd"' in raw:
                     cwd = _parse_entry(raw).get("cwd")
                     if isinstance(cwd, str):
-                        return cwd
+                        first_cwd = cwd
     except OSError:
         pass
-    return None
+    return relocated_cwd or first_cwd
 
 
 def _dir_belongs_to_project(project_dir: Path, project_path: str) -> bool:

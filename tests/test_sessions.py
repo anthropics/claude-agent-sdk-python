@@ -2491,6 +2491,37 @@ class TestLongPathFallback:
         sessions = list_sessions(directory=project_a, include_worktrees=False)
         assert [s.session_id for s in sessions] == [sid]
 
+    def test_relocated_stamp_outside_tail_window(self, claude_config_dir: Path):
+        project_a = _LONG_BASE + os.sep + "alpha"
+        cli_dir = _make_cli_project_dir(claude_config_dir, project_a, "bunh4sh")
+        sid = str(uuid.uuid4())
+        lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": "/somewhere/else",
+                    "message": {"role": "user", "content": "hello"},
+                },
+                **_COMPACT,
+            ),
+            json.dumps({"type": "relocated", "relocatedCwd": project_a}, **_COMPACT),
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "cwd": "/somewhere/else",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "x" * 70000}],
+                    },
+                },
+                **_COMPACT,
+            ),
+        ]
+        (cli_dir / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        sessions = list_sessions(directory=project_a, include_worktrees=False)
+        assert [s.session_id for s in sessions] == [sid]
+
     def test_relocated_stamp_nested_in_tool_payload_ignored(
         self, claude_config_dir: Path
     ):

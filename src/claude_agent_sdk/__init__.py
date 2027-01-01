@@ -3,7 +3,7 @@
 import logging
 import sys
 import types as builtin_types
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, MutableSequence, Sequence
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -405,7 +405,7 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
             return _python_type_to_json_schema(non_none[0])
         return {"anyOf": [_python_type_to_json_schema(a) for a in non_none]}
 
-    if origin is list:
+    if origin is list or origin is Sequence or origin is MutableSequence:
         item_args = getattr(py_type, "__args__", None)
         if item_args:
             return {"type": "array", "items": _python_type_to_json_schema(item_args[0])}
@@ -413,7 +413,7 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
     if origin is dict:
         return {"type": "object"}
 
-    if py_type is list:
+    if py_type is list or py_type is Sequence or py_type is MutableSequence:
         return {"type": "array"}
     if py_type is dict:
         return {"type": "object"}

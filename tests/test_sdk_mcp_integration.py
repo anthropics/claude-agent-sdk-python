@@ -2150,6 +2150,37 @@ class TestTypedDictMcpIntegration:
         assert texts(result) == ["Product: 42"]
 
     @pytest.mark.anyio
+    async def test_sequence_tool_accepts_integer_array(self) -> None:
+        from collections.abc import MutableSequence, Sequence
+        from typing import TypedDict
+
+        class Batch(TypedDict):
+            ids: Sequence[int]
+            labels: MutableSequence[str]
+
+        @tool("batch", "Process a batch", Batch)
+        async def batch(args: Batch) -> dict[str, Any]:
+            return {"content": [{"type": "text", "text": str(sum(args["ids"]))}]}
+
+        config = create_sdk_mcp_server(name="sequence-test", tools=[batch])
+        async with connected(config) as client:
+            [listed] = await client.list_tools("srv")
+            result = await client.call_tool(
+                "srv", "batch", {"ids": [2, 3], "labels": ["a", "b"]}
+            )
+            invalid = await client.call_tool(
+                "srv", "batch", {"ids": [2, 3], "labels": ["a", 7]}
+            )
+
+        assert invalid["isError"] is True
+        assert texts(invalid)[0].startswith("Input validation error:")
+        assert texts(result) == ["5"]
+        assert listed["inputSchema"]["properties"] == {
+            "ids": {"type": "array", "items": {"type": "integer"}},
+            "labels": {"type": "array", "items": {"type": "string"}},
+        }
+
+    @pytest.mark.anyio
     async def test_dict_schema_still_works(self) -> None:
         @tool("echo", "Echo input", {"message": str})
         async def echo(args: dict[str, Any]) -> dict[str, Any]:

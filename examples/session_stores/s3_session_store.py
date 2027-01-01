@@ -229,10 +229,11 @@ class S3SessionStore(SessionStore):
         # `except ClientError` around load() won't match — use `except*`
         # (Python 3.11+) or the `exceptiongroup` backport's catch() on 3.10.
         bodies: list[str | None] = [None] * len(keys)
-        sem = anyio.Semaphore(_LOAD_CONCURRENCY)
+        pending = enumerate(keys)
 
-        async def fetch(i: int, object_key: str) -> None:
-            async with sem:
+        async def fetch_parts() -> None:
+            # Each worker takes its next part before it awaits S3.
+            for i, object_key in pending:
                 result = await self._get_object(Bucket=self._bucket, Key=object_key)
                 raw = await anyio.to_thread.run_sync(result["Body"].read)
                 bodies[i] = (
@@ -240,8 +241,8 @@ class S3SessionStore(SessionStore):
                 )
 
         async with anyio.create_task_group() as tg:
-            for i, k in enumerate(keys):
-                tg.start_soon(fetch, i, k)
+            for _ in range(min(_LOAD_CONCURRENCY, len(keys))):
+                tg.start_soon(fetch_parts)
 
         all_entries: list[SessionStoreEntry] = []
         for body in bodies:

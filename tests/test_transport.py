@@ -3295,3 +3295,22 @@ class TestWindowsCmdMetacharacterRejection:
             cmd = transport._build_command()
         assert "--resume=title & % | notes" in cmd
         assert "--session-id=a>b" in cmd
+
+
+def test_cancelled_write_marks_transport_not_ready():
+    async def _test():
+        transport = SubprocessCLITransport(prompt="x", options=make_options())
+        transport._ready = True
+
+        class _CancellingStream:
+            async def send(self, data):
+                raise anyio.get_cancelled_exc_class()()
+
+        transport._stdin_stream = _CancellingStream()
+        with pytest.raises(anyio.get_cancelled_exc_class()):
+            await transport.write("hello\n")
+        assert transport._ready is False
+        with pytest.raises(CLIConnectionError):
+            await transport.write("next\n")
+
+    anyio.run(_test)

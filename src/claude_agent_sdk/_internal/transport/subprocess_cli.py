@@ -1513,12 +1513,14 @@ class SubprocessCLITransport(Transport):
 
             try:
                 await self._stdin_stream.send(data)
-            except Exception as e:
+            except BaseException as e:
                 self._ready = False
                 self._exit_error = CLIConnectionError(
                     f"Failed to write to process stdin: {e}"
                 )
-                raise self._exit_error from e
+                if isinstance(e, Exception):
+                    raise self._exit_error from e
+                raise
 
     async def end_input(self) -> None:
         """End the input stream (close stdin)."""

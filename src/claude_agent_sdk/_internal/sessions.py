@@ -56,6 +56,7 @@ _SKIP_FIRST_PROMPT_PATTERN = re.compile(
 )
 
 _COMMAND_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>")
+_BASH_INPUT_RE = re.compile(r"^<bash-input>(.*?)</bash-input>$", re.DOTALL)
 
 _SANITIZE_RE = re.compile(r"[^a-zA-Z0-9]")
 
@@ -384,6 +385,10 @@ def _extract_first_prompt_from_head(head: str) -> str:
             result = raw.replace("\n", " ").strip()
             if not result:
                 continue
+
+            bash_match = _BASH_INPUT_RE.match(result)
+            if bash_match:
+                return "! " + bash_match.group(1).strip()
 
             # Skip slash-command messages but remember first as fallback
             cmd_match = _COMMAND_NAME_RE.search(result)

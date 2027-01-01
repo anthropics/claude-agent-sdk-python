@@ -59,6 +59,22 @@ class TestFoldSessionSummary:
         s = fold_session_summary(None, KEY, [])
         assert s == {"session_id": KEY["session_id"], "mtime": 0, "data": {}}
 
+    def test_bash_input_first_prompt(self) -> None:
+        s = fold_session_summary(
+            None,
+            KEY,
+            [
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": "<bash-input>git status</bash-input>",
+                    },
+                }
+            ],
+        )
+        assert s["data"]["first_prompt"] == "! git status"
+
     def test_set_once_fields_freeze(self) -> None:
         s = fold_session_summary(
             None,

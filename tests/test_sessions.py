@@ -184,6 +184,18 @@ class TestHelpers:
         head = json.dumps({"type": "user", "message": {"content": "Hello!"}}) + "\n"
         assert _extract_first_prompt_from_head(head) == "Hello!"
 
+    def test_extract_first_prompt_bash_input(self):
+        head = (
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {"content": "<bash-input>git status</bash-input>"},
+                }
+            )
+            + "\n"
+        )
+        assert _extract_first_prompt_from_head(head) == "! git status"
+
     def test_extract_first_prompt_skips_meta(self):
         head = (
             json.dumps({"type": "user", "isMeta": True, "message": {"content": "meta"}})

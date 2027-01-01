@@ -189,7 +189,10 @@ class ClaudeSDKClient:
         # Calculate initialize timeout from CLAUDE_CODE_STREAM_CLOSE_TIMEOUT env var if set
         # CLAUDE_CODE_STREAM_CLOSE_TIMEOUT is in milliseconds, convert to seconds
         initialize_timeout_ms = int(
-            os.environ.get("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "60000")
+            (self.options.env or {}).get(
+                "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT",
+                os.environ.get("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "60000"),
+            )
         )
         initialize_timeout = max(initialize_timeout_ms / 1000.0, 60.0)
 

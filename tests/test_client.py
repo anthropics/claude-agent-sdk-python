@@ -209,6 +209,17 @@ class TestQueryFunction:
                 expected_timeout=60.0,
             )
 
+    def test_query_reads_initialize_timeout_from_options_env(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", None)
+            self._run_query_with_mocked_internals(
+                env_patch={"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "120000"},
+                expected_timeout=180.0,
+                options=ClaudeAgentOptions(
+                    env={"CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "180000"}
+                ),
+            )
+
     @pytest.mark.parametrize(
         "system_prompt, expected",
         [

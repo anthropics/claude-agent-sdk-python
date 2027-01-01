@@ -8,6 +8,7 @@ Exercises the SessionStore-backed code paths in
 from __future__ import annotations
 
 import uuid as uuid_mod
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -100,6 +101,43 @@ class _MinimalStore(SessionStore):
 
 
 class TestListSessionsFromStore:
+    @pytest.mark.parametrize("sidecars", [False, True])
+    async def test_project_stays_fixed_during_listing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecars: bool
+    ) -> None:
+        listed = anyio.Event()
+        resume = anyio.Event()
+
+        class PausedStore(InMemorySessionStore):
+            async def list_session_summaries(self, project_key: str):
+                if sidecars:
+                    return []  # Exercise gap-fill for a missing sidecar.
+                raise NotImplementedError
+
+            async def list_sessions(self, project_key: str):
+                listing = await super().list_sessions(project_key)
+                listed.set()
+                await resume.wait()
+                return listing
+
+        store = PausedStore()
+        sid = str(uuid_mod.uuid4())
+        monkeypatch.chdir(tmp_path)
+        await store.append(
+            {"project_key": project_key_for_directory(), "session_id": sid},
+            [_user("hello", str(uuid_mod.uuid4()), None, sid)],  # type: ignore[list-item]
+        )
+
+        async def switch_directory() -> None:
+            await listed.wait()
+            monkeypatch.chdir(tmp_path.parent)
+            resume.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(switch_directory)
+            sessions = await list_sessions_from_store(store)
+        assert [(s.session_id, s.summary) for s in sessions] == [(sid, "hello")]
+
     async def test_lists_seeded_sessions_sorted_by_mtime(self) -> None:
         store = InMemorySessionStore()
         sid_a = str(uuid_mod.uuid4())
@@ -294,6 +332,25 @@ class TestListSessionsFromStore:
 
 
 class TestGetSessionInfoFromStore:
+    async def test_fallback_cwd_matches_the_project_that_was_loaded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class MovingStore(InMemorySessionStore):
+            async def load(self, key: SessionKey):
+                entries = await super().load(key)
+                monkeypatch.chdir(tmp_path.parent)
+                return entries
+
+        store = MovingStore()
+        sid = str(uuid_mod.uuid4())
+        monkeypatch.chdir(tmp_path)
+        await store.append(
+            {"project_key": project_key_for_directory(), "session_id": sid},
+            [_user("hello", str(uuid_mod.uuid4()), None, sid)],  # type: ignore[list-item]
+        )
+        info = await get_session_info_from_store(store, sid, directory=".")
+        assert info is not None and info.cwd == str(tmp_path.resolve())
+
     async def test_returns_info_for_seeded_session(self) -> None:
         store = InMemorySessionStore()
         sid = str(uuid_mod.uuid4())

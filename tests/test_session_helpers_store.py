@@ -322,6 +322,20 @@ class TestGetSessionInfoFromStore:
         info = await get_session_info_from_store(store, sid, directory=DIR)
         assert info is not None
         assert info.custom_title == "My Title"
+
+    async def test_last_modified_skips_metadata_without_timestamp(self) -> None:
+        store = InMemorySessionStore()
+        sid = str(uuid_mod.uuid4())
+        await _seed_chain(store, sid)
+        key: SessionKey = {"project_key": PROJECT_KEY, "session_id": sid}
+        await store.append(
+            key,
+            [{"type": "custom-title", "customTitle": "My Title", "sessionId": sid}],
+        )
+
+        info = await get_session_info_from_store(store, sid, directory=DIR)
+        assert info is not None
+        assert info.last_modified == 1704067201000
         assert info.summary == "My Title"
 
     async def test_cwd_falls_back_to_directory_when_entries_lack_cwd(self) -> None:

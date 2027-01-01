@@ -1823,22 +1823,23 @@ def _jsonl_to_lite(jsonl: str, mtime: int) -> _LiteSessionFile:
 def _mtime_from_jsonl_tail(jsonl: str) -> int:
     """Best-effort mtime: parse the last entry's ``timestamp`` field.
 
-    Falls back to the current wall-clock time when absent or unparseable.
+    Metadata entries such as tag, custom-title and ai-title carry no
+    timestamp, so scan backwards for the last entry that has one. Falls back
+    to the current wall-clock time when none is parseable.
     """
-    trimmed = jsonl.rstrip()
-    last_line = trimmed[trimmed.rfind("\n") + 1 :]
-    try:
-        obj = json.loads(last_line)
-    except (json.JSONDecodeError, ValueError):
-        obj = None
-    if isinstance(obj, dict):
-        ts = obj.get("timestamp")
-        if isinstance(ts, str):
-            try:
-                norm = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
-                return int(datetime.fromisoformat(norm).timestamp() * 1000)
-            except ValueError:
-                pass
+    for line in reversed(jsonl.rstrip().split("\n")):
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict):
+            ts = obj.get("timestamp")
+            if isinstance(ts, str):
+                try:
+                    norm = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
+                    return int(datetime.fromisoformat(norm).timestamp() * 1000)
+                except ValueError:
+                    pass
     return int(time.time() * 1000)
 
 

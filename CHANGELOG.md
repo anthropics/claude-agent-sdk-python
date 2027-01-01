@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.2.194
+
+### New Features
+
+- **`wait_for_background_agents` option**: When enabled, `receive_response()` keeps reading after a `ResultMessage` while background sub-agents are still running, yielding their results as they finish. Without it, background work started by Claude could be silently lost on `disconnect()`. The SDK now also logs a warning when it has to stop a CLI that is still running (#1620)
+- **`ask_when_auto_mode_cannot_check` option**: In auto permission mode, when the CLI cannot reach the safety check, tool calls that need it are refused. With this option on, those calls go to `can_use_tool` instead, with `context.auto_mode_unchecked` set to `True`, so a person can decide. Off by default (#1626)
+
+### Bug Fixes
+
+- **Fixed `ClosedResourceError` on disconnect during message loop**: Calling `disconnect()` while a `receive_response()` or `receive_messages()` loop is handling a message no longer raises `anyio.ClosedResourceError`. The loop now ends cleanly in every case (#1635)
+
+### Internal/Other Changes
+
+- Updated bundled Claude CLI from 2.1.345 to 2.1.347
+
+## 0.2.178
+
+### Internal/Other Changes
+
+- Updated bundled Claude CLI to version 2.1.318
+
+## 0.2.177
+
+### New Features
+
+- **`on_failure` option for `HookMatcher`**: Control what happens when a hook callback fails. Set `on_failure="block"` to block the action when a callback raises, returns `None`, or returns a value the CLI rejects. Defaults to `"continue"` (treat failure as no decision). Requires a CLI version that supports this option; connecting to an older CLI with `on_failure="block"` raises `CLIConnectionError` (#1460)
+
+### Internal/Other Changes
+
+- Updated bundled Claude CLI to version 2.1.317
+- Tests: e2e tests now accept either `Bash` or `PowerShell` tool in shell-dependent tests, fixing intermittent failures on Windows (#1467)
+
+## 0.2.176
+
+### Internal/Other Changes
+
+- Updated bundled Claude CLI to version 2.1.316
+
+## 0.2.175
+
+### Internal/Other Changes
+
+- Updated bundled Claude CLI to version 2.1.314
+- CI: raised PyPI project size limit guard from 50 GiB to 150 GiB to match the new quota granted by PyPI (#1455)
+
 ## 0.2.174
 
 ### Internal/Other Changes
@@ -1498,7 +1543,7 @@ Introducing the Claude Agent SDK! The Claude Code SDK has been renamed to better
 
 #### Settings Isolation
 
-- **No filesystem settings by default**: Settings files (`settings.json`, `CLAUDE.md`), slash commands, and subagents are no longer loaded automatically. This ensures SDK applications have predictable behavior independent of local filesystem configurations
+- **No filesystem settings by default** (until 0.1.53): Settings files (`settings.json`, `CLAUDE.md`), slash commands, and subagents are no longer loaded automatically. Since 0.1.53, filesystem settings load unless you opt out; use `setting_sources=[]` (0.1.60 or later)
 - **Explicit settings control**: Use the new `setting_sources` field to specify which settings locations to load: `["user", "project", "local"]`
 
 For full migration instructions, see our [migration guide](https://docs.claude.com/en/docs/claude-code/sdk/migration-guide).

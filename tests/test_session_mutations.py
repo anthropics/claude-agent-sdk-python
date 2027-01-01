@@ -81,6 +81,12 @@ class TestTryAppend:
         assert result is True
         assert f.read_text() == "line1\nline2\n"
 
+    def test_append_without_trailing_newline(self, tmp_path: Path):
+        f = tmp_path / "test.jsonl"
+        f.write_text('{"a":1}')
+        assert _try_append(f, '{"b":2}\n') is True
+        assert f.read_text() == '{"a":1}\n{"b":2}\n'
+
     def test_missing_file_returns_false(self, tmp_path: Path):
         """ENOENT returns False (not an error)."""
         f = tmp_path / "nonexistent.jsonl"

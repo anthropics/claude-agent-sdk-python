@@ -710,7 +710,7 @@ def _append_to_session(
 def _try_append(path: Path, data: str) -> bool:
     """Try appending to a path.
 
-    Opens with O_WRONLY | O_APPEND (no O_CREAT), so the open fails with
+    Opens with O_RDWR | O_APPEND (no O_CREAT), so the open fails with
     ENOENT if the file does not exist — no separate existence check.
 
     Returns ``True`` on successful write, ``False`` if the file does not
@@ -728,7 +728,7 @@ def _try_append(path: Path, data: str) -> bool:
     fallback is needed.
     """
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+        fd = os.open(path, os.O_RDWR | os.O_APPEND)
     except OSError as e:
         if e.errno in (errno.ENOENT, errno.ENOTDIR):
             return False
@@ -737,6 +737,9 @@ def _try_append(path: Path, data: str) -> bool:
         stat = os.fstat(fd)
         if stat.st_size == 0:
             return False
+        os.lseek(fd, -1, os.SEEK_END)
+        if os.read(fd, 1) != b"\n":
+            data = "\n" + data
         os.write(fd, data.encode("utf-8"))
         return True
     finally:

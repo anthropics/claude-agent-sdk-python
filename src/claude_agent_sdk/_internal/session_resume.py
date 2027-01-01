@@ -38,6 +38,7 @@ from .session_store_validation import _store_implements
 from .sessions import (
     _agent_metadata_sidecar_path,
     _get_projects_dir,
+    _serialize_store_entry,
     _split_agent_metadata,
     _validate_uuid,
     project_key_for_directory,
@@ -329,7 +330,7 @@ def _write_jsonl(path: Path, entries: list[Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
         for e in entries:
-            f.write(json.dumps(e, separators=(",", ":")))
+            f.write(_serialize_store_entry(e))
             f.write("\n")
     with suppress(OSError):
         path.chmod(0o600)

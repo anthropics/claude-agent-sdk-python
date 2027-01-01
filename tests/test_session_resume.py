@@ -20,6 +20,8 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     CLIConnectionError,
     InMemorySessionStore,
+    get_session_info,
+    get_session_info_from_store,
     query,
 )
 from claude_agent_sdk._internal.session_resume import (
@@ -121,6 +123,41 @@ class TestNoMaterialization:
 
 
 class TestHappyPath:
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("tag", ["review", ""])
+    async def test_resume_keeps_reordered_session_tag(
+        self,
+        cwd: Path,
+        project_key: str,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        tag: str,
+    ) -> None:
+        store = InMemorySessionStore()
+        entries: list[SessionStoreEntry] = [
+            {"type": "user", "uuid": "u1", "message": {"content": "hello"}},
+            {"type": "tag", "tag": "old", "sessionId": SESSION_ID},
+            # Adapters like Postgres JSONB may return "tag" before "type".
+            {"tag": tag, "type": "tag", "sessionId": SESSION_ID},
+        ]
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID}, entries
+        )
+        source = await get_session_info_from_store(
+            store, SESSION_ID, directory=str(cwd)
+        )
+        assert source is not None and source.tag == (tag or None)
+
+        opts = ClaudeAgentOptions(cwd=cwd, session_store=store, resume=SESSION_ID)
+        m = await materialize_resume_session(opts)
+        assert m is not None
+        try:
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(m.config_dir))
+            resumed = get_session_info(SESSION_ID, directory=str(cwd))
+            assert resumed is not None and resumed.tag == source.tag
+        finally:
+            await m.cleanup()
+
     @pytest.mark.anyio
     async def test_resume_writes_jsonl_and_cleanup_removes_dir(
         self, cwd: Path, project_key: str, isolated_home: Path

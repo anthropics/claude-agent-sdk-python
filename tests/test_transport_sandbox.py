@@ -2,8 +2,10 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import pytest
 
@@ -12,6 +14,8 @@ from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITra
 from claude_agent_sdk.types import ClaudeAgentOptions
 
 DEFAULT_CLI_PATH = "/usr/bin/claude"
+
+POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="//p is a network path")
 
 
 def settings_arg(**kwargs: Any) -> dict[str, Any]:
@@ -315,6 +319,7 @@ class TestSandboxFilesystemDisabled:
             {"filesystem": {}},
             {"credentials": {"files": [{"path": "~/.netrc", "mode": "deny"}]}},
             {"credentials": {"files": [{"path": "~/.aws", "mode": "mask"}]}},
+            {"credentials": {"preset": "standard"}},
         ],
     )
     def test_settings_disabled_is_dropped_when_option_configures_filesystem(
@@ -332,6 +337,7 @@ class TestSandboxFilesystemDisabled:
             {"enabled": True},
             {"network": {"allowedDomains": ["example.com"]}},
             {"credentials": {"files": []}},
+            {"credentials": {"preset": "none"}},
             {"credentials": {"envVars": [{"name": "TOKEN", "mode": "deny"}]}},
         ],
     )
@@ -359,6 +365,70 @@ class TestSandboxFilesystemDisabled:
             {"filesystem": {"disabled": 1}}, {"filesystem": {"denyRead": ["~/.ssh"]}}
         )
         assert result["filesystem"] == {"disabled": 1, "denyRead": ["~/.ssh"]}
+
+
+class TestSandboxAllowRead:
+    @pytest.mark.parametrize(
+        ("deny", "allow", "kept"),
+        [
+            ("~/p/x", "~/p/x", False),
+            ("~/p/x/", str(Path.home() / "p/x/a"), False),
+            ("~/p/x/**", "~/p/x/a/**", False),
+            ("/p/x", "/p/y/../x/a", False),
+            ("/p/x", " /P/X/a", False),
+            ("/p/x", "../../p/x/a", False),
+            ("/p/x", "./a", False),
+            pytest.param("/p/x", "//p/x/a", False, marks=POSIX_ONLY),
+            ("/p/x", "/p/*", False),
+            ("/p/x", "/p/*/a", False),
+            ("/p/x", "/p/x/*.md", False),
+            ("/", "/p", False),
+            ("~/p/x", "~/p", True),
+            ("~/p/x", "~/p/**", True),
+            ("~/p/x", "~/p/x-old", True),
+            ("~/p/x", "~/q/*.md", True),
+        ],
+    )
+    def test_settings_entry(self, deny: str, allow: str, kept: bool):
+        result = merged_sandbox(
+            {"filesystem": {"allowRead": [allow]}}, {"filesystem": {"denyRead": [deny]}}
+        )
+        assert result["filesystem"]["allowRead"] == ([allow] if kept else [])
+
+    @pytest.mark.parametrize(
+        ("deny", "allow", "kept"),
+        [
+            ("~/p", "{env_home}/p/a", False),
+            ("{env_home}/p", "~/p/a", False),
+            ("~/p", "{own_home}/p/a", True),
+        ],
+    )
+    def test_tilde_is_the_home_set_in_env(
+        self, tmp_path: Path, deny: str, allow: str, kept: bool
+    ):
+        homes = {"env_home": tmp_path, "own_home": Path.home()}
+        deny, allow = deny.format(**homes), allow.format(**homes)
+        result = settings_arg(
+            settings=json.dumps({"sandbox": {"filesystem": {"allowRead": [allow]}}}),
+            sandbox={"filesystem": {"denyRead": [deny]}},
+            env={"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        )
+        assert result["sandbox"]["filesystem"]["allowRead"] == ([allow] if kept else [])
+
+    def test_no_home_folder_does_not_raise(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(os.path, "expanduser", lambda path: path)
+        result = merged_sandbox(
+            {"filesystem": {"allowRead": ["~/p/a"]}},
+            {"filesystem": {"denyRead": ["~/p"]}},
+        )
+        assert result["filesystem"]["allowRead"] == []
+
+    def test_allow_read_set_by_option_is_kept(self):
+        result = merged_sandbox(
+            {"filesystem": {"allowRead": ["~/p/b"]}},
+            {"filesystem": {"denyRead": ["~/p"], "allowRead": ["~/p/a"]}},
+        )
+        assert result["filesystem"]["allowRead"] == ["~/p/a"]
 
 
 class TestSandboxProxyPorts:
@@ -445,10 +515,10 @@ class TestSettingsFileWithSandbox:
             },
         )
         assert parsed == {
-            "permissions": {"deny": ["Read(//etc/**)"]},
+            "permissions": {"deny": ["Read(//etc/**)"], "ask": [ANY]},
             "sandbox": {
                 "enabled": True,
-                "filesystem": {"denyRead": ["~/.ssh", "~/.aws"]},
+                "filesystem": {"denyRead": ["~/.ssh", "~/.aws"], "denyWrite": [ANY]},
                 "network": {"allowedDomains": ["example.com"]},
             },
         }
@@ -467,8 +537,8 @@ class TestSettingsFileWithSandbox:
         self.write_settings(settings_file, {"permissions": {"deny": ["Bash"]}})
         parsed = settings_arg(settings=str(settings_file), sandbox={"enabled": True})
         assert parsed == {
-            "permissions": {"deny": ["Bash"]},
-            "sandbox": {"enabled": True},
+            "permissions": {"deny": ["Bash"], "ask": [ANY]},
+            "sandbox": {"enabled": True, "filesystem": {"denyWrite": [ANY]}},
         }
 
     @pytest.mark.parametrize("content", ["[1, 2]", '"text"', "1", "null"])
@@ -508,7 +578,8 @@ class TestSettingsInExtraArgs:
         assert cmd.count("--settings") == 1
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
             "model": "a",
-            "sandbox": {"enabled": True},
+            "permissions": {"ask": [ANY]},
+            "sandbox": {"enabled": True, "filesystem": {"denyWrite": [ANY]}},
         }
 
     def test_settings_option_takes_precedence_over_extra_args(self):
@@ -533,7 +604,8 @@ class TestSettingsInExtraArgs:
         )
         assert json.loads(cmd[cmd.index("--settings") + 1]) == {
             "model": "a",
-            "sandbox": {"enabled": True},
+            "permissions": {"ask": [ANY]},
+            "sandbox": {"enabled": True, "filesystem": {"denyWrite": [ANY]}},
         }
 
     def test_extra_args_settings_path_object_is_read(self, tmp_path: Path):

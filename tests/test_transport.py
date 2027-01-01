@@ -1808,10 +1808,8 @@ class TestSubprocessCLITransport:
         cmd = transport._build_command()
 
         parsed = json.loads(cmd[cmd.index("--settings") + 1])
-        assert parsed == {
-            "permissions": {"deny": ["Bash"]},
-            "sandbox": {"enabled": True},
-        }
+        assert parsed["permissions"]["deny"] == ["Bash"]
+        assert parsed["sandbox"]["enabled"] is True
 
     def test_build_command_sandbox_reads_absolute_settings_path(self, tmp_path):
         """An absolute settings path is read as given, whatever options.cwd is."""
@@ -1831,7 +1829,7 @@ class TestSubprocessCLITransport:
         cmd = transport._build_command()
 
         parsed = json.loads(cmd[cmd.index("--settings") + 1])
-        assert parsed["permissions"] == {"deny": ["Bash"]}
+        assert parsed["permissions"]["deny"] == ["Bash"]
 
     def test_build_command_sandbox_relative_settings_without_cwd(
         self, tmp_path, monkeypatch
@@ -1898,7 +1896,7 @@ class TestSubprocessCLITransport:
         cmd = transport._build_command()
 
         merged = json.loads(cmd[cmd.index("--settings") + 1])
-        assert merged["permissions"] == {"deny": ["Bash"]}
+        assert merged["permissions"]["deny"] == ["Bash"]
 
     def test_build_command_sandbox_minimal(self):
         """Test sandbox with minimal configuration."""

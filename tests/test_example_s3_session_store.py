@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 # examples/ is not a package (no __init__.py at the top level — it's a
@@ -28,6 +29,7 @@ boto3 = pytest.importorskip("boto3")
 moto = pytest.importorskip("moto")
 from moto import mock_aws  # noqa: E402
 from session_stores.s3_session_store import (  # noqa: E402
+    _LOAD_CONCURRENCY,
     S3SessionStore,
     S3SessionStoreOptions,
     _RecordingClient,
@@ -255,6 +257,34 @@ async def test_load_sorts_and_concatenates() -> None:
     store = _make_store(client)
     result = await store.load({"project_key": "proj", "session_id": "sess"})
     assert result == [{"n": 0}, {"n": 1}, {"n": 2}, {"n": 3}]
+
+
+@pytest.mark.anyio
+async def test_load_bounds_tasks_for_long_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _RecordingClient()
+    count = _LOAD_CONCURRENCY * 3
+    for i in reversed(range(count)):
+        client.objects[f"p/proj/sess/part-{i:013d}-000000.jsonl"] = json.dumps(
+            {"n": i}
+        ).encode()
+    store = _make_store(client)
+    original_get = store._get_object
+    caller = anyio.get_current_task().id
+    peak_workers = 0
+
+    async def observed_get(**kwargs: Any) -> Any:
+        nonlocal peak_workers
+        workers = sum(task.parent_id == caller for task in anyio.get_running_tasks())
+        peak_workers = max(peak_workers, workers)
+        return await original_get(**kwargs)
+
+    monkeypatch.setattr(store, "_get_object", observed_get)
+    assert await store.load({"project_key": "proj", "session_id": "sess"}) == [
+        {"n": i} for i in range(count)
+    ]
+    assert 0 < peak_workers <= _LOAD_CONCURRENCY
 
 
 @pytest.mark.anyio

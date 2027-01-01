@@ -25,6 +25,14 @@ else:
     from typing_extensions import get_type_hints as _get_type_hints
     from typing_extensions import is_typeddict
 
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType
+else:
+    try:
+        from typing_extensions import TypeAliasType
+    except ImportError:
+        TypeAliasType = None  # type: ignore[assignment,misc]
+
 import jsonschema
 from mcp.types import CallToolResult, Tool
 from mcp.types import ToolAnnotations as _McpToolAnnotations
@@ -372,6 +380,12 @@ def tool(
 
 def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
     """Convert a Python type annotation to a JSON Schema dict."""
+    supertype = getattr(py_type, "__supertype__", None)
+    if supertype is not None:
+        return _python_type_to_json_schema(supertype)
+    if TypeAliasType is not None and isinstance(py_type, TypeAliasType):
+        return _python_type_to_json_schema(py_type.__value__)
+
     origin = get_origin(py_type)
 
     # NotRequired/Required/ReadOnly survive include_extras=True; unwrap them

@@ -1870,6 +1870,24 @@ class TestPythonTypeToJsonSchema:
             "items": {"type": "string"},
         }
 
+    def test_newtype_unwraps(self) -> None:
+        from typing import NewType
+
+        Count = NewType("Count", int)
+        assert python_type_to_json_schema(Count) == {"type": "integer"}
+
+    def test_type_alias_unwraps(self) -> None:
+        import sys
+
+        if sys.version_info < (3, 12):
+            pytest.skip("type statement requires Python 3.12")
+        ns: dict = {}
+        exec("type Tags = list[str]", ns)
+        assert python_type_to_json_schema(ns["Tags"]) == {
+            "type": "array",
+            "items": {"type": "string"},
+        }
+
     def test_parameterized_list_int(self) -> None:
         assert python_type_to_json_schema(list[int]) == {
             "type": "array",

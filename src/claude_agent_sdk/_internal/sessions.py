@@ -77,11 +77,16 @@ def _validate_uuid(maybe_uuid: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _utf16_units(s: str) -> list[int]:
+    """UTF-16 code units, the unit the CLI's JS string operations count in."""
+    data = s.encode("utf-16-le", "surrogatepass")
+    return [data[i] | (data[i + 1] << 8) for i in range(0, len(data), 2)]
+
+
 def _simple_hash(s: str) -> str:
     """32-bit integer hash to base36, matching the CLI's directory naming."""
     h = 0
-    for ch in s:
-        char = ord(ch)
+    for char in _utf16_units(s):
         h = (h << 5) - h + char
         # Emulate JS `hash |= 0` (coerce to 32-bit signed int)
         h = h & 0xFFFFFFFF
@@ -102,7 +107,10 @@ def _simple_hash(s: str) -> str:
 
 def _full_sanitize(name: str) -> str:
     """The sanitized form of a path, before any truncation."""
-    return _SANITIZE_RE.sub("-", name)
+    return "".join(
+        ch if (ch.isascii() and ch.isalnum()) else "-" * len(_utf16_units(ch))
+        for ch in name
+    )
 
 
 def _sanitize_path(name: str) -> str:

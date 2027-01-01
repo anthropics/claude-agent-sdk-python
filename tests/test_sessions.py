@@ -144,6 +144,10 @@ class TestHelpers:
         assert _sanitize_path("/Users/foo/my-project") == "-Users-foo-my-project"
         assert _sanitize_path("plugin:name:server") == "plugin-name-server"
 
+    def test_sanitize_path_non_bmp(self):
+        assert _sanitize_path("/Users/foo/\U0001F680 launch") == "-Users-foo----launch"
+        assert _simple_hash("\U0001F680") == "1202r"
+
     def test_sanitize_path_long(self):
         """Long paths get truncated with a hash suffix."""
         long_path = "/x" * 150  # 300 chars

@@ -354,7 +354,11 @@ def _copy_auth_files(tmp_base: Path, opt_env: dict[str, str]) -> None:
     )
 
     creds_bytes = _read_if_present(source_config_dir / ".credentials.json")
-    creds_json = creds_bytes.decode("utf-8") if creds_bytes is not None else None
+    creds_json = (
+        creds_bytes.decode("utf-8", errors="replace")
+        if creds_bytes is not None
+        else None
+    )
 
     # macOS default setup keeps OAuth tokens in the Keychain, not a file.
     # Redirecting CLAUDE_CONFIG_DIR changes the Keychain service-name suffix,

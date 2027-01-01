@@ -188,6 +188,25 @@ class TestHappyPath:
         await m.cleanup()
 
     @pytest.mark.anyio
+    async def test_undecodable_credentials_does_not_abort_resume(
+        self, cwd: Path, project_key: str, isolated_home: Path
+    ) -> None:
+        config = isolated_home / ".claude"
+        config.mkdir()
+        (config / ".credentials.json").write_bytes(b"\xff\xfe not json")
+
+        store = InMemorySessionStore()
+        await store.append(
+            {"project_key": project_key, "session_id": SESSION_ID},
+            [{"type": "user", "uuid": "u1"}],
+        )
+
+        opts = ClaudeAgentOptions(cwd=cwd, session_store=store, resume=SESSION_ID)
+        m = await materialize_resume_session(opts)
+        assert m is not None
+        await m.cleanup()
+
+    @pytest.mark.anyio
     async def test_credentials_from_caller_config_dir_env(
         self, cwd: Path, project_key: str, tmp_path: Path
     ) -> None:

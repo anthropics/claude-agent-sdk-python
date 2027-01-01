@@ -2468,7 +2468,10 @@ class TestLongPathFallback:
         assert ids_a == [sid_a]
         assert ids_b == [sid_b]
 
-    def test_relocated_stamp_outranks_stale_head_cwd(self, claude_config_dir: Path):
+    @pytest.mark.parametrize("long_tail", [False, True])
+    def test_relocated_stamp_outranks_stale_head_cwd(
+        self, claude_config_dir: Path, long_tail: bool
+    ):
         """A transcript relocated into this project's dir (the CLI's /cd
         handling) keeps its original cwd in the head; the appended
         "relocated" stamp names its current home and must win."""
@@ -2486,6 +2489,17 @@ class TestLongPathFallback:
             ),
             json.dumps({"type": "relocated", "relocatedCwd": project_a}, **_COMPACT),
         ]
+        if long_tail:
+            # Later conversation can push the relocation out of the last 64 KiB.
+            lines.append(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"role": "assistant", "content": "x" * 70000},
+                    },
+                    **_COMPACT,
+                )
+            )
         (cli_dir / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         sessions = list_sessions(directory=project_a, include_worktrees=False)

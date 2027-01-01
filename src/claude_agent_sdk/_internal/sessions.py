@@ -466,7 +466,6 @@ def _get_worktree_paths(cwd: str) -> list[str]:
             ["git", "worktree", "list", "--porcelain"],
             cwd=cwd,
             capture_output=True,
-            text=True,
             timeout=5,
             check=False,
         )
@@ -477,7 +476,7 @@ def _get_worktree_paths(cwd: str) -> list[str]:
         return []
 
     paths = []
-    for line in result.stdout.split("\n"):
+    for line in result.stdout.decode("utf-8", errors="replace").split("\n"):
         if line.startswith("worktree "):
             path = unicodedata.normalize("NFC", line[len("worktree ") :])
             paths.append(path)

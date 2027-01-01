@@ -2700,3 +2700,18 @@ class TestLongPathFallback:
         assert sessions
         for s in sessions:
             assert get_session_info(s.session_id, directory=main) is not None
+
+
+def test_get_worktree_paths_decodes_utf8(monkeypatch):
+    import subprocess
+
+    from claude_agent_sdk._internal import sessions as sessions_mod
+
+    completed = subprocess.CompletedProcess(
+        args=["git"],
+        returncode=0,
+        stdout="worktree /tmp/сессия\n".encode(),
+        stderr=b"",
+    )
+    monkeypatch.setattr(sessions_mod.subprocess, "run", lambda *a, **k: completed)
+    assert sessions_mod._get_worktree_paths("/tmp") == ["/tmp/сессия"]

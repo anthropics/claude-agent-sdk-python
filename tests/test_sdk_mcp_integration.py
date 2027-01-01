@@ -2168,7 +2168,12 @@ class TestTypedDictMcpIntegration:
             result = await client.call_tool(
                 "srv", "batch", {"ids": [2, 3], "labels": ["a", "b"]}
             )
+            invalid = await client.call_tool(
+                "srv", "batch", {"ids": [2, 3], "labels": ["a", 7]}
+            )
 
+        assert invalid["isError"] is True
+        assert texts(invalid)[0].startswith("Input validation error:")
         assert texts(result) == ["5"]
         assert listed["inputSchema"]["properties"] == {
             "ids": {"type": "array", "items": {"type": "integer"}},

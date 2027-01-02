@@ -1503,7 +1503,7 @@ class Query:
           still running. ``SdkMcpBridge`` bounds that wait itself: a tool
           that does not react to cancellation (one blocked in a worker
           thread, say) is given up on after a grace period of a few seconds
-          per server.
+          per server. Multiple servers wind down concurrently.
         - ``transport.close()``. For a custom ``Transport`` (accepted by
           ``query(transport=...)`` and ``ClaudeSDKClient(transport=...)``) that
           is arbitrary user code, and an enclosing anyio cancel scope can no
@@ -1534,8 +1534,24 @@ class Query:
             await self._transcript_mirror_batcher.close()
         for task in list(self._child_tasks):
             task.cancel()
-        for bridge in self._sdk_mcp_bridges.values():
-            await bridge.aclose()
+        bridges = self._sdk_mcp_bridges.values()
+        close_errors: dict[str, Exception] = {}
+        if len(bridges) < 2:
+            for bridge in bridges:
+                await bridge.aclose()
+        else:
+            # One server's lifespan may be waiting for another to release a
+            # shared resource. Start all shutdowns before waiting for any one.
+            async def close_bridge(bridge: SdkMcpBridge) -> None:
+                try:
+                    await bridge.aclose()
+                except Exception as exc:
+                    # Don't let the task group cancel the other teardowns.
+                    close_errors[bridge.name] = exc
+
+            async with anyio.create_task_group() as tg:
+                for bridge in bridges:
+                    tg.start_soon(close_bridge, bridge)
         if self._read_task is not None and not self._read_task.done():
             self._read_task.cancel()
             await self._read_task.wait()
@@ -1549,6 +1565,11 @@ class Query:
         # EndOfStream after the buffer drains; the consumer calls
         # close_receive_stream() once it's done iterating (#859).
         self._message_send.close()
+        if close_errors:
+            # Preserve the first error in registration order, unwrapped.
+            for name in self._sdk_mcp_bridges:
+                if name in close_errors:
+                    raise close_errors[name]
 
     def close_receive_stream(self) -> None:
         """Close the receive side of the message stream.

@@ -1830,6 +1830,76 @@ async def test_lifespan_runs_once_per_query_and_its_teardown_completes():
 
 
 @pytest.mark.anyio
+async def test_close_gives_all_servers_a_chance_to_release_shared_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The first server's pool can't close until the second releases its client.
+    monkeypatch.setattr(sdk_mcp_bridge, "SHUTDOWN_GRACE_SECONDS", 0.5)
+    released = anyio.Event()
+    closed = anyio.Event()
+
+    @asynccontextmanager
+    async def pool(server: Any) -> AsyncIterator[dict[str, Any]]:
+        try:
+            yield {}
+        finally:
+            await released.wait()
+            closed.set()
+
+    @asynccontextmanager
+    async def borrower(server: Any) -> AsyncIterator[dict[str, Any]]:
+        try:
+            yield {}
+        finally:
+            released.set()
+
+    client = SdkMcpClient(
+        {
+            name: McpSdkServerConfig(
+                type="sdk",
+                name=name,
+                instance=Server(name, version="0.1.0", lifespan=lifespan),
+            )
+            for name, lifespan in (("pool", pool), ("borrower", borrower))
+        }
+    )
+    try:
+        await client.initialize("pool")
+        await client.initialize("borrower")
+    finally:
+        await client.aclose()
+
+    assert released.is_set()
+    assert closed.is_set()
+
+
+@pytest.mark.anyio
+async def test_one_bridge_close_error_does_not_cancel_the_other_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = SdkMcpClient(
+        {name: create_sdk_mcp_server(name=name, tools=[]) for name in ("one", "two")}
+    )
+    one, two = client.query._sdk_mcp_bridges.values()
+    error = RuntimeError("close failed")
+    monkeypatch.setattr(one, "aclose", AsyncMock(side_effect=error))
+    try:
+        await client.initialize("two")
+        session = two._session
+        assert session is not None
+        with pytest.raises(RuntimeError) as exc:
+            await client.query.close()
+        assert exc.value is error
+        assert session._task.done()
+        client.query.transport.close.assert_awaited_once()
+        with pytest.raises(anyio.EndOfStream):
+            client.query._message_receive.receive_nowait()
+    finally:
+        await two.aclose()
+        client.query.close_receive_stream()
+
+
+@pytest.mark.anyio
 async def test_session_cancelled_before_it_starts_still_closes():
     server = create_sdk_mcp_server(name="srv", tools=[])["instance"]
     session = sdk_mcp_bridge._Session("srv", server)

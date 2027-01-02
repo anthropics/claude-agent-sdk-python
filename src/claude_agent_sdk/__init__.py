@@ -646,6 +646,32 @@ def create_sdk_mcp_server(
         for tool_def in tools
     ]
 
+    # Raw JSON schemas belong to the caller and can change. Identify them
+    # now, before a tool can be reused with a different input_schema.
+    raw_schemas = {
+        name
+        for name, schema in schemas.items()
+        if schema is tools_by_name[name].input_schema
+    }
+    validators: dict[str, Any] = {}
+
+    def validate_arguments(tool_name: str, arguments: dict[str, Any]) -> None:
+        schema = schemas[tool_name]
+        if tool_name in raw_schemas:
+            jsonschema.validate(instance=arguments, schema=schema)
+            return
+
+        if tool_name not in validators:
+            cls = jsonschema.validators.validator_for(schema)
+            cls.check_schema(schema)
+            validators[tool_name] = cls(schema)
+        # Match jsonschema.validate's choice when several arguments are invalid.
+        error = jsonschema.exceptions.best_match(
+            validators[tool_name].iter_errors(arguments)
+        )
+        if error is not None:
+            raise error
+
     async def run_tool(tool_name: str, arguments: dict[str, Any]) -> CallToolResult:
         # The SDK owns these semantics so a tool behaves the same on every
         # supported mcp version: unknown tools, invalid arguments and handler
@@ -656,7 +682,7 @@ def create_sdk_mcp_server(
             return _tool_error_result(f"Tool '{tool_name}' not found")
         try:
             try:
-                jsonschema.validate(instance=arguments, schema=schemas[tool_name])
+                validate_arguments(tool_name, arguments)
             except jsonschema.ValidationError as e:
                 return _tool_error_result(f"Input validation error: {e.message}")
             result = await tool_def.handler(arguments)

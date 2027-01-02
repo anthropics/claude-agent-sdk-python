@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import anyio
+import jsonschema
 import mcp.types
 import pytest
 import sniffio
@@ -993,6 +994,43 @@ async def test_invalid_arguments_are_rejected_before_the_handler_runs():
     assert "'two'" in message
     assert texts(fine) == ["3"]
     assert calls == [{"a": 1, "b": 2}]
+
+
+@pytest.mark.anyio
+async def test_generated_schema_checked_once_but_every_call_validated(monkeypatch):
+    validator = jsonschema.validators.validator_for({})
+    check_schema = Mock(wraps=validator.check_schema)
+    monkeypatch.setattr(validator, "check_schema", check_schema)
+
+    @tool("echo", "Echo text", {"text": str})
+    async def echo(args: dict[str, Any]) -> dict[str, Any]:
+        return {"content": [{"type": "text", "text": args["text"]}]}
+
+    config = create_sdk_mcp_server(name="srv", tools=[echo])
+    async with connected(config) as client:
+        assert texts(await client.call_tool("srv", "echo", {"text": "hi"})) == ["hi"]
+        missing = await client.call_tool("srv", "echo", {})
+
+    assert texts(missing) == ["Input validation error: 'text' is a required property"]
+    check_schema.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_raw_schema_changes_still_apply_when_tool_is_reused():
+    schema = {"type": "object", "properties": {"text": {"type": "string"}}}
+
+    @tool("echo", "Echo text", schema)
+    async def echo(args: dict[str, Any]) -> dict[str, Any]:
+        return {"content": [{"type": "text", "text": args.get("text", "default")}]}
+
+    config = create_sdk_mcp_server(name="srv", tools=[echo])
+    echo.input_schema = {"text": str}
+    async with connected(config) as client:
+        assert texts(await client.call_tool("srv", "echo", {})) == ["default"]
+        schema["required"] = ["text"]
+        missing = await client.call_tool("srv", "echo", {})
+
+    assert texts(missing) == ["Input validation error: 'text' is a required property"]
 
 
 @pytest.mark.anyio
